@@ -474,7 +474,55 @@ func (wf *WorkflowDef) validateStages(roles *RoleRegistry, graph bool) (warnings
 			}
 		}
 	}
+	// 多个"隐式根阶段"是**静默的语义错误**, 必须在注册时拒绝 —— 见
+	// validateSingleImplicitRoot 的论证。放在环检测之前: 环是第二层问题,
+	// 而一个多根定义连"作者想串行还是并行"都表达不清。
+	if err := validateSingleImplicitRoot(wf); err != nil {
+		return warnings, err
+	}
 	return warnings, validateNoCycle(wf.Stages)
+}
+
+// validateSingleImplicitRoot 拒绝 pipeline/fanout/adversarial 定义里的多个"隐式根"。
+//
+// 隐式根 = 既没写 dependsOn、也没标 parallel: true 的阶段。
+//
+// 为什么这是硬错而不是告警: executePipeline 的就绪集调度会把**首轮全部就绪**的阶段
+// 交给 filterParallel, 而 filterParallel 的兜底分支 (pkg/agent/workflow_legacy_support.go
+// 的 `return stages`) 把整个就绪集当作一个并行组。于是作者写下 A→B→C 的顺序意图,
+// 实际得到 A/B/C 同时启动, 下游 prompt 里的 {prev_result} 恒为空 —— 每个阶段却都
+// 报 completed, 没有任何异常可查。这正是 testforge qa-case-designer 在 2026-12-05
+// 真实团队执行里踩到的形态 (四阶段 startedAt 相差 <0.3s, 边界扫描与自检整合都拿到
+// 空上游)。
+//
+// 为什么只对这三种 mode 生效: 三者共用 executePipeline (executeFanOut /
+// executeAdversarial 都是一行转调), 其余 mode 有自己的执行器, 不走这条兜底。
+//
+// 为什么规则是"最多一个隐式根"而不是"必须串成链": DAG 是合法形态 ——
+// A 之后 B、C 同依赖 A 会由 filterParallel 的同依赖集分组正确并行。作者想从头
+// 并行也能写, 但必须显式 parallel: true (显式分支优先, 不再走兜底), 意图才可读。
+func validateSingleImplicitRoot(wf *WorkflowDef) error {
+	if len(wf.Stages) <= 1 {
+		return nil
+	}
+	switch wf.Mode {
+	case "pipeline", "fanout", "adversarial":
+	default:
+		return nil
+	}
+	var implicit []string
+	for _, s := range wf.Stages {
+		if len(s.DependsOn) == 0 && !s.Parallel {
+			implicit = append(implicit, s.Name)
+		}
+	}
+	if len(implicit) <= 1 {
+		return nil
+	}
+	return fmt.Errorf("工作流 %q 有 %d 个既无 dependsOn 也未声明 parallel 的阶段 %v: "+
+		"执行器会把它们当作同一就绪组并行启动, 下游 {prev_result} 恒为空。"+
+		"请为除首个之外的每个阶段声明 dependsOn 串成 DAG; 确实需要从首轮并行时请显式写 parallel: true",
+		wf.Name, len(implicit), implicit)
 }
 
 // validationWarnings 记下降级告警 (21.8.12 W3「降级必须可见」)。

@@ -252,7 +252,15 @@ func (c *Client) Connect(ctx context.Context, config ServerConfig) (*Connection,
 //		直接 discover —— 换来的是对旧版服务器零改动兼容。
 func (c *Client) connectStdio(ctx context.Context, conn *Connection) error {
 	args := conn.Config.Args
-	cmd := exec.CommandContext(ctx, conn.Config.Command, args...)
+	// ★ 这里**不能**用 exec.CommandContext。调用方（connectMCPOne）为了给握手
+	// 套 20s 预算，会把 context.WithTimeout 的 ctx 传进来，并在 Connect 返回后
+	// 立刻 defer cancel()。CommandContext 的看门狗把"ctx 结束"当成本进程该死了，
+	// 于是握手一成功子进程就被 SIGKILL —— 之后每次 tools/call 都写向一根死管道，
+	// 报 `write |1: broken pipe`。这个 bug 从 P1 的握手预算上线起让所有 stdio
+	// MCP server（aiops 的 gw 桥等）静默失效了 5 天。
+	// 握手预算改由 sendRequestCtx 自己遵守（它 select ctx.Done()），进程生命周期
+	// 只由 Close() 或握手失败时的 cleanup 决定。
+	cmd := exec.Command(conn.Config.Command, args...)
 
 	cmd.Env = os.Environ()
 	if len(conn.Config.Env) > 0 {
@@ -293,6 +301,8 @@ func (c *Client) connectStdio(ctx context.Context, conn *Connection) error {
 		},
 	})
 	if err != nil {
+		// 握手失败 = 这个 server 不可用，进程不能留着（不然每个坏 server 都漏一个孤儿）。
+		_ = cmd.Process.Kill()
 		return fmt.Errorf("initialize 失败: %w", err)
 	}
 	if len(initResult) > 0 {

@@ -2360,6 +2360,17 @@ type sessionAgentRunner struct {
 	// 读它, 而 Execute 在起/收时写它 —— 不锁就是数据竞态。
 	mu  sync.Mutex
 	eng *engine.QueryEngine // 仅在 Execute 进行中非 nil (21.8.12 P5)
+	// sessionID 本次 Execute 落盘的 transcript 会话 id (空 = 团队没给目录 / 落盘失败)。
+	// 与 eng 同一把锁: 两者都只在 Execute 期间有效, 由 agent.runAgent 在读完后取走。
+	sessionID string
+}
+
+// SessionID 实现 agent.SessionIDProvider: 把成员 transcript 的会话 id 交回团队层,
+// 由 team.json 的 memberSessions 记录。空值表示本次没有落盘 (不是错误)。
+func (r *sessionAgentRunner) SessionID() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sessionID
 }
 
 // Execute 执行 agent 任务 (创建独立 QueryEngine, 复用主会话运行模式)。
@@ -2546,6 +2557,30 @@ func (r *sessionAgentRunner) Execute(ctx context.Context, userPrompt string) (st
 	applyConstraints(cfg, constraints)
 
 	eng := engine.NewQueryEngine(cfg, apiClient, nestedReg, hookRunner, permChecker, compactor, promptMgr)
+	// 成员 transcript: 目录由 agent.runAgent 写进 ctx (团队目录下的 members/),
+	// 每执行一次一个会话文件。只有拿到目录才落盘 —— CLI 路径没有这个 ctx 值,
+	// 保持"不写"的旧行为; 团队路径写了之后, team.json 的 memberSessions 才能
+	// 把每个成员关联到自己的轨迹 (hook/工具结果/逐轮 token 都在里面)。
+	if dir := agent.MemberTranscriptDirFromContext(ctx); dir != "" {
+		// 团队层已发号时沿用它 (见 agent.MemberSessionIDKey 的说明): 放置感知
+		// 工厂包了一层 runtimeRunner, 外层读不到内层 runner 的 SessionID()。
+		var store *sessionstore.SessionStore
+		var err error
+		if sid := agent.MemberSessionIDFromContext(ctx); sid != "" {
+			store, err = sessionstore.NewSessionStoreAtID(dir, sid)
+		} else {
+			store, err = sessionstore.NewSessionStoreAt(dir)
+		}
+		if err == nil {
+			eng.SessionStore = store
+			r.mu.Lock()
+			r.sessionID = store.SessionID()
+			r.mu.Unlock()
+			defer store.Close()
+		} else {
+			log.Printf("[Teams] 成员 transcript 落盘目录不可用 (%s): %v", dir, err)
+		}
+	}
 	// 运行中入站通道 (21.8.12 P5 / D6-3 缺口 2 级 2): 把本 run 的引擎交给中继。
 	//
 	// 赋值在**创建之后、SubmitMessage 之前** —— 早于创建会让 CanInjectMidRun 读到

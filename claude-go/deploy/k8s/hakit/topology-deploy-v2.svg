@@ -1,0 +1,262 @@
+<svg viewBox="0 0 1060 1090" width="1060" height="1090" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="claude-go 在 kind-hakit 集群 agents 命名空间的部署拓扑：入站经 NodePort，网关 claude-go-gateway:18081 为 LLM 出站唯一出口，数据库为 agentdb:9090（单写者）与 search-redis:6379（AOF 账本）" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans CJK SC','PingFang SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+    </marker>
+    <marker id="ahr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#e11d48"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1060" height="1090" fill="#ffffff"/>
+
+  <text x="16" y="30" font-size="19" font-weight="700" fill="#0f172a">claude-go 部署拓扑 · kind-hakit / namespace agents</text>
+  <text x="16" y="50" font-size="11.5" fill="#64748b">网关 = claude-go-gateway:18081（LLM 出站）　数据库 = agentdb:9090（单写者）＋ search-redis:6379（AOF 账本）　★ 为本图重点</text>
+  <line x1="16" y1="62" x2="1044" y2="62" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- ================= A 入站 ================= -->
+  <rect x="16" y="72" width="756" height="104" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="32" y="94" font-size="12.5" font-weight="700" fill="#1e3a8a">A　入站 / Entry（外部 → 集群边界）</text>
+  <text x="32" y="110" font-size="9.5" fill="#475569">本集群没有 Ingress / LoadBalancer：入站只经 NodePort 进 kind 节点。这跟下面 B 带的「网关」不是一回事。</text>
+
+  <rect x="32" y="118" width="224" height="48" rx="6" fill="#dbeafe" stroke="#60a5fa"/>
+  <text x="44" y="136" font-size="11" font-weight="600" fill="#1e3a8a">外部 HTTP 客户端</text>
+  <text x="44" y="153" font-size="10" fill="#1e3a8a">/api/* 提交任务 → :31080</text>
+
+  <rect x="276" y="118" width="224" height="48" rx="6" fill="#dbeafe" stroke="#60a5fa"/>
+  <text x="288" y="136" font-size="11" font-weight="600" fill="#1e3a8a">浏览器 · 只读面板</text>
+  <text x="288" y="153" font-size="10" fill="#1e3a8a">Dashboard → :31777</text>
+
+  <rect x="520" y="118" width="224" height="48" rx="6" fill="#dbeafe" stroke="#60a5fa"/>
+  <text x="532" y="136" font-size="11" font-weight="600" fill="#1e3a8a">MCP 客户端</text>
+  <text x="532" y="153" font-size="10" fill="#1e3a8a">codeintel :31234 · search 仅集群内</text>
+
+  <text x="32" y="192" font-size="9.5" fill="#475569">三条竖箭头 = NodePort 入站（31080 / 31777 / 31234），不是网格内 RPC</text>
+  <path d="M144,166 V198" stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#ah)"/>
+  <path d="M388,166 V198" stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#ah)"/>
+  <path d="M632,166 V198" stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#ah)"/>
+
+  <!-- ================= B namespace agents ================= -->
+  <rect x="16" y="200" width="756" height="496" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="32" y="220" font-size="12.5" font-weight="700" fill="#334155">B　kind-hakit · namespace agents（全部 Pod runAs 1000）</text>
+
+  <!-- 网关 ★ -->
+  <rect x="32" y="230" width="696" height="80" rx="8" fill="#ffe4e6" stroke="#e11d48" stroke-width="3"/>
+  <text x="44" y="252" font-size="13.5" font-weight="700" fill="#881337">claude-go-gateway　LLM 网关 ★　出站唯一出口</text>
+  <text x="44" y="270" font-size="10" fill="#881337">Service :18081 ClusterIP → 容器内 pathfix(18081→18085) + anthropic-gateway :18085</text>
+  <text x="44" y="286" font-size="10" fill="#881337">全 Pod 经 CLAUDE_GO_LLM_GATEWAY 出站 · /healthz 就绪探针 · --upstream-timeout 30m</text>
+  <text x="44" y="302" font-size="9" fill="#9f1239">硬约束：必须原生注册 /messages 与 /chat/completions 裸路径，只开 /v1/messages 会让团队作业 LLM 调用裸 404</text>
+
+  <!-- control -->
+  <rect x="32" y="328" width="330" height="88" rx="8" fill="#ede9fe" stroke="#7c3aed" stroke-width="2"/>
+  <text x="44" y="348" font-size="12" font-weight="700" fill="#4c1d95">claude-go-control　编排控制面</text>
+  <text x="44" y="366" font-size="10" fill="#4c1d95">Service :18080 · NodePort 31080</text>
+  <text x="44" y="382" font-size="10" fill="#4c1d95">serve --dispatch-mode queue · --cwd /workspace</text>
+  <text x="44" y="398" font-size="10" fill="#4c1d95">statestore dual（文件 + agentdb，读 fallback）</text>
+  <text x="44" y="412" font-size="9" fill="#6d28d9">读方：状态以 agentdb 优先</text>
+
+  <!-- dashboard -->
+  <rect x="398" y="328" width="330" height="88" rx="8" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
+  <text x="410" y="348" font-size="12" font-weight="700" fill="#064e3b">claude-go-dashboard　只读面板</text>
+  <text x="410" y="366" font-size="10" fill="#064e3b">Service :7777 · NodePort 31777 · --no-open</text>
+  <text x="410" y="382" font-size="10" fill="#064e3b">BOT_API_URL → control:18080（只读转发）</text>
+  <text x="410" y="398" font-size="10" fill="#064e3b">state = emptyDir，不与 control 共享状态卷</text>
+  <text x="410" y="412" font-size="9" fill="#047857">AGENTDB_URL → :9090（Jev 统计 / swarm 只读）</text>
+
+  <!-- worker -->
+  <rect x="32" y="444" width="330" height="88" rx="8" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
+  <text x="44" y="464" font-size="12" font-weight="700" fill="#064e3b">claude-go-worker ×2　真执行体</text>
+  <text x="44" y="482" font-size="10" fill="#064e3b">claude-go-worker --control control:18080</text>
+  <text x="44" y="498" font-size="10" fill="#064e3b">HTTP 长轮询拉 stage 任务（queue 模式）</text>
+  <text x="44" y="514" font-size="10" fill="#064e3b">state=/mnt/data/claude-go-worker 按 Pod 切分</text>
+  <text x="44" y="528" font-size="9" fill="#047857">cwd 必须 = workspace = /workspace（强校验）</text>
+
+  <!-- mcp -->
+  <rect x="398" y="444" width="330" height="88" rx="8" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
+  <text x="410" y="464" font-size="12" font-weight="700" fill="#064e3b">claude-go-mcp　一个 Pod 两个容器</text>
+  <text x="410" y="482" font-size="10" fill="#064e3b">codeintel 容器 :29234 · NodePort 31234</text>
+  <text x="410" y="498" font-size="10" fill="#064e3b">search-mcp sidecar :29235 · 仅集群内</text>
+  <text x="410" y="514" font-size="10" fill="#064e3b">Service 两端口由 deploy-search.sh patch 补</text>
+  <text x="410" y="528" font-size="9" fill="#047857">limits 4 CPU / 8Gi（codeintel 容器）</text>
+
+  <!-- agentdb ★ -->
+  <rect x="32" y="560" width="330" height="112" rx="8" fill="#e0f2fe" stroke="#0284c7" stroke-width="3"/>
+  <text x="44" y="582" font-size="12.5" font-weight="700" fill="#075985">agentdb　数据库 ★（单写者）</text>
+  <text x="44" y="600" font-size="10" fill="#075985">Service :9090 ClusterIP · tcpSocket 就绪探针</text>
+  <text x="44" y="616" font-size="10" fill="#075985">serve -data /data --addr 0.0.0.0:9090</text>
+  <text x="44" y="632" font-size="10" fill="#075985">strategy Recreate · --allow-insecure 明文</text>
+  <text x="44" y="648" font-size="10" fill="#075985">承载：statestore 双写 · 经验库 · swarm v3</text>
+  <text x="44" y="664" font-size="9" font-weight="600" fill="#0369a1">目录 flock：第二个写者直接失败</text>
+
+  <!-- search-redis ★ -->
+  <rect x="398" y="560" width="330" height="112" rx="8" fill="#e0f2fe" stroke="#0284c7" stroke-width="3"/>
+  <text x="410" y="582" font-size="12.5" font-weight="700" fill="#075985">search-redis　账本 ★（检索缓存）</text>
+  <text x="410" y="600" font-size="10" fill="#075985">Service :6379 ClusterIP · PVC 1Gi RWO</text>
+  <text x="410" y="616" font-size="10" fill="#075985">redis 7.4 AOF appendfsync always</text>
+  <text x="410" y="632" font-size="10" fill="#075985">maxmemory 256mb · policy noeviction</text>
+  <text x="410" y="648" font-size="10" fill="#075985">不驱逐账本；内存压力下付费调用 fail-closed</text>
+  <text x="410" y="664" font-size="9" font-weight="600" fill="#0369a1">写方 control/worker · 读方 search-mcp</text>
+
+  <!-- B 带内连线 -->
+  <path d="M197,328 V314" stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#ah)"/>
+  <text x="205" y="323" font-size="8.5" fill="#475569">LLM :18081</text>
+
+  <path d="M32,488 H24 V262 H30" stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#ah)"/>
+  <text x="226" y="436" font-size="8.5" fill="#475569">queue 长轮询</text>
+  <path d="M197,444 V420" stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#ah)"/>
+
+  <path d="M398,372 H366" stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#ah)"/>
+
+  <path d="M197,532 V556" stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#ah)"/>
+  <text x="205" y="550" font-size="8.5" fill="#475569">dual 双写</text>
+
+  <path d="M563,532 V556" stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#ah)"/>
+  <text x="571" y="550" font-size="8.5" fill="#475569">读写缓存</text>
+
+  <path d="M362,344 H380 V616 H396" stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#ah)"/>
+  <path d="M362,500 H390 V636 H396" stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#ah)"/>
+
+  <text x="32" y="686" font-size="9" fill="#64748b">左侧边线 = control／worker 的 LLM 出站汇流；右侧折线 = 到 search-redis（env 由 patch 注入，清单里看不到）</text>
+
+  <!-- ================= C 宿主持久化 ================= -->
+  <rect x="16" y="712" width="756" height="150" rx="10" fill="#f0f9ff" stroke="#0284c7" stroke-width="2"/>
+  <text x="32" y="734" font-size="12.5" font-weight="700" fill="#075985">C　宿主持久化 / hostPath（hostPath 在 kubelet 节点文件系统上解析，不是宿主）</text>
+
+  <rect x="32" y="746" width="168" height="104" rx="6" fill="#ffffff" stroke="#7dd3fc"/>
+  <text x="42" y="766" font-size="10.5" font-weight="700" fill="#075985">/mnt/data/claude-go</text>
+  <text x="42" y="784" font-size="9.5" fill="#0c4a6e">control 状态卷：</text>
+  <text x="42" y="799" font-size="9.5" fill="#0c4a6e">workspace / knowledge</text>
+  <text x="42" y="814" font-size="9.5" fill="#0c4a6e">code/git · search</text>
+  <text x="42" y="831" font-size="9.5" fill="#0c4a6e">workspace 与 worker 共享</text>
+
+  <rect x="216" y="746" width="168" height="104" rx="6" fill="#ffffff" stroke="#7dd3fc"/>
+  <text x="226" y="766" font-size="10.5" font-weight="700" fill="#075985">…-worker</text>
+  <text x="226" y="784" font-size="9.5" fill="#0c4a6e">/mnt/data/claude-go-worker</text>
+  <text x="226" y="799" font-size="9.5" fill="#0c4a6e">每 worker 一个子目录</text>
+  <text x="226" y="814" font-size="9.5" fill="#0c4a6e">subPathExpr=$POD_NAME</text>
+  <text x="226" y="831" font-size="9.5" fill="#0c4a6e">rollout 不丢 skills/metrics</text>
+
+  <rect x="400" y="746" width="168" height="104" rx="6" fill="#e0f2fe" stroke="#0284c7" stroke-width="2"/>
+  <text x="410" y="766" font-size="10.5" font-weight="700" fill="#075985">/mnt/data/agentdb</text>
+  <text x="410" y="784" font-size="9.5" fill="#0c4a6e">agentdb 独占（flock）</text>
+  <text x="410" y="799" font-size="9.5" fill="#0c4a6e">Recreate 重建数据仍在</text>
+  <text x="410" y="814" font-size="9.5" fill="#0c4a6e">runAs 1000:1000</text>
+  <text x="410" y="831" font-size="9.5" fill="#0c4a6e">宿主属主与 Pod 一致</text>
+
+  <rect x="584" y="746" width="168" height="104" rx="6" fill="#e0f2fe" stroke="#0284c7" stroke-width="2"/>
+  <text x="594" y="766" font-size="10.5" font-weight="700" fill="#075985">PVC search-redis-data</text>
+  <text x="594" y="784" font-size="9.5" fill="#0c4a6e">1Gi RWO</text>
+  <text x="594" y="799" font-size="9.5" fill="#0c4a6e">AOF 账本落盘</text>
+  <text x="594" y="814" font-size="9.5" fill="#0c4a6e">内存上限 256mb</text>
+  <text x="594" y="831" font-size="9.5" fill="#0c4a6e">noeviction 保账本</text>
+
+  <!-- ================= D 集群外 ================= -->
+  <rect x="16" y="878" width="756" height="150" rx="10" fill="#fff1f2" stroke="#e11d48" stroke-width="2"/>
+  <text x="32" y="900" font-size="12.5" font-weight="700" fill="#881337">D　集群外依赖（Pod 里 127.0.0.1 是 Pod 自己，必须经 Service → 宿主）</text>
+
+  <rect x="32" y="912" width="168" height="104" rx="6" fill="#ffe4e6" stroke="#fb7185"/>
+  <text x="42" y="932" font-size="10.5" font-weight="700" fill="#881337">LLM Providers</text>
+  <text x="42" y="950" font-size="9.5" fill="#9f1239">经 gateway 唯一出站</text>
+  <text x="42" y="965" font-size="9.5" fill="#9f1239">opencode / kimi 别名</text>
+  <text x="42" y="980" font-size="9.5" fill="#9f1239">凭据在 ConfigMap</text>
+  <text x="42" y="995" font-size="9.5" fill="#9f1239">agents-config</text>
+
+  <rect x="216" y="912" width="168" height="104" rx="6" fill="#ffe4e6" stroke="#fb7185"/>
+  <text x="226" y="932" font-size="10.5" font-weight="700" fill="#881337">Jev 决策层</text>
+  <text x="226" y="950" font-size="9.5" fill="#9f1239">172.18.0.1:11435</text>
+  <text x="226" y="965" font-size="9.5" fill="#9f1239">kind 网桥 → 宿主</text>
+  <text x="226" y="980" font-size="9.5" fill="#9f1239">CLAUDE_GO_DECISION_URL</text>
+  <text x="226" y="995" font-size="9.5" fill="#9f1239">control/worker/mcp 均用</text>
+
+  <rect x="400" y="912" width="168" height="104" rx="6" fill="#ffe4e6" stroke="#fb7185"/>
+  <text x="410" y="932" font-size="10.5" font-weight="700" fill="#881337">diagramforge :4900</text>
+  <text x="410" y="950" font-size="9.5" fill="#9f1239">selector-less Service</text>
+  <text x="410" y="965" font-size="9.5" fill="#9f1239">+ 手写 EndpointSlice</text>
+  <text x="410" y="980" font-size="9.5" fill="#9f1239">指向 172.18.0.1</text>
+  <text x="410" y="995" font-size="9.5" fill="#9f1239">worker 的 DF_BASE</text>
+
+  <rect x="584" y="912" width="168" height="104" rx="6" fill="#ffe4e6" stroke="#fb7185"/>
+  <text x="594" y="932" font-size="10.5" font-weight="700" fill="#881337">宿主 codeintel :9235</text>
+  <text x="594" y="950" font-size="9.5" fill="#9f1239">同 Service+EndpointSlice</text>
+  <text x="594" y="965" font-size="9.5" fill="#9f1239">与 Pod 内 :29234</text>
+  <text x="594" y="980" font-size="9.5" fill="#9f1239">是两回事</text>
+  <text x="594" y="995" font-size="9.5" fill="#9f1239">不存在集群外暴露</text>
+
+  <path d="M740,470 H752 V282 H734" stroke="#e11d48" stroke-width="2" fill="none" marker-end="url(#ahr)"/>
+  <text x="756" y="470" font-size="0.1" fill="#e11d48"> </text>
+
+  <!-- ================= 页脚 ================= -->
+  <line x1="16" y1="1038" x2="1044" y2="1038" stroke="#e2e8f0"/>
+  <text x="16" y="1056" font-size="10.5" fill="#475569">读法：入站只经 NodePort；LLM 出站只有 gateway 一个口；状态只落两处——agentdb（单写者 flock）与 search-redis（AOF 账本）。箭头只表示流，参数见框内文字与右侧导轨。</text>
+  <text x="16" y="1074" font-size="9.5" fill="#94a3b8">未画入：voice-service（hostNetwork 38795 + 宿主转发器）、ollama、宿主 anthropic-gateway:18989——旁路清单，不在这份拓扑主线；飞书入口在清单里查不到出处，故不画。</text>
+
+  <!-- ================= 右侧导轨 ================= -->
+  <rect x="788" y="72" width="256" height="950" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+
+  <text x="804" y="94" font-size="12.5" font-weight="700" fill="#0f172a">图例 / Legend</text>
+  <rect x="804" y="102" width="13" height="13" rx="3" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+  <text x="825" y="113" font-size="10.5" fill="#334155">入站 / 外部客户端</text>
+  <rect x="804" y="124" width="13" height="13" rx="3" fill="#ede9fe" stroke="#7c3aed" stroke-width="2"/>
+  <text x="825" y="135" font-size="10.5" fill="#334155">编排 / 控制面</text>
+  <rect x="804" y="146" width="13" height="13" rx="3" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
+  <text x="825" y="157" font-size="10.5" fill="#334155">执行体 / 面板 / MCP</text>
+  <rect x="804" y="168" width="13" height="13" rx="3" fill="#e0f2fe" stroke="#0284c7" stroke-width="2"/>
+  <text x="825" y="179" font-size="10.5" fill="#334155">数据库 / 持久化</text>
+  <rect x="804" y="190" width="13" height="13" rx="3" fill="#ffe4e6" stroke="#e11d48" stroke-width="2"/>
+  <text x="825" y="201" font-size="10.5" fill="#334155">网关 / 外部依赖</text>
+  <text x="804" y="222" font-size="10.5" fill="#475569">★ = 本图重点；描边加粗 = 关键路径必经</text>
+
+  <line x1="804" y1="236" x2="1028" y2="236" stroke="#e2e8f0"/>
+  <text x="804" y="256" font-size="12.5" font-weight="700" fill="#0f172a">两种「网关」别混</text>
+  <text x="804" y="274" font-size="10.5" fill="#334155">入站：NodePort 31080/31777/31234</text>
+  <text x="804" y="290" font-size="10.5" fill="#334155">出站：只有 claude-go-gateway:18081</text>
+  <text x="804" y="306" font-size="10.5" fill="#334155">本集群无 Ingress / LoadBalancer</text>
+
+  <line x1="804" y1="320" x2="1028" y2="320" stroke="#e2e8f0"/>
+  <text x="804" y="340" font-size="12.5" font-weight="700" fill="#0f172a">三条不变量</text>
+  <text x="804" y="358" font-size="10.5" fill="#334155">1. 单写者：agentdb 目录 flock，</text>
+  <text x="804" y="374" font-size="10.5" fill="#334155">　　第二个写者启动即失败</text>
+  <text x="804" y="392" font-size="10.5" fill="#334155">2. 状态不共享：只有 /workspace</text>
+  <text x="804" y="408" font-size="10.5" fill="#334155">　　与 agentdb 共享，其余按 Pod 隔离</text>
+  <text x="804" y="426" font-size="10.5" fill="#334155">3. 唯一出站口：LLM 全经 :18081</text>
+
+  <line x1="804" y1="440" x2="1028" y2="440" stroke="#e2e8f0"/>
+  <text x="804" y="460" font-size="12.5" font-weight="700" fill="#0f172a">端口速查</text>
+  <text x="804" y="478" font-size="10.5" fill="#334155">18081　gateway（ClusterIP，出站）</text>
+  <text x="804" y="494" font-size="10.5" fill="#334155">18080　control ／ 31080 NodePort</text>
+  <text x="804" y="510" font-size="10.5" fill="#334155">7777　　dashboard ／ 31777</text>
+  <text x="804" y="526" font-size="10.5" fill="#334155">29234　codeintel ／ 31234</text>
+  <text x="804" y="542" font-size="10.5" fill="#334155">29235　search-mcp（仅集群内）</text>
+  <text x="804" y="558" font-size="10.5" fill="#075985">9090　　agentdb ★</text>
+  <text x="804" y="574" font-size="10.5" fill="#075985">6379　　search-redis ★</text>
+
+  <line x1="804" y1="588" x2="1028" y2="588" stroke="#e2e8f0"/>
+  <text x="804" y="608" font-size="12.5" font-weight="700" fill="#0f172a">数据落点（谁写谁读）</text>
+  <text x="804" y="626" font-size="10.5" fill="#334155">agentdb ← control/worker 双写</text>
+  <text x="804" y="642" font-size="10.5" fill="#334155">agentdb ← dashboard 只读统计</text>
+  <text x="804" y="658" font-size="10.5" fill="#334155">search-redis ← control / worker</text>
+  <text x="804" y="674" font-size="10.5" fill="#334155">search-redis ← search-mcp 侧车</text>
+
+  <line x1="804" y1="688" x2="1028" y2="688" stroke="#e2e8f0"/>
+  <text x="804" y="708" font-size="12.5" font-weight="700" fill="#0f172a">已核实 / 未画入</text>
+  <text x="804" y="726" font-size="10" fill="#475569">✔ 每个框与端口均回清单核对</text>
+  <text x="804" y="742" font-size="10" fill="#475569">✘ voice-service：hostNetwork</text>
+  <text x="804" y="756" font-size="10" fill="#475569">　 38795 + 宿主转发器</text>
+  <text x="804" y="772" font-size="10" fill="#475569">✘ ollama、宿主 anthropic-gateway</text>
+  <text x="804" y="786" font-size="10" fill="#475569">　 :18989（旁路，非本拓扑主线）</text>
+  <text x="804" y="802" font-size="10" fill="#475569">✘ 飞书入口：清单无出处，不画</text>
+
+  <line x1="804" y1="816" x2="1028" y2="816" stroke="#e2e8f0"/>
+  <text x="804" y="836" font-size="12.5" font-weight="700" fill="#0f172a">相对 V1（topology-hakit）</text>
+  <text x="804" y="854" font-size="10" fill="#475569">＋ 补 search-redis（V1 漏画）</text>
+  <text x="804" y="870" font-size="10" fill="#475569">＋ 补 search-mcp 侧车 :29235</text>
+  <text x="804" y="886" font-size="10" fill="#475569">＋ 标明 redis 边由 patch 注入</text>
+  <text x="804" y="902" font-size="10" fill="#475569">－ 删飞书入口（无出处）</text>
+  <text x="804" y="918" font-size="10" fill="#475569">＋ 区分入站 NodePort 与出站网关</text>
+
+  <line x1="804" y1="932" x2="1028" y2="932" stroke="#e2e8f0"/>
+  <text x="804" y="952" font-size="12.5" font-weight="700" fill="#0f172a">对照清单</text>
+  <text x="804" y="970" font-size="10" fill="#475569">distributed-agents.yaml（5 组件）</text>
+  <text x="804" y="986" font-size="10" fill="#475569">agentdb.yaml · search-redis.yaml</text>
+  <text x="804" y="1002" font-size="10" fill="#475569">deploy-search.sh（patch 与侧车）</text>
+</svg>

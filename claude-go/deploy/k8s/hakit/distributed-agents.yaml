@@ -127,8 +127,12 @@ spec:
             type: Directory
         - name: teams-visible
           hostPath:
-            path: /home/victor/.claude-go/teams
-            type: DirectoryOrCreate
+            # 必须指向真实的宿主团队目录。曾经写成 /home/victor/.claude-go/teams:
+            # kind 节点上没有这个路径, DirectoryOrCreate 在节点容器里建了个 root 所有的
+            # 空目录, 挂进 Pod 后 uid 1000 不可写, 所有"产物写到 ~/.claude-go/teams/<team>"
+            # 的阶段都只能回落到 /workspace。改用 type: Directory 让路径写错时启动即失败。
+            path: /mnt/data/claude-go/teams
+            type: Directory
 
         - name: config
           configMap: { name: agents-config }
@@ -345,8 +349,12 @@ spec:
             type: DirectoryOrCreate
         - name: teams-visible
           hostPath:
-            path: /home/victor/.claude-go/teams
-            type: DirectoryOrCreate
+            # 必须指向真实的宿主团队目录。曾经写成 /home/victor/.claude-go/teams:
+            # kind 节点上没有这个路径, DirectoryOrCreate 在节点容器里建了个 root 所有的
+            # 空目录, 挂进 Pod 后 uid 1000 不可写, 所有"产物写到 ~/.claude-go/teams/<team>"
+            # 的阶段都只能回落到 /workspace。改用 type: Directory 让路径写错时启动即失败。
+            path: /mnt/data/claude-go/teams
+            type: Directory
         # 与 control 同一个源：宿主代码树（见上面 code-git 的注释）。
         - name: code-git
           hostPath:

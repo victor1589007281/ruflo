@@ -33,13 +33,16 @@ import (
 // 下面那条落盘用例一开始就是在这里错的 (按文件名去查, 查到 nil, 而装载明明成功了)。
 const legacyWorkflowName = "legacy-wf"
 
+// 注意 dependsOn 不是"旧格式"的一部分 —— 它在这里是为了满足 pipeline 显式拓扑
+// 规则 (多隐式根会被拒绝, 见 validateSingleImplicitRoot)。本用例要测的是 role→agent,
+// 与拓扑无关; 不写 dependsOn 会让它对新规则报红, 但红的不是它想测的东西。
 const legacyStageJSON = `{
   "name": "` + legacyWorkflowName + `",
   "mode": "pipeline",
   "stages": [
     {"name": "plan",  "role": "architect", "prompt": "先规划: {objective}"},
-    {"name": "build", "role": "coder",     "prompt": "再实现: {prev_result}"},
-    {"name": "check", "role": "reviewer",  "prompt": "最后审查"}
+    {"name": "build", "role": "coder",     "prompt": "再实现: {prev_result}", "dependsOn": ["plan"]},
+    {"name": "check", "role": "reviewer",  "prompt": "最后审查", "dependsOn": ["build"]}
   ],
   "custom": true,
   "revision": 3
@@ -422,7 +425,9 @@ func TestValidateAllWarnsOnUnregisteredAgent(t *testing.T) {
 		Mode: "pipeline",
 		Stages: []StageDef{
 			{Name: "ok", Agent: "coder", Prompt: "x {objective}"},
-			{Name: "typo", Agent: "codr", Prompt: "y {objective}"},
+			// dependsOn 只用来满足 pipeline 显式拓扑规则; 本用例测的是未注册 agent
+			// 只产生告警、不被误判为硬错。
+			{Name: "typo", Agent: "codr", Prompt: "y {objective}", DependsOn: []string{"ok"}},
 		},
 	}
 	warns, err := def.ValidateAll(roles)

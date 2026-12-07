@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/degeneration"
 	"github.com/anthropic/claude-go/pkg/logging"
 	"github.com/anthropic/claude-go/pkg/textutil"
 	"github.com/anthropic/claude-go/pkg/trace"
@@ -1498,6 +1499,10 @@ func (c *Client) StreamMessage(
 		stampTraceIDs(&streamRec, trace.From(ctx))
 		streamErrMsg := ""
 		streamRetries := 0
+		// 文本退化守卫: 逐 delta 喂入正文/思考, 触发即停止读流并返回
+		// DegenerateOutputError。放在 StreamMessage 而不是各调用方, 是因为
+		// 所有流式上游 (Anthropic / OpenAI / Responses) 最终都汇到这里。
+		guard := degeneration.New()
 		defer func() {
 			streamRec.DurationSec = time.Since(startTS).Seconds()
 			// token 双边记账修复 (design/02 §1.4): Kimi 类兼容网关的 SSE 常不在
@@ -1874,6 +1879,11 @@ func (c *Client) StreamMessage(
 		}
 		defer resp.Body.Close()
 
+		// 重试循环到此结束。每个成功 attempt 换全新守卫: 目前解析段没有任何
+		// 回到 streamRetryLoop 的路径, 但守卫生命周期若跨 attempt, 将来一旦
+		// 加入"断流重试"类路径, 上一 attempt 的残留尾巴会污染判定。
+		guard = degeneration.New()
+
 		// 解析 SSE 流
 		// SSE 格式: "event: <type>\ndata: <json>\n\n" 或 "data:<json>\n"
 		// DashScope 格式使用 "data:" (无空格) 前缀
@@ -1966,6 +1976,16 @@ func (c *Client) StreamMessage(
 			}
 
 			for _, delta := range deltas {
+				// 退化守卫必须在把 delta 交给引擎之前: 触发帧本身不再下发,
+				// 引擎读到的是 errCh 里的 DegenerateOutputError, 而不是一段
+				// 已经被截断却看起来正常的助手文本。
+				if text := streamDeltaText(delta); text != "" && guard.Feed(text) {
+					degenErr := &DegenerateOutputError{Reason: guard.Reason(), Runes: guard.TriggeredAtRunes()}
+					streamErrMsg = degenErr.Error()
+					streamRec.ErrorKind = "degenerate_output"
+					errCh <- degenErr
+					return
+				}
 				// 采集 token 使用量 (message_start / message_delta)
 				if delta.Message != nil && delta.Message.Usage != nil {
 					u := delta.Message.Usage
@@ -2049,6 +2069,14 @@ func (c *Client) StreamMessage(
 		// 在此补发, 保证引擎总能收到 stop_reason 收尾。
 		if oaiTranslator != nil {
 			for _, delta := range oaiTranslator.Flush() {
+				// 翻译器补发的正文同样是模型输出, 不能绕过守卫。
+				if text := streamDeltaText(delta); text != "" && guard.Feed(text) {
+					degenErr := &DegenerateOutputError{Reason: guard.Reason(), Runes: guard.TriggeredAtRunes()}
+					streamErrMsg = degenErr.Error()
+					streamRec.ErrorKind = "degenerate_output"
+					errCh <- degenErr
+					return
+				}
 				if delta.Usage != nil {
 					if delta.Usage.OutputTokens > 0 {
 						streamRec.OutputTokens = delta.Usage.OutputTokens
@@ -2160,6 +2188,9 @@ func (c *Client) sendMessageDirect(
 ) (*types.APIResponse, error) {
 	callMeta := llmMetricsFromContext(ctx)
 	traceIDs := trace.From(ctx)
+	// 非流式路径 (RunIsolated / 少数诊断调用) 同样可能有整段重复输出。
+	// 与流式路径共用同一套判定, 但只能事后检查整个响应。
+	guard := degeneration.New()
 	var debug *promptDebugCapture
 	var debugRec LLMCallRecord
 	var debugErr string
@@ -2345,6 +2376,9 @@ func (c *Client) sendMessageDirect(
 			if c.Guard != nil {
 				c.Guard.OnSuccess()
 			}
+			// 与流式路径同理: 每个成功 attempt 用全新守卫, 避免将来从解析段
+			// 引入重试时残留尾巴跨 attempt 累积。
+			guard = degeneration.New()
 			var result types.APIResponse
 			if respReq != nil {
 				result, err = parseOpenAIResponsesResponse(req.Model, respBody)
@@ -2358,6 +2392,33 @@ func (c *Client) sendMessageDirect(
 				}
 			} else if err := json.Unmarshal(respBody, &result); err != nil {
 				return nil, fmt.Errorf("解析响应失败: %w", err)
+			}
+			if text := responseText(&result); text != "" && guard.Feed(text) {
+				degenErr := &DegenerateOutputError{Reason: guard.Reason(), Runes: guard.TriggeredAtRunes()}
+				rec := LLMCallRecord{
+					Status:       "error",
+					Request:      "messages",
+					DurationSec:  time.Since(startTS).Seconds(),
+					HTTPStatus:   200,
+					Retries:      retries,
+					StopReason:   result.StopReason,
+					ErrorKind:    "degenerate_output",
+					ErrorMessage: truncateErr(degenErr.Error(), 256),
+					GuardWaitSec: guardWaitSec,
+				}
+				if result.Model != "" {
+					rec.Model = result.Model
+				}
+				if result.Usage != nil {
+					rec.InputTokens = result.Usage.InputTokens
+					rec.OutputTokens = result.Usage.OutputTokens
+					rec.CacheReadTokens = result.Usage.CacheReadInputTokens
+					rec.CacheCreationTokens = result.Usage.CacheCreationInputTokens
+					rec.TotalTokens = rec.InputTokens + rec.OutputTokens + rec.CacheReadTokens + rec.CacheCreationTokens
+				}
+				debugErr = rec.ErrorMessage
+				emit(rec)
+				return nil, degenErr
 			}
 			c.onSuccess429Reset()
 			rec := LLMCallRecord{

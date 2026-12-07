@@ -6,8 +6,12 @@ package main
 // 只降级、不连坐"这条不变量。
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -65,4 +69,67 @@ func TestConnectMCPEmptyPathIsNotAnError(t *testing.T) {
 	if err != nil || conns != nil {
 		t.Fatalf("空路径 = 没配 MCP, 应返回 (nil, nil), got (%v, %v)", conns, err)
 	}
+}
+
+// ★ 回归用例：握手成功之后子进程必须还活着。
+//
+// 这不是"锦上添花"——2026-11-28 的握手预算用 exec.CommandContext 起子进程，
+// connectMCPOne 的 defer cancel() 一执行就把 server SIGKILL 了，所有 stdio MCP
+// 工具从此只会回 `write |1: broken pipe`，而失败文案指向"桥坏了"，没人会想到
+// 是客户端自己杀的。只有"成功路径上进程仍存活"能锁住这条不变量。
+func TestConnectMCPOneKeepsServerAliveAfterHandshake(t *testing.T) {
+	cfg := mcp.ServerConfig{
+		Name:      "alive",
+		Command:   os.Args[0],
+		Args:      []string{"-test.run=TestMCPHelperProcess"},
+		Transport: "stdio",
+		Env:       map[string]string{"GO_WANT_MCP_HELPER": "1"},
+	}
+	conn, err := connectMCPOne(context.Background(), mcp.NewClient(), cfg, 5*time.Second)
+	if err != nil {
+		t.Fatalf("握手应答者不应连接失败: %v", err)
+	}
+	defer conn.Close()
+	if conn.Process == nil || conn.Process.Process == nil {
+		t.Fatal("连接成功但没有子进程句柄")
+	}
+	// 给 CommandContext 的看门狗足够时间动手（它在 ctx 取消后几乎立刻 kill）。
+	time.Sleep(300 * time.Millisecond)
+	if err := conn.Process.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("握手成功后 server 被杀了（这正是 broken pipe 的根因）: %v", err)
+	}
+}
+
+// TestMCPHelperProcess 充当 stdio MCP server：应答 initialize / tools/list。
+// 用测试二进制自己当 server，避免依赖 node/python 之类的额外运行时。
+func TestMCPHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_MCP_HELPER") != "1" {
+		return
+	}
+	enc := json.NewEncoder(os.Stdout)
+	sc := bufio.NewScanner(os.Stdin)
+	for sc.Scan() {
+		var req struct {
+			ID     *int   `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.Unmarshal(sc.Bytes(), &req); err != nil || req.ID == nil {
+			continue // 通知（无 id）不需要应答
+		}
+		var result interface{}
+		switch req.Method {
+		case "initialize":
+			result = map[string]interface{}{
+				"protocolVersion": "2024-11-05",
+				"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
+				"serverInfo":      map[string]interface{}{"name": "helper", "version": "0"},
+			}
+		case "tools/list":
+			result = map[string]interface{}{"tools": []interface{}{}}
+		default:
+			continue
+		}
+		_ = enc.Encode(map[string]interface{}{"jsonrpc": "2.0", "id": *req.ID, "result": result})
+	}
+	os.Exit(0)
 }

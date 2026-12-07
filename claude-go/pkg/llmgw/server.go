@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/api"
+	"github.com/anthropic/claude-go/pkg/degeneration"
 )
 
 // Route 一个 provider 的路由项。
@@ -75,6 +76,10 @@ type AccessRecord struct {
 	TurnID   string `json:"turn_id,omitempty"` // X-CG-Turn-ID
 	CallID   string `json:"call_id,omitempty"` // X-CG-Call-ID
 	Err      string `json:"err,omitempty"`
+	// DegenerateReason 非空表示网关在输出中检测到重复退化并主动截断
+	// ("lines" / "words")。与 Err 分开: 上游 HTTP 仍是 200, 但这次输出不可用。
+	DegenerateReason  string `json:"degenerate_reason,omitempty"`
+	DegenerateAtRunes int    `json:"degenerate_at_runes,omitempty"`
 }
 
 // Server 网关服务。
@@ -425,12 +430,28 @@ func (s *Server) handleMessagesWithPath(w http.ResponseWriter, r *http.Request, 
 			w.Header().Add(k, v)
 		}
 	}
-	w.WriteHeader(resp.StatusCode)
 
+	// 非流式的状态行必须等读完 body 再写: 检测到退化时要把 200 改成 502,
+	// 一旦 WriteHeader 先落笔就改不了了。
 	if probe.Stream && resp.StatusCode == http.StatusOK {
-		s.pipeStream(w, resp.Body, &rec)
+		w.WriteHeader(resp.StatusCode)
+		s.pipeStream(w, resp.Body, &rec, upstreamPath)
 	} else {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+		if resp.StatusCode == http.StatusOK && detectDegenerateResponse(respBody, &rec) {
+			rec.Status = http.StatusBadGateway
+			rec.Err = fmt.Sprintf("degenerate_output: %s after %d characters",
+				rec.DegenerateReason, rec.DegenerateAtRunes)
+			rec.DurMS = time.Since(start).Milliseconds()
+			s.writeLog(&rec)
+			w.Header().Del("Content-Length")
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Claude-Go-Degenerate", rec.DegenerateReason)
+			w.WriteHeader(http.StatusBadGateway)
+			writeDegenerateJSON(w, upstreamPath, rec.DegenerateReason, rec.DegenerateAtRunes)
+			return
+		}
+		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(respBody)
 		// 非流式: 直接解析 usage (兼容 Anthropic input_tokens/output_tokens 与
 		// OpenAI prompt_tokens/completion_tokens 两套字段名)
@@ -468,8 +489,13 @@ func (s *Server) handleMessagesWithPath(w http.ResponseWriter, r *http.Request, 
 }
 
 // pipeStream 边转发边 tee 解析 SSE usage。逐行 flush 保证流式体验。
-func (s *Server) pipeStream(w http.ResponseWriter, body io.Reader, rec *AccessRecord) {
+//
+// 同时做文本退化守卫: 解码正文/思考 delta, 一旦检测到重复循环就停止转发,
+// 并在当前 SSE 事件之后补一个协议对应的错误事件。必须在网关做, 因为
+// 上游不会自己停 —— 一个 1M 上下文的循环可以持续输出几十万 token。
+func (s *Server) pipeStream(w http.ResponseWriter, body io.Reader, rec *AccessRecord, upstreamPath string) {
 	flusher, _ := w.(http.Flusher)
+	guard := degeneration.New()
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
 	for sc.Scan() {
@@ -479,7 +505,21 @@ func (s *Server) pipeStream(w http.ResponseWriter, body io.Reader, rec *AccessRe
 		if flusher != nil && len(line) == 0 { // SSE 事件以空行结束, 按事件粒度 flush
 			flusher.Flush()
 		}
-		if data, ok := bytes.CutPrefix(line, []byte("data: ")); ok {
+		if data, ok := sseData(line); ok {
+			if text := extractStreamText(data); text != "" && guard.Feed(text) {
+				rec.DegenerateReason = guard.Reason()
+				rec.DegenerateAtRunes = guard.TriggeredAtRunes()
+				rec.Err = fmt.Sprintf("degenerate_output: %s after %d characters",
+					rec.DegenerateReason, rec.DegenerateAtRunes)
+				// 当前 data 行已写出, 但事件还没以空行收尾; 先补空行,
+				// 否则错误事件会被并进同一个 SSE 事件。
+				_, _ = w.Write([]byte("\n"))
+				writeDegenerateEvent(w, upstreamPath, rec.DegenerateReason, rec.DegenerateAtRunes)
+				if flusher != nil {
+					flusher.Flush()
+				}
+				return
+			}
 			var ev struct {
 				Type    string `json:"type"`
 				Message struct {

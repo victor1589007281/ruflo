@@ -48,6 +48,62 @@ func NewSessionStore(projectDir string) (*SessionStore, error) {
 	}, nil
 }
 
+// NewSessionStoreAt 在指定目录落盘 (不再按 projectDir 哈希分桶)。
+//
+// 团队成员的 transcript 必须跟着团队目录走: 部署里只有 teams 目录被挂回宿主,
+// HOME/.claude-go/projects 留在容器内 —— 诊断侧按 team.json 的链接读不到。
+// dir 为空返回错误, 由调用方决定"没有 transcript 就退回无链接", 而不是写进
+// 当前目录制造一份散落文件。
+func NewSessionStoreAt(dir string) (*SessionStore, error) {
+	return NewSessionStoreAtID(dir, generateSessionID())
+}
+
+// NewSessionStoreAtID 与 NewSessionStoreAt 相同, 但使用调用方给定的会话 id。
+//
+// 为什么需要显式传 id: 团队执行层用**放置感知工厂** (worker.RuntimeFactory) 包了
+// 一层 runtimeRunner, 它把任务交给内层 runtime 执行, 外层拿不到内层 runner 的
+// SessionID()。团队必须先确定 id、经 ctx 下发, 才能保证 team.json 里的
+// sessionId 与 members/<sid>.jsonl 的文件名是同一个值。
+//
+// id 会被拼进文件名, 因此只接受 [A-Za-z0-9_-] 且长度 8..128 —— ctx 里的值可能
+// 来自上层调用方, 不做校验就是一个路径穿越面。
+func NewSessionStoreAtID(dir, sessionID string) (*SessionStore, error) {
+	dir = strings.TrimSpace(dir)
+	sessionID = strings.TrimSpace(sessionID)
+	if dir == "" {
+		return nil, fmt.Errorf("session: transcript dir is empty")
+	}
+	if !validSessionID(sessionID) {
+		return nil, fmt.Errorf("session: invalid transcript session id %q", sessionID)
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, fmt.Errorf("session: mkdir %s: %w", dir, err)
+	}
+	return &SessionStore{
+		baseDir:   dir,
+		sessionID: sessionID,
+		version:   "claude-go/1.0",
+	}, nil
+}
+
+// GenerateSessionID 返回一个新的会话 id (供团队层在创建 runner 之前发号)。
+func GenerateSessionID() string { return generateSessionID() }
+
+// validSessionID 限制会话 id 的字符集: 它最终是文件名的一部分。
+func validSessionID(id string) bool {
+	if n := len(id); n < 8 || n > 128 {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // SessionID 返回本次会话的 ID。
 func (s *SessionStore) SessionID() string { return s.sessionID }
 
@@ -67,6 +123,9 @@ func (s *SessionStore) AppendEntry(entry TranscriptEntry) error {
 
 	entry.SessionID = s.sessionID
 	entry.Version = s.version
+	// 每条新写入都带 schema 版本: 诊断侧靠「有没有这个字段」区分旧版 transcript
+	// 与「新版但这一维确实没有事件」。
+	entry.Schema = transcriptSchema
 	if entry.Timestamp == "" {
 		entry.Timestamp = time.Now().UTC().Format(time.RFC3339)
 	}
@@ -84,7 +143,7 @@ func (s *SessionStore) AppendUserMessage(msg types.Message, cwd, model string) {
 	_ = s.AppendEntry(TranscriptEntry{
 		Type:    "user",
 		UUID:    msg.UUID,
-		Message: msg,
+		Message: &msg,
 		Cwd:     cwd,
 		Model:   model,
 	})
@@ -95,9 +154,32 @@ func (s *SessionStore) AppendAssistantMessage(msg types.Message) {
 	_ = s.AppendEntry(TranscriptEntry{
 		Type:    "assistant",
 		UUID:    msg.UUID,
-		Message: msg,
+		Message: &msg,
 		Model:   msg.Model,
 	})
+}
+
+// AppendHookTrace 记录一条「做了事」的内置 hook 事件。
+//
+// 调用方负责过滤: 被跳过 (Skipped) 与 no_op 不应传进来。这里不重复判——
+// 「做了什么算 notable」属于 hook 语义, 存储层只负责落盘。
+func (s *SessionStore) AppendHookTrace(e HookTraceEntry) {
+	if e.Name == "" {
+		return
+	}
+	entry := e
+	_ = s.AppendEntry(TranscriptEntry{Type: "hook", Hook: &entry})
+}
+
+// AppendToolResultMeta 记录一条工具结果的度量 (大小/是否截断)。
+//
+// 空结果直接丢弃: 0 字节既不能说明压缩, 也不值得占一行。
+func (s *SessionStore) AppendToolResultMeta(e ToolResultEntry) {
+	if e.Bytes <= 0 && !e.IsError {
+		return
+	}
+	entry := e
+	_ = s.AppendEntry(TranscriptEntry{Type: "tool_result", Tool: &entry})
 }
 
 // LoadSession 从 JSONL 文件加载会话。
@@ -148,8 +230,8 @@ func (s *SessionStore) ResumeSession(sessionID string) ([]types.Message, error) 
 func BuildMessageChain(entries []TranscriptEntry) []types.Message {
 	var msgs []types.Message
 	for _, e := range entries {
-		if e.Type == "user" || e.Type == "assistant" {
-			msgs = append(msgs, e.Message)
+		if (e.Type == "user" || e.Type == "assistant") && e.Message != nil {
+			msgs = append(msgs, *e.Message)
 		}
 	}
 	return msgs
@@ -179,10 +261,16 @@ func (s *SessionStore) ListSessions() ([]SessionMeta, error) {
 		if err != nil || len(entries) == 0 {
 			continue
 		}
-		meta.MessageCount = len(entries)
+		// 只数消息条目: hook/tool_result 是观测记录 (schema>=2), 不是对话消息,
+		// 计进 MessageCount 会让会话列表的数字凭空变大。
+		for _, e := range entries {
+			if e.Type == "user" || e.Type == "assistant" {
+				meta.MessageCount++
+			}
+		}
 		meta.CreatedAt, _ = time.Parse(time.RFC3339, entries[0].Timestamp)
 		for _, e := range entries {
-			if e.Type == "user" {
+			if e.Type == "user" && e.Message != nil {
 				for _, cb := range e.Message.Content {
 					if cb.Type == types.ContentBlockText && cb.Text != "" {
 						meta.FirstPrompt = cb.Text
@@ -226,8 +314,12 @@ func (s *SessionStore) Close() {
 	}
 }
 
-// sessionPath 拼出会话 JSONL 的落盘路径: <baseDir>/<projectKey>/<sid>.jsonl。
+// sessionPath 拼出会话 JSONL 的落盘路径: <baseDir>/<projectKey>/<sid>.jsonl；
+// NewSessionStoreAt 建的存储没有 projectKey，直接落在 baseDir 下。
 func (s *SessionStore) sessionPath(sid string) string {
+	if s.projectKey == "" {
+		return filepath.Join(s.baseDir, sid+".jsonl")
+	}
 	return filepath.Join(s.baseDir, s.projectKey, sid+".jsonl")
 }
 

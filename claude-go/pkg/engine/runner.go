@@ -98,6 +98,12 @@ type IsolatedRunOptions struct {
 	// 明确禁止工具调用, 只需要产出最终设计文档/调研报告/JSON.
 	DisableTools bool
 
+	// Transcript 可选: 把本 run 的 user/assistant/tool_result 落到一份会话
+	// transcript。团队成员的 transcript 要能被 team.json 关联到各自的轨迹;
+	// CLI 路径 8 路并发共用一个引擎, 不能挂 e.SessionStore (会串台), 所以由
+	// 调用方为每次 run 单独构造一份。nil = 不落盘 (改造前行为)。
+	Transcript SessionStoreInterface
+
 	// Stage 本次运行的稳定阶段标识, 用于中间态持久化的身份 (H3-2)。
 	//
 	// 由编排层填 (团队执行时是 stage 名), **不要填运行时生成的值** ——
@@ -273,6 +279,13 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		runState.HandoffUsed = true
 		logging.For("engine").Info("本次执行采纳了上一次留下的交接说明",
 			"key", runKey, "bytes", len(body))
+	}
+
+	// 成员 transcript: 起始 user 消息只落一条 (messages 末尾那条就是本次输入,
+	// 恢复/交接说明是内部上下文, 不重复记)。失败也要留下这一条 —— 诊断要回答
+	// 「成员收到了什么」, 只记成功运行会让失败成员变成无头案。
+	if opts.Transcript != nil {
+		opts.Transcript.AppendUserMessage(messages[len(messages)-1], e.Config.Cwd, client.Model)
 	}
 
 	// 终态落盘。放在这里而不是各 return 点上: 这条路径有 8 处提前返回, 逐个加
@@ -621,13 +634,18 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 
 		// 6. 构造 assistant 消息追加进 messages
 		if len(assistantBlocks) > 0 {
-			messages = append(messages, types.Message{
+			assistantMsg := types.Message{
 				Type:       types.MessageTypeAssistant,
 				UUID:       internal_hook.GenerateUUID(),
 				Content:    assistantBlocks,
 				StopReason: resp.StopReason,
 				CreatedAt:  time.Now(),
-			})
+				Model:      turnClient.Model,
+			}
+			messages = append(messages, assistantMsg)
+			if opts.Transcript != nil {
+				opts.Transcript.AppendAssistantMessage(assistantMsg)
+			}
 		}
 
 		// 7. 没有 tool_use → 完成, 返回最后文本.
@@ -761,6 +779,16 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		ledger.observeFetches(toolUseBlocks, toolResults)
 		// RunTools 返回的是 user-role tool_result 消息, 直接追加
 		messages = append(messages, toolResults...)
+		if opts.Transcript != nil {
+			// tool_result 也是 user 消息: 落进 transcript 才有「工具返回了什么」,
+			// 只留 assistant 的 tool_use 会让轨迹断在调用点。
+			for _, tr := range toolResults {
+				opts.Transcript.AppendUserMessage(tr, e.Config.Cwd, turnClient.Model)
+			}
+			if sink, ok := opts.Transcript.(transcriptMetaSink); ok {
+				e.recordToolResults(sink, toolUseBlocks, toolResults)
+			}
+		}
 
 		// H3-2 中间态落盘。位置在**工具结果全部落进 messages 之后** ——
 		// 那条"每个 tool_use 必须有对应 tool_result"的协议约定在这之前还没成立,

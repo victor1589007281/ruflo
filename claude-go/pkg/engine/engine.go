@@ -1495,6 +1495,11 @@ func (e *QueryEngine) injectHookContext(messages []types.Message, hookOut *types
 //	设计权衡：模型切换以"回合"为粒度而不是以"请求"为粒度, 用一次可能的切换成本换同模型
 //	      连续回合的前缀 KV 缓存命中。
 func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, ch chan<- types.Message, streamCh chan<- types.StreamEvent) ([]types.Message, types.Terminal) {
+	// P1 观测面落盘 (hook 选择 / 工具结果截断): 在 ctx 上叠加 transcript 观测者,
+	// 原有 ndjson 观测者保持不变。没有扩展能力的存储类型直接跳过。
+	ctx = e.attachTranscriptObservers(ctx)
+	transcriptSink, _ := e.SessionStore.(transcriptMetaSink)
+
 	turnCount := 0
 	// toolCallsUsed 是本 run 已**执行**的工具调用数（Moqi R-H10 的工具预算口径）。
 	toolCallsUsed := 0
@@ -2107,6 +2112,24 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		//   - RateLimit/Overload/Network → 按族 backoff
 		// ============================================================
 		if streamErr != nil {
+			// 文本退化是终态, 必须排在 PTL/fallback/断路器之前。
+			//
+			// 同一个 prompt 在同一模型上重复调用往往会再次进入同一个循环
+			// (低熵自强化), 走重试/换模型只会把同样的 token 再烧一遍。这里直接
+			// 返回终端原因, 让上层把"模型输出退化"作为一个独立失败类型处理。
+			var degenErr *api.DegenerateOutputError
+			if errors.As(streamErr, &degenErr) {
+				logging.For("engine").Warn("model output degenerated into a repetition loop",
+					"model", currentModel, "reason", degenErr.Reason, "runes", degenErr.Runes)
+				if e.HookRunner != nil {
+					e.HookRunner.ExecutePostTurnHooks(messages, turnCount)
+					e.HookRunner.ExecuteOnErrorHooks(messages, "degenerate_output", streamErr)
+					e.HookRunner.ExecuteStopFailureHooks(messages)
+				}
+				e.firePhasePostTurn(ctx, messages, turnCount, currentModel, "degenerate_output", assistantBlocks, turnToolSigs, turnUserIntent, turnPlanMsgs, turnStart, true)
+				return messages, types.Terminal{Reason: "degenerate_output", Error: streamErr}
+			}
+
 			// PTL (Prompt Too Long) → 触发 reactive compact
 			// 对应 TS: catch PromptTooLongError → runCompaction
 			var ptlErr *api.PromptTooLongError
@@ -2801,6 +2824,11 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 				}
 			}
 		}
+
+		// 工具结果度量落 transcript (大小 / 是否截断 / 原始字节)。
+		// 必须在 RunTools 之后、下一次压缩之前取 cb.Content —— 这里拿到的就是
+		// 模型实际看到的那份内容, 截断标记也在其中。
+		e.recordToolResults(transcriptSink, toolUseBlocks, toolResults)
 
 		// PostTurn Hook: 单轮正常结束，即将进入下一轮
 		if e.HookRunner != nil {

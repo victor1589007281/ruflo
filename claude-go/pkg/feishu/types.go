@@ -319,6 +319,10 @@ type CardElement struct {
 type SyncSection struct {
 	// KnowledgeRepo 知识库根目录。
 	KnowledgeRepo string `json:"knowledgeRepo,omitempty"`
+	// DocServeReloadURL 同步完成后通知 DocServe 重读 schema/ (空 = 不通知, 退回文件监听)。
+	DocServeReloadURL string `json:"docserveReloadUrl,omitempty"`
+	// DocServeReloadToken 远程 reload 的共享令牌 (DocServe 侧 DOCSERVE_RELOAD_TOKEN)。
+	DocServeReloadToken string `json:"docserveReloadToken,omitempty"`
 	// IMA IMA 笔记同步配置。
 	IMA sync.IMAConfig `json:"ima,omitempty"`
 	// WeRead 微信读书同步配置。
@@ -1212,6 +1216,8 @@ func (jc *JSONConfig) ApplyToBot(bc *BotConfig) {
 		if jc.Sync.KnowledgeRepo != "" {
 			bc.Sync.KnowledgeRepo = jc.Sync.KnowledgeRepo
 		}
+		bc.Sync.DocServeReloadURL = jc.Sync.DocServeReloadURL
+		bc.Sync.DocServeReloadToken = jc.Sync.DocServeReloadToken
 		bc.Sync.IMA = jc.Sync.IMA
 		bc.Sync.WeRead = jc.Sync.WeRead
 	}

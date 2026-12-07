@@ -32,6 +32,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/metrics"
 	"github.com/anthropic/claude-go/pkg/observability"
 	"github.com/anthropic/claude-go/pkg/sandbox"
+	"github.com/anthropic/claude-go/pkg/session"
 	"github.com/anthropic/claude-go/pkg/textutil"
 	"github.com/anthropic/claude-go/pkg/trace"
 )
@@ -2193,6 +2194,21 @@ func (we *WorkflowExecutor) runAgent(ctx context.Context, role, prompt string, t
 		// Cwd: 远程执行时要靠它声明工作区 (编译门禁跑在 <team.Cwd>/go.mod 上)。
 		Cwd: team.Cwd,
 	})
+	// 成员 transcript 落在团队目录下: 部署里只有 teams 目录被挂回宿主,
+	// HOME/.claude-go/projects 留在容器内 —— 放 projects 诊断侧根本读不到。
+	// 支持落盘的 runner 从这里取目录; 不支持的读到空值, 行为不变。
+	team.mu.Lock()
+	memberDir := ""
+	if team.dataDir != "" {
+		memberDir = filepath.Join(team.dataDir, "members")
+	}
+	team.mu.Unlock()
+	stageCtx = WithMemberTranscriptDir(stageCtx, memberDir)
+	// 会话 id 由团队层先发号再下发, 而不是等 runner 回传: 放置感知工厂
+	// (worker.runtimeRunner) 包了一层, 外层读不到内层 runner 的 SessionID()。
+	// runner 仍然可以自行发号 (自定义实现); 那种情况下以它回传的值为准。
+	memberSessionID := session.GenerateSessionID()
+	stageCtx = WithMemberSessionID(stageCtx, memberSessionID)
 
 	runner, err := we.factory(stageCtx, role, "")
 	if err != nil {
@@ -2218,26 +2234,62 @@ func (we *WorkflowExecutor) runAgent(ctx context.Context, role, prompt string, t
 	result, err := executeRunnerBounded(stageCtx, runner, prompt, timeout)
 	duration := time.Since(start)
 
-	// 更新 agent 状态 (结束: 清空实时阶段, 刷新心跳)
-	team.mu.Lock()
-	if ag, ok := team.Agents[role]; ok {
-		ag.Phase = ""
-		ag.LastBeat = time.Now()
-		if err != nil {
-			ag.Status = AgentStatusFailed
-			ag.Error = err.Error()
-		} else {
-			ag.Status = AgentStatusCompleted
-			ag.Result = truncateResult(result, 1000)
-		}
+	// 成员 transcript 的会话 id: 优先用 runner 回传的值 (自定义 runner 可能自行
+	// 发号), 它为空时退回团队层下发的那一个。放置感知工厂包了一层 runtimeRunner,
+	// 内层 sessionAgentRunner 用的正是 ctx 里的 id —— 所以回退值与文件名一致。
+	sessionID := ""
+	if p, ok := runner.(SessionIDProvider); ok {
+		sessionID = strings.TrimSpace(p.SessionID())
 	}
-	team.mu.Unlock()
-	team.persist()
+	if sessionID == "" {
+		sessionID = memberSessionID
+	}
+	stageName := stageFrom(ctx)
+	runID := trace.From(stageCtx).RunID
+
+	// 每次成员执行都留一条 MemberSession, 并在同一把锁里刷新 agent 状态。
+	// 重试会再调一次 runAgent, 于是每次尝试各有自己的 sessionId —— 只记最后一次
+	// 会让失败尝试的 transcript 变成没人引用的孤儿文件。
+	recordMember := func(status string, out string, execErr error) {
+		team.mu.Lock()
+		if ag, ok := team.Agents[role]; ok {
+			ag.Phase = ""
+			ag.LastBeat = time.Now()
+			ag.SessionID = sessionID
+			if execErr != nil {
+				ag.Status = AgentStatusFailed
+				ag.Error = execErr.Error()
+			} else if status == string(TaskFailed) {
+				ag.Status = AgentStatusFailed
+			} else {
+				ag.Status = AgentStatusCompleted
+				ag.Result = truncateResult(out, 1000)
+			}
+		}
+		team.MemberSessions = append(team.MemberSessions, MemberSession{
+			Role:        role,
+			Stage:       stageName,
+			SessionID:   sessionID,
+			RunID:       runID,
+			Status:      status,
+			StartedAt:   start,
+			Duration:    duration.Round(time.Second).String(),
+			OutputChars: len(out),
+		})
+		// 重试密集的团队会把这张表拉得很长; 诊断只需要最近若干次,
+		// 更早的 transcript 文件仍在 members/ 下, 只是不再被 team.json 引用。
+		if n := len(team.MemberSessions); n > 200 {
+			team.MemberSessions = append([]MemberSession(nil), team.MemberSessions[n-200:]...)
+		}
+		team.mu.Unlock()
+		team.persist()
+	}
 
 	if err != nil {
+		recordMember(string(TaskFailed), result, err)
 		// cause 保留原始 error (含 budget 哨兵), 供 executeStageWithRetry 判定
 		// "这个失败重试多少次都一样"。Error 字符串是给人看的, cause 是给控制流看的。
-		return StageResult{Role: role, Status: TaskFailed, Error: err.Error(), cause: err, StartedAt: start, Duration: duration.Round(time.Second).String()}
+		return StageResult{Role: role, Status: TaskFailed, Error: err.Error(), cause: err, SessionID: sessionID, StartedAt: start, Duration: duration.Round(time.Second).String()}
 	}
 
 	// 产出验证: 防止 Agent "角色扮演空转"（仅声明就绪但无实际产出）
@@ -2245,25 +2297,30 @@ func (we *WorkflowExecutor) runAgent(ctx context.Context, role, prompt string, t
 		// V2 关键修复: 如果产出是 API 错误文本 (限流/超时/熔断), 将其转换为 API 错误,
 		// 使 executeStageWithRetry 能识别为瞬态错误并自动重试。
 		if reason == "__API_ERROR__" {
+			recordMember(string(TaskFailed), result, nil)
 			return StageResult{
 				Role: role, Status: TaskFailed,
 				Error:     fmt.Sprintf("API 错误 (限流/超时/熔断): %s", truncateResult(result, 200)),
 				Output:    result,
+				SessionID: sessionID,
 				StartedAt: start, Duration: duration.Round(time.Second).String(),
 			}
 		}
 		we.notify(we.chatID, fmt.Sprintf("⚠️ Agent **%s** 产出不合格: %s — 标记为失败并重试", role, reason))
+		recordMember(string(TaskFailed), result, nil)
 		return StageResult{
 			Role: role, Status: TaskFailed,
 			Error:     fmt.Sprintf("产出验证失败: %s", reason),
 			Output:    result,
+			SessionID: sessionID,
 			StartedAt: start, Duration: duration.Round(time.Second).String(),
 		}
 	}
 
+	recordMember(string(TaskCompleted), result, nil)
 	return StageResult{
 		Role: role, Status: TaskCompleted,
-		Output: result, StartedAt: start,
+		Output: result, SessionID: sessionID, StartedAt: start,
 		Duration: duration.Round(time.Second).String(),
 	}
 }

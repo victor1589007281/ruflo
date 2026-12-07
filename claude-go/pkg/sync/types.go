@@ -59,8 +59,13 @@ type ExternalItem struct {
 // Config 是 sync 模块配置。
 type Config struct {
 	KnowledgeRepo string
-	IMA           IMAConfig
-	WeRead        WeReadConfig
+	// DocServeReloadURL 同步提交后通知 DocServe 重读 schema/ 的地址(如 http://host:3456)。
+	// 空 = 不通知, 退回文件监听。跨容器时 inotify 可能收不到事件, 靠这条保证"同步完即可引用"。
+	DocServeReloadURL string
+	// DocServeReloadToken 对应 DocServe 的 DOCSERVE_RELOAD_TOKEN, 以 X-Reload-Token 发送。
+	DocServeReloadToken string
+	IMA                 IMAConfig
+	WeRead              WeReadConfig
 }
 
 // IMAConfig 是 IMA 同步配置。

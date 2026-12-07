@@ -922,6 +922,7 @@ func runCmd() *cobra.Command {
 						eng: eng, role: role, stage: meta.Stage,
 						systemPrompt: systemPrompt, systemPromptOnly: flagSystemPromptOnly,
 						modelCfg: mcfg, stageDecl: decl,
+						transcriptDir:       agent.MemberTranscriptDirFromContext(ctx),
 						longHorizonMaxTurns: cliLongHorizonTurns,
 					}, nil
 				}
@@ -5420,10 +5421,23 @@ type cliAgentRunner struct {
 	// "资产声明的 hook 没跑", 不报任何错。
 	declHooks []types.HookConfig
 
-	// mu 保护 inject。中继 (agent 包的 startMidRunMailRelay) 在另一个 goroutine 上
-	// 读它, 而 Execute 在起/收时写它 —— 不锁就是数据竞态。
-	mu     sync.Mutex
-	inject *engine.InjectQueue // 仅在 Execute 进行中非 nil (21.8.12 P5)
+	// transcriptDir 成员 transcript 的落盘目录 (装配期从 ctx 捕获)。
+	// 空 = 不落盘 (单跑路径没有团队目录), 维持旧行为。
+	transcriptDir string
+
+	// mu 保护 inject 与 sessionID。中继 (agent 包的 startMidRunMailRelay) 在另一个
+	// goroutine 上读 inject, 而 Execute 在起/收时写它 —— 不锁就是数据竞态。
+	mu        sync.Mutex
+	inject    *engine.InjectQueue // 仅在 Execute 进行中非 nil (21.8.12 P5)
+	sessionID string              // 本次 Execute 落盘的 transcript 会话 id
+}
+
+// SessionID 实现 agent.SessionIDProvider: 由 agent.runAgent 收进 team.json 的
+// memberSessions。空值 = 本次没有落盘。
+func (r *cliAgentRunner) SessionID() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sessionID
 }
 
 // CanInjectMidRun / InjectMidRun 实现 agent.MidRunMailInjector (21.8.12 P5)。
@@ -5674,6 +5688,30 @@ func (r *cliAgentRunner) Execute(ctx context.Context, userPrompt string) (string
 		r.mu.Unlock()
 	}()
 
+	// 成员 transcript: 每次 Execute 单独一份 (8 路并发共用同一个 eng, 挂
+	// eng.SessionStore 会串台)。目录由 agent.runAgent 写进 ctx; 空目录不落盘。
+	var transcriptSink engine.SessionStoreInterface
+	if r.transcriptDir != "" {
+		// 团队层已发号时沿用它: 放置感知工厂包了一层 runtimeRunner, 外层读不到
+		// 内层 runner 的 SessionID(), team.json 只能引用提前下发的那个 id。
+		var st *session.SessionStore
+		var err error
+		if sid := agent.MemberSessionIDFromContext(ctx); sid != "" {
+			st, err = session.NewSessionStoreAtID(r.transcriptDir, sid)
+		} else {
+			st, err = session.NewSessionStoreAt(r.transcriptDir)
+		}
+		if err == nil {
+			transcriptSink = st
+			r.mu.Lock()
+			r.sessionID = st.SessionID()
+			r.mu.Unlock()
+			defer st.Close()
+		} else {
+			log.Printf("[Teams] 成员 transcript 落盘目录不可用 (%s): %v", r.transcriptDir, err)
+		}
+	}
+
 	var finalResponse *engine.FinalResponseContract
 	if role == "ops-rca" {
 		finalResponse = &engine.FinalResponseContract{
@@ -5704,7 +5742,8 @@ func (r *cliAgentRunner) Execute(ctx context.Context, userPrompt string) (string
 		// 平台侧的审计/门禁 hook 在这条执行路径上静默消失。解析与资产 hooks: 段
 		// 走同一份实现 —— 两处各写一份的话, `<event>:<type>:<target>[:<if>]` 的
 		// 切分规则会漂移成"同一种写法在资产里读得出、在 stage 里读不出"。
-		Hooks: r.effectiveHooks(),
+		Hooks:      r.effectiveHooks(),
+		Transcript: transcriptSink,
 	})
 	if err != nil {
 		// 把目前为止收集到的文本一并带回, 方便上游写 checkpoint / debug.
@@ -5730,8 +5769,8 @@ func printStreamEvents(ch <-chan types.StreamEvent) {
 //     (P1 起 data 带 tool/tool_use_id/args_hash/result_bytes, 全部无原文);
 //   - thinking 块完成时上报 phase:"thinking" 摘要 (≤200 字符, 纪律同工具摘要;
 //     quiet 模式下 thinking 本来整条丢弃, 只有 hook 非 nil 才累积摘要);
-//   供 --event-format ndjson 的 progress 事件消费。hook 在流式消费循环内同步调用,
-//   实现必须轻量 (emitter.emit 持锁写一行, 不阻塞消费)。
+//     供 --event-format ndjson 的 progress 事件消费。hook 在流式消费循环内同步调用,
+//     实现必须轻量 (emitter.emit 持锁写一行, 不阻塞消费)。
 func consumeStreamEvents(ch <-chan types.StreamEvent, quiet bool, hook func(kind string, data map[string]any)) (finalText, errKind string) {
 	inThinking := false
 	hasOutput := false

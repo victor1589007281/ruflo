@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -126,7 +127,40 @@ func RunSync(cfg Config, source string, adapter Adapter) (*Result, error) {
 		commitKnowledge(cfg.KnowledgeRepo, source)
 	}
 
+	// 让下游立刻看到新索引, 不等文件事件。
+	notifyDocServe(cfg, source)
+
 	return res, nil
+}
+
+// notifyDocServe 同步落盘后主动通知 DocServe 重读 schema/。
+// 同步可能跑在控制面 Pod、DocServe 跑在宿主, inotify 跨挂载/网络盘不保证送达;
+// 失败只告警 —— DocServe 侧还有 watcher 与轮询兜底, 不影响同步结果。
+func notifyDocServe(cfg Config, source string) {
+	if cfg.DocServeReloadURL == "" {
+		return
+	}
+	url := strings.TrimRight(cfg.DocServeReloadURL, "/") + "/api/knowledge/reload"
+	req, err := http.NewRequest(http.MethodPost, url, nil)
+	if err != nil {
+		log.Printf("[sync] %s: 构造 DocServe 通知失败: %v", source, err)
+		return
+	}
+	if cfg.DocServeReloadToken != "" {
+		req.Header.Set("X-Reload-Token", cfg.DocServeReloadToken)
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Printf("[sync] %s: 通知 DocServe 失败(同步已完成, 有文件监听兜底): %v", source, err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		log.Printf("[sync] %s: DocServe reload 返回 %d", source, resp.StatusCode)
+		return
+	}
+	log.Printf("[sync] %s: DocServe 已重载索引", source)
 }
 
 // commitKnowledge 尽力把本次同步产物 (raw/ + schema/) 提交并推送到 knowledge 仓库。

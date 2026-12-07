@@ -136,26 +136,32 @@ func NewTaskStoreDAGAdapter(
 func (a *TaskStoreDAGAdapter) AddTask(subject, description, owner string) (string, error) {
 	return a.store.AddTask(subject, description, owner)
 }
+
 // SetTaskStatus 委托底层存储更新任务状态。
 func (a *TaskStoreDAGAdapter) SetTaskStatus(id, status string) error {
 	return a.store.SetTaskStatus(id, status)
 }
+
 // AddTaskWithDeps 委托底层存储创建带依赖 (DAG) 的任务。
 func (a *TaskStoreDAGAdapter) AddTaskWithDeps(subject, description, owner string, dependsOn []string, priority int) (string, error) {
 	return a.store.AddTaskWithDeps(subject, description, owner, dependsOn, priority)
 }
+
 // AddTaskFull 委托底层存储创建带依赖与写域 (F13) 的任务。
 func (a *TaskStoreDAGAdapter) AddTaskFull(subject, description, owner string, dependsOn []string, priority int, writeScopes []string) (string, error) {
 	return a.store.AddTaskFull(subject, description, owner, dependsOn, priority, writeScopes)
 }
+
 // ReadyTasks 调用注入的 readyFn 返回就绪任务 (builtin.TaskSummary → DAGTaskSummary 的类型转换在调用方)。
 func (a *TaskStoreDAGAdapter) ReadyTasks() []DAGTaskSummary {
 	return a.readyFunc()
 }
+
 // SetTaskStatusAndUnblock 委托底层存储原子更新状态并解锁下游。
 func (a *TaskStoreDAGAdapter) SetTaskStatusAndUnblock(id, status string) (int, error) {
 	return a.store.SetTaskStatusAndUnblock(id, status)
 }
+
 // GetAllTasks 调用注入的 getAllFn 返回全部任务; 未注入时返回 nil。
 func (a *TaskStoreDAGAdapter) GetAllTasks() []DAGTaskSummary {
 	if a.getAllFunc != nil {
@@ -163,10 +169,12 @@ func (a *TaskStoreDAGAdapter) GetAllTasks() []DAGTaskSummary {
 	}
 	return nil
 }
+
 // ReevaluateBlockedTasks 委托底层存储重新评估 blocked 任务 (resume 场景)。
 func (a *TaskStoreDAGAdapter) ReevaluateBlockedTasks() int {
 	return a.store.ReevaluateBlockedTasks()
 }
+
 // SweepStaleTasks 委托底层存储做一次台账对账, 返回本次改动条数。
 func (a *TaskStoreDAGAdapter) SweepStaleTasks(pendingTTL, blockedTTL time.Duration) int {
 	return a.store.SweepStaleTasks(pendingTTL, blockedTTL)
@@ -192,6 +200,66 @@ type CreateAgentFunc func(ctx context.Context, role, systemPrompt string) (Agent
 // AgentRunner 后台 Agent 执行接口
 type AgentRunner interface {
 	Execute(ctx context.Context, userPrompt string) (string, error)
+}
+
+// SessionIDProvider 由**能把本次执行落成 transcript** 的 runner 实现。
+//
+// 可选接口而不是扩 AgentRunner: 测试替身与自定义 runner 没有会话落盘也必须能
+// 编译运行; 不实现时 team.json 里只是没有 sessionId (而不是编一个假 id 指向
+// 不存在的文件 —— 那会让诊断把"没采到"读成"轨迹是空的")。
+type SessionIDProvider interface {
+	// SessionID 返回本次执行对应的 transcript 会话 id; 空 = 本次没有落盘。
+	SessionID() string
+}
+
+// MemberTranscriptDirKey 是成员 transcript 的落盘目录 (由团队执行层写入 ctx)。
+//
+// 用 ctx 而不是扩 CreateAgentFunc 签名: 工厂签名被 CLI/dashboard/各下游平台
+// 共用, 加参数是破坏性改动; 而目录只对"支持落盘的 runner"有意义, 不支持的
+// runner 读到空值就维持原行为。
+type MemberTranscriptDirKey struct{}
+
+// WithMemberTranscriptDir 指定本次成员执行把 transcript 落到哪个目录。
+// 空目录等价于不设置 (维持原行为)。
+func WithMemberTranscriptDir(ctx context.Context, dir string) context.Context {
+	if strings.TrimSpace(dir) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, MemberTranscriptDirKey{}, dir)
+}
+
+// MemberTranscriptDirFromContext 取成员 transcript 目录; 没有则返回空串。
+func MemberTranscriptDirFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	dir, _ := ctx.Value(MemberTranscriptDirKey{}).(string)
+	return dir
+}
+
+// MemberSessionIDKey 是本次成员执行的 transcript 会话 id (由团队执行层写入 ctx)。
+//
+// 为什么由团队发号而不是让 runner 自己生成: 团队路径上 factory 可能被包成
+// worker.runtimeRunner (放置感知), 外层 runner 读不回内层 runner 的 SessionID();
+// 先发号再经 ctx 下发, team.json 的 sessionId 与文件名才必然一致。
+type MemberSessionIDKey struct{}
+
+// WithMemberSessionID 指定本次成员执行使用的 transcript 会话 id。
+// 空值等价于不设置 (runner 自行发号, 维持原行为)。
+func WithMemberSessionID(ctx context.Context, id string) context.Context {
+	if strings.TrimSpace(id) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, MemberSessionIDKey{}, id)
+}
+
+// MemberSessionIDFromContext 取本次成员执行的 transcript 会话 id; 没有则返回空串。
+func MemberSessionIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(MemberSessionIDKey{}).(string)
+	return strings.TrimSpace(id)
 }
 
 // NotifyFunc 通知回调 (向飞书推送消息)
@@ -519,21 +587,27 @@ func (ptm *ProductionTeamManager) clearStarting(name string) {
 
 // ProductionTeam 生产级团队
 type ProductionTeam struct {
-	Name       string              `json:"name"`
-	Workflow   string              `json:"workflow"`
-	Objective  string              `json:"objective"`
-	ChatID     string              `json:"chatId"`
-	Status     TeamStatus          `json:"status"`
-	Agents     map[string]*BGAgent `json:"agents"`
-	Stages     []StageResult       `json:"stages"`
-	Progress   *ProgressState      `json:"progress,omitempty"` // 实时进展快照 (运行中由 Coordinator 心跳回填)
-	TaskIDs    map[string]string   `json:"taskIds,omitempty"`  // stageName → V2 taskID
-	CreatedAt  time.Time           `json:"createdAt"`
-	StartedAt  time.Time           `json:"startedAt,omitempty"`
-	FinishedAt time.Time           `json:"finishedAt,omitempty"`
-	Error      string              `json:"error,omitempty"`
-	Cwd        string              `json:"cwd,omitempty"`      // 工作目录 (用于编译验证和文件清单)
-	Language   string              `json:"language,omitempty"` // 编程语言 ("go","cpp","rust","python"), 空=""go"
+	Name      string              `json:"name"`
+	Workflow  string              `json:"workflow"`
+	Objective string              `json:"objective"`
+	ChatID    string              `json:"chatId"`
+	Status    TeamStatus          `json:"status"`
+	Agents    map[string]*BGAgent `json:"agents"`
+	Stages    []StageResult       `json:"stages"`
+	// MemberSessions 每次成员执行 (含重试/并行) 与它的 transcript 的对应表。
+	//
+	// 为什么不只放在 Stages/Agents 上: stages 只保留最后一次结果, 重试失败的那次
+	// 轨迹会失联; agents 按 role 聚合并发执行会互相覆盖。诊断要回答「这个成员
+	// 这一趟到底做了什么」, 每次执行一条记录才对得上文件。
+	MemberSessions []MemberSession   `json:"memberSessions,omitempty"`
+	Progress       *ProgressState    `json:"progress,omitempty"` // 实时进展快照 (运行中由 Coordinator 心跳回填)
+	TaskIDs        map[string]string `json:"taskIds,omitempty"`  // stageName → V2 taskID
+	CreatedAt      time.Time         `json:"createdAt"`
+	StartedAt      time.Time         `json:"startedAt,omitempty"`
+	FinishedAt     time.Time         `json:"finishedAt,omitempty"`
+	Error          string            `json:"error,omitempty"`
+	Cwd            string            `json:"cwd,omitempty"`      // 工作目录 (用于编译验证和文件清单)
+	Language       string            `json:"language,omitempty"` // 编程语言 ("go","cpp","rust","python"), 空=""go"
 
 	// LastRunID 最近一次执行的 trace RunID (design/03 §4.1 四元组的 episode 键)。
 	//
@@ -603,6 +677,21 @@ func (t *ProductionTeam) WaitDone() {
 	}
 }
 
+// MemberSession 一次成员执行与会话 transcript 的对应关系。
+//
+// SessionID 指向 <teamDir>/members/<sessionId>.jsonl (支持落盘的 runner 才有);
+// RunID 是团队本轮 trace id —— 与 llm.jsonl 的 run_id 同源, 可 join 到逐次调用。
+type MemberSession struct {
+	Role        string    `json:"role"`
+	Stage       string    `json:"stage,omitempty"`
+	SessionID   string    `json:"sessionId,omitempty"`
+	RunID       string    `json:"runId,omitempty"`
+	Status      string    `json:"status,omitempty"`
+	StartedAt   time.Time `json:"startedAt,omitempty"`
+	Duration    string    `json:"duration,omitempty"`
+	OutputChars int       `json:"outputChars,omitempty"`
+}
+
 // BGAgent 后台 Agent
 type BGAgent struct {
 	Name   string      `json:"name"`
@@ -610,6 +699,8 @@ type BGAgent struct {
 	Status AgentStatus `json:"status"`
 	Result string      `json:"result,omitempty"`
 	Error  string      `json:"error,omitempty"`
+	// SessionID 该角色最近一次执行的 transcript 会话 id (空 = 该 runner 不落盘)。
+	SessionID string `json:"sessionId,omitempty"`
 	// 实时心跳 (运行中由 Coordinator 心跳回填, 供 team status / dashboard 观测团队内部)。
 	Phase    string    `json:"phase,omitempty"`    // 当前阶段: LLM生成/编译/测试/等待
 	LastBeat time.Time `json:"lastBeat,omitempty"` // 上次心跳时间
@@ -642,15 +733,17 @@ func (ptm *ProductionTeamManager) submitLearn(teamName string) {
 
 // StageResult 阶段执行结果
 type StageResult struct {
-	Name      string     `json:"name"`
-	Role      string     `json:"role"`
-	Status    TaskStatus `json:"status"`
-	Input     string     `json:"input,omitempty"`
-	Output    string     `json:"output,omitempty"`
-	Error     string     `json:"error,omitempty"`
-	V2TaskID  string     `json:"v2TaskId,omitempty"` // 关联的 V2 Task ID
-	StartedAt time.Time  `json:"startedAt,omitempty"`
-	Duration  string     `json:"duration,omitempty"`
+	Name     string     `json:"name"`
+	Role     string     `json:"role"`
+	Status   TaskStatus `json:"status"`
+	Input    string     `json:"input,omitempty"`
+	Output   string     `json:"output,omitempty"`
+	Error    string     `json:"error,omitempty"`
+	V2TaskID string     `json:"v2TaskId,omitempty"` // 关联的 V2 Task ID
+	// SessionID 本次阶段执行的 transcript 会话 id (空 = runner 不支持落盘)。
+	SessionID string    `json:"sessionId,omitempty"`
+	StartedAt time.Time `json:"startedAt,omitempty"`
+	Duration  string    `json:"duration,omitempty"`
 
 	// cause 是阶段失败背后的**原始 error** (如果有)。
 	//
@@ -1332,7 +1425,7 @@ func (ptm *ProductionTeamManager) tryGateWithRemediation(
 
 		fixStage := StageDef{
 			Name:   fmt.Sprintf("remediation-%s-%d", gateName, attempt),
-			Agent:   "coder",
+			Agent:  "coder",
 			Prompt: fixPrompt,
 		}
 		// 给修复阶段一个相对充裕的超时 (25min), 走 executor 的 retry/timeout 机制.
