@@ -315,3 +315,50 @@ func TestFreshGateHint(t *testing.T) {
 		t.Errorf("day 提示应只放宽一档到 week: %s", hintDay)
 	}
 }
+
+// TestGateChineseQueryEnglishPapers 钉住"中文 query → 英文一手论文"的语言豁免。
+//
+// 背景 (2026-12-07 线上): 「数据库内核 查询优化 分布式事务 论文」与「大模型
+// 推理加速 上下文工程 论文 2025年11月」两条查询的召回全部是 arXiv/会议论文,
+// 质量其它维度全绿, 只因 want=zh 而 got=en 被判 lang 失败 —— 这个领域本来
+// 就没有中文一手文献, 判失败等于要求检索"召回不存在的东西"。
+//
+// 反向臂: 同一条中文 query 命中英文博客/新闻不算豁免 —— 那些方向有中文来源
+// 可选, 放宽会把"没搜到中文"洗成通过。
+func TestGateChineseQueryEnglishPapers(t *testing.T) {
+	now := time.Now()
+	mk := func(urls ...string) []Result {
+		out := make([]Result, 0, len(urls))
+		for _, u := range urls {
+			out = append(out, Result{URL: u, Title: "paper", Snippet: "abstract", Lang: "en", Published: now.Add(-time.Hour)})
+		}
+		return out
+	}
+	req := SearchRequest{Language: "zh", Freshness: "any"}
+
+	papers := mk(
+		"https://arxiv.org/abs/2612.00001",
+		"https://arxiv.org/abs/2612.00002",
+		"https://dl.acm.org/doi/10.1145/0000000",
+	)
+	q := evaluateQualityAt(papers, req, now)
+	if q.AcademicLang != 3 || q.LangMatch != 1 {
+		t.Fatalf("academic=%d lang=%.2f, 学术豁免未生效", q.AcademicLang, q.LangMatch)
+	}
+	if !q.Pass(false) {
+		t.Fatalf("中文 query 命中英文论文被判不达标: %+v", q)
+	}
+
+	blogs := mk(
+		"https://blog.example/a",
+		"https://news.example/b",
+		"https://medium.example/c",
+	)
+	qb := evaluateQualityAt(blogs, req, now)
+	if qb.AcademicLang != 0 || qb.LangMatch != 0 {
+		t.Fatalf("非学术英文站被错误豁免: academic=%d lang=%.2f", qb.AcademicLang, qb.LangMatch)
+	}
+	if qb.Pass(false) {
+		t.Fatal("中文 query 命中英文博客应当仍判 lang 失败")
+	}
+}

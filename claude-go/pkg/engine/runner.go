@@ -350,6 +350,19 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		}
 	}
 	var lastAssistantText string
+	// 截断续写 (stop_reason=max_tokens/length)。
+	//
+	// 上游把输出按预算砍断时不报错: 文本写到一半就结束, exit code 仍是 0。
+	// 2026-12-05/12-07 的 deck 日报工单连续挂在这上面 —— 8.5k~9.8k 字符处断在
+	// 句子/字段中间, 契约校验拿不到完整 JSON 就整单 blocked。此前这条路径
+	// (RunIsolated) 完全不看 StopReason (只有主循环的 MaxTokensRecoveryHook 看),
+	// 于是"被截断"和"模型自己收尾"在账本上长得一模一样。
+	//
+	// carry 累积被截断轮次的正文: 续写轮的产出是**后半段**, 最终文本必须把
+	// 前半段拼回去, 否则续写反而把已写内容丢掉。
+	var carry strings.Builder
+	truncationContinuations := 0
+	truncationPending := false
 	// 检索预算软提醒: 只数 WebSearch 调用, 不数 WebFetch —— 打开一个页面是
 	// 兑现证据, 继续换关键词才是扩大检索面。实测 solid 任务 26 次搜索只换回
 	// 4 个可打开页面, 轮次全花在"再搜一次"上, 轮到成文时证据表只有 7 行。
@@ -434,6 +447,8 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		}
 		responseRepairTurn := responseRepairPending
 		responseRepairPending = false
+		truncationTurn := truncationPending
+		truncationPending = false
 
 		// 运行中注入**必须**发生在压缩之前: 一条更正可能正是"别再按原来的方向做",
 		// 而压缩会把旧方向折成摘要 ⇒ 模型先看到摘要、再看到更正, 反而更容易顺着
@@ -524,7 +539,7 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		// 最后一轮把工具面整个撤掉: 模型即使还想检索, 也没有可调用的工具。
 		// 只靠提示词做不到这件事 —— 提示词是建议, 空工具表是约束。
 		turnTools := apiTools
-		if finalTurn || responseRepairTurn {
+		if finalTurn || responseRepairTurn || truncationTurn {
 			turnTools = nil
 		}
 
@@ -594,7 +609,7 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		// 最后一轮必须双保险: 工具表已置空, 但 XML 回退能从文本里"凭空"解析出
 		// tool_use (DeepSeek/MiniMax 系会这么干). 只撤工具表的话, 这些块会进
 		// toolUseBlocks 分支并被执行 —— 最后一轮的"禁用工具"就被绕过了.
-		if opts.DisableTools || finalTurn || responseRepairTurn {
+		if opts.DisableTools || finalTurn || responseRepairTurn || truncationTurn {
 			toolUseBlocks = nil
 			kept := assistantBlocks[:0]
 			for _, b := range assistantBlocks {
@@ -629,7 +644,39 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			turnText = thinkingText
 		}
 		if turnText.Len() > 0 {
-			lastAssistantText = turnText.String()
+			// carry 非空说明前面几轮是被截断的半截正文 —— 本轮产出是后半段,
+			// 交付文本必须从断点接着写, 不能让后半段把前半段顶掉。
+			if carry.Len() > 0 {
+				lastAssistantText = carry.String() + turnText.String()
+			} else {
+				lastAssistantText = turnText.String()
+			}
+		}
+
+		// 5b. 本轮输出被上游截断 (stop_reason=max_tokens/length)。
+		//
+		// 截断轮里解析出来的 tool_use 一律不执行: 工具入参是一段被砍断的
+		// JSON, 执行它等于拿半个请求去改文件。assistantBlocks 里也要先摘掉,
+		// 否则历史里留下一个没有 tool_result 的 tool_use —— 下一轮请求要么被
+		// 上游 400, 要么被 sanitize 静默改写 (见 EDG 孤儿 result 那次的教训)。
+		truncated := isTruncatedStopReason(resp.StopReason)
+		if truncated {
+			logging.For("engine").Warn("上游截断输出 (stop_reason)",
+				"stop_reason", resp.StopReason, "turn", turn,
+				"model", resp.Model, "max_tokens", opts.MaxTokens,
+				"turn_chars", turnText.Len(), "carry_chars", carry.Len(),
+				"output_tokens", usageTokens(resp.Usage))
+			if len(toolUseBlocks) > 0 {
+				toolUseBlocks = nil
+				kept := assistantBlocks[:0]
+				for _, b := range assistantBlocks {
+					if b.Type == types.ContentBlockToolUse {
+						continue
+					}
+					kept = append(kept, b)
+				}
+				assistantBlocks = kept
+			}
 		}
 
 		// 6. 构造 assistant 消息追加进 messages
@@ -648,12 +695,37 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			}
 		}
 
+		// 6b. 截断后要一次续写。
+		//
+		// 为什么值得续: 截断不是模型决定收尾, 是预算把它砍了。此时它已经写出的
+		// 内容通常只差最后一段 (12-07 进化官日报断在 F3 字段中间, 前面 8.5k 字符
+		// 全部有效), 一次"从断点继续"就能救回整份报告; 不续就等于把整轮作废,
+		// 代价是整张工单 blocked + 人工重跑。
+		//
+		// 续写轮关工具 (truncationPending): 否则模型容易把"继续"理解成"再去搜"。
+		// 上限 maxTruncationContinuations 次: 连续被砍说明预算本身不够, 再续只是
+		// 重复烧钱; 此时把已写的部分如实交出去, 由上层判定。
+		if truncated {
+			carry.WriteString(turnText.String())
+			if carry.Len() > 0 {
+				lastAssistantText = carry.String()
+			}
+			if truncationContinuations < maxTruncationContinuations && opts.MaxTurns-turn > 1 {
+				truncationContinuations++
+				truncationPending = true
+				messages = append(messages, truncationContinuationNotice(truncationContinuations))
+				continue
+			}
+		}
+
 		// 7. 没有 tool_use → 完成, 返回最后文本.
 		if len(toolUseBlocks) == 0 {
 			// 最后一轮仍然没有文本 = 收口失败. 必须报出来, 不能把上一轮的
 			// 中间产物当成最终答案静默返回 —— 那正是"跑完了但交的是半成品"
 			// 的形态, 上游看不出任何异常.
-			if (finalTurn || responseRepairTurn) && turnText.Len() == 0 {
+			// carry 非空时 lastAssistantText 是**本次交付正文**的前半段 (截断续写
+			// 的产物), 不是上一轮的中间物 —— 这种情况如实交出已写内容, 不报错。
+			if (finalTurn || responseRepairTurn) && turnText.Len() == 0 && carry.Len() == 0 {
 				return lastAssistantText, fmt.Errorf("finalization turn produced no text")
 			}
 			// 如果整个 turn 既没有 text 也没有 tool_use, 给个明确错误.
@@ -889,6 +961,47 @@ func finalizeNotice(last bool, remaining int, verified []string, instruction str
 		Content:   []types.ContentBlock{{Type: types.ContentBlockText, Text: text}},
 		CreatedAt: time.Now(),
 	}
+}
+
+// maxTruncationContinuations 是单次 run 允许的截断续写次数。
+//
+// 2 次而不是无限: 续写是"补最后一段", 一次通常够; 连砍三次说明 max_tokens
+// 相对任务本来就太小 (或上游在悄悄限流), 继续续只是把同一段预算重复烧。
+const maxTruncationContinuations = 2
+
+// isTruncatedStopReason 判断 stop_reason 是否表示"输出被预算砍断"。
+//
+// 两种口径都要认: Anthropic 原生是 max_tokens, OpenAI 兼容层 (opencode 等)
+// 翻译过来是 length。漏掉任何一个都会让续写逻辑在最需要它的上游上静默失效。
+func isTruncatedStopReason(stop string) bool {
+	switch strings.ToLower(strings.TrimSpace(stop)) {
+	case "max_tokens", "length":
+		return true
+	default:
+		return false
+	}
+}
+
+// truncationContinuationNotice 构造截断续写指令。
+//
+// 三条约束缺一不可: ① 从断点继续 —— 否则模型从头重写, 篇幅翻倍又会被砍;
+// ② 不要重复已写内容 —— 否则交付物里会出现两段一样的正文; ③ 续写轮已关工具。
+func truncationContinuationNotice(n int) types.Message {
+	text := fmt.Sprintf("【续写】上一轮输出因长度上限被截断 (第 %d 次)。本轮工具已禁用: 不要调用任何工具, 不要重新开头, 不要重复已经写过的内容 —— 直接从断点处继续写完剩余部分。若剩余内容仍可能超长, 优先保证结论与关键字段完整, 次要细节可以压缩。", n)
+	return types.Message{
+		Type:      types.MessageTypeUser,
+		UUID:      internal_hook.GenerateUUID(),
+		Content:   []types.ContentBlock{{Type: types.ContentBlockText, Text: text}},
+		CreatedAt: time.Now(),
+	}
+}
+
+// usageTokens 返回 usage 的 output_tokens, 供截断日志使用 (nil 安全)。
+func usageTokens(u *types.Usage) int {
+	if u == nil {
+		return 0
+	}
+	return u.OutputTokens
 }
 
 // searchBudgetNotice 构造"检索预算"软提醒 (每次 run 至多发一次)。

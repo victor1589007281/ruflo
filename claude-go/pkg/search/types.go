@@ -171,6 +171,13 @@ type SearchResponse struct {
 	// 自动放宽一档重检 (如 "week→month"), 本响应是放宽后的结果。模型应优先
 	// 采用原窗口内的条目, 并把放宽事实写进缺口报告。
 	FreshnessWidened string `json:"freshness_widened,omitempty"`
+	// ProviderErrors 是本次**真实打源失败**的逐源原因 (如
+	// "exa_anon: HTTP 429: rate limit exceeded")。
+	//
+	// Degraded 只有类别标签 (provider_error:exa_anon), 面板和调用方看得到"失败
+	// 了几次", 看不到"为什么失败" —— 2026-12-08 的两条 exa_anon 失败在遥测里
+	// 只剩 741ms/475ms 两个数字, 事后无从归因。这里保留原文 (截断到 300 字符)。
+	ProviderErrors []string `json:"provider_errors,omitempty"`
 }
 
 // FetchResponse 是 Manager 抓取结果。

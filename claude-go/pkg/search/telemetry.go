@@ -69,6 +69,12 @@ type Record struct {
 	Providers  []string         `json:"providers,omitempty"`  // 本次真正返回结果的源
 	Failed     []string         `json:"failed,omitempty"`     // 降级/失败摘要 (含退避中的源)
 	ProviderMS map[string]int64 `json:"providerMs,omitempty"` // 源 → 该源耗时
+	// ProviderErrors 是真实打源失败的逐源原因 (截断到 300 字符)。
+	//
+	// Failed 里混着两类东西: 选择期跳过 (provider_unhealthy:/quota_exhausted:)
+	// 与真实尝试失败 (provider_error:/provider_timeout:)。前者没有任何原因可写,
+	// 后者此前也只留类别标签 —— 面板只能显示"失败 2 次", 说不出为什么。
+	ProviderErrors []string `json:"providerErrors,omitempty"`
 
 	LatencyMS int64   `json:"latencyMs"`
 	Results   int     `json:"results"`

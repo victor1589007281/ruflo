@@ -33,6 +33,24 @@ const (
 // mcpRetryBackoff 是传输失败后的重连退避时长; 测试可临时调小。
 var mcpRetryBackoff = 30 * time.Second
 
+// mcpEndpointBackoff 是按 endpoint 共享的退避窗口 (unix nano)。
+//
+// 为什么必须按 endpoint 而不是按客户端: exa_anon 与 techdocs 是两个 Provider,
+// 却都指向 https://mcp.exa.ai/mcp。各算各的熔断时, 前者被限流进退避, 后者仍然
+// Healthy, 调度器照样把请求打向同一个已经耗尽的上游 —— 线上表现为
+// 「provider_unhealthy 跳过」与「provider_error」交替出现, 实际是同一份免费额度
+// 被反复撞、并且每次失败还会连累对冲源和整条检索的延迟。
+var mcpEndpointBackoff sync.Map // endpoint -> *atomic.Int64
+
+// sharedEndpointBackoff 返回某个 endpoint 的共享退避窗 (懒建)。
+func sharedEndpointBackoff(endpoint string) *atomic.Int64 {
+	if v, ok := mcpEndpointBackoff.Load(endpoint); ok {
+		return v.(*atomic.Int64)
+	}
+	v, _ := mcpEndpointBackoff.LoadOrStore(endpoint, new(atomic.Int64))
+	return v.(*atomic.Int64)
+}
+
 // mcpTool 是 tools/list 返回的工具描述。
 type mcpTool struct {
 	Name        string          `json:"name"`
@@ -101,17 +119,33 @@ type mcpClient struct {
 	toolDef     mcpTool
 	toolDone    bool
 	openUntil   atomic.Int64
+	// shared 是指向同 endpoint 共享退避窗的指针 (见 mcpEndpointBackoff)。
+	shared *atomic.Int64
 }
 
 // newMCPClient 构造 MCP 客户端。
 func newMCPClient(name, endpoint string, client *http.Client, ua string) *mcpClient {
-	return &mcpClient{name: name, endpoint: endpoint, client: client, ua: ua}
+	return &mcpClient{
+		name:     name,
+		endpoint: endpoint,
+		client:   client,
+		ua:       ua,
+		shared:   sharedEndpointBackoff(endpoint),
+	}
 }
 
-// Healthy 返回是否已脱离退避窗口。
+// Healthy 返回是否已脱离退避窗口 (本客户端与同 endpoint 的共享窗口都要检查)。
 func (c *mcpClient) Healthy() bool {
-	until := c.openUntil.Load()
-	return until == 0 || time.Now().UnixNano() >= until
+	now := time.Now().UnixNano()
+	if until := c.openUntil.Load(); until != 0 && now < until {
+		return false
+	}
+	if c.shared != nil {
+		if until := c.shared.Load(); until != 0 && now < until {
+			return false
+		}
+	}
+	return true
 }
 
 // Close 释放客户端持有的逻辑状态 (HTTP 连接由 Egress 统一管理)。
@@ -121,7 +155,17 @@ func (c *mcpClient) Close() error { return nil }
 func (c *mcpClient) failLocked(err error) {
 	switch search.KindOf(err) {
 	case search.ErrTimeout, search.ErrRateLimited, search.ErrUnavailable, search.ErrBlocked:
-		c.openUntil.Store(time.Now().Add(mcpRetryBackoff).UnixNano())
+		backoff := mcpRetryBackoff
+		// 限流时听上游: Retry-After 比默认 30s 长就以它为准 (共享窗口同样生效),
+		// 否则会在同一个额度窗口里反复重连同一个已耗尽的 endpoint。
+		if d := search.RetryAfterOf(err); d > backoff {
+			backoff = d
+		}
+		until := time.Now().Add(backoff).UnixNano()
+		c.openUntil.Store(until)
+		if c.shared != nil {
+			c.shared.Store(until)
+		}
 		c.initialized = false
 		c.sessionID = ""
 		c.toolDone = false

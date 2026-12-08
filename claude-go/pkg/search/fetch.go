@@ -245,12 +245,22 @@ func (m *Manager) fetchWithClient(ctx context.Context, client *http.Client, u *u
 		return nil, Wrap("fetch", statusKind(resp.StatusCode), fmt.Errorf("http status %d", resp.StatusCode))
 	}
 
+	// Content-Length 已经超限时直接放弃, 不下载那 5MB。
+	//
+	// 此前是先 LimitReader 读满 5MB 再判超限: 一个大文件页面要白占 5MB 内存 +
+	// 一整条出口带宽, 最后仍然失败。声明长度不可信 (chunked 时为 -1, 也可能
+	// 撒谎), 所以下面的读后判据继续保留 —— 这是快路径, 不是替代。
+	// 错误文案带上声明大小: "exceeds 5MB" 对一个 200MB 的 PDF 毫无信息量,
+	// 也没法区分"站点返回了整库"与"这是二进制/打包下载页"。
+	if resp.ContentLength > maxFetchBodyBytes {
+		return nil, Wrap("fetch", ErrUnavailable, fmt.Errorf("response body %d bytes exceeds %d-byte limit (skipped before download)", resp.ContentLength, maxFetchBodyBytes))
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFetchBodyBytes+1))
 	if err != nil {
 		return nil, Wrap("fetch", ErrUnavailable, err)
 	}
 	if len(body) > maxFetchBodyBytes {
-		return nil, Wrap("fetch", ErrUnavailable, errors.New("response body exceeds 5MB"))
+		return nil, Wrap("fetch", ErrUnavailable, fmt.Errorf("response body exceeds %d-byte limit", maxFetchBodyBytes))
 	}
 
 	mediaType, params := parseMediaType(resp.Header.Get("Content-Type"))

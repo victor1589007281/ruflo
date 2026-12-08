@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -456,4 +457,30 @@ func containsString(items []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// TestFetchRejectsDeclaredOversizeBeforeDownload 钉住"声明长度超限不下载"。
+//
+// 此前是先读满 5MB 再判超限: 一个大文件页面白占 5MB 内存和一条出口带宽,
+// 最后照样失败。服务端在这里只写头部、正文一个字节都不发 —— 如果实现又回到
+// "先读后判", 这条用例会挂在读取超时上而不是立刻返回。
+func TestFetchRejectsDeclaredOversizeBeforeDownload(t *testing.T) {
+	allowAnyFetchURL(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Length", strconv.Itoa(maxFetchBodyBytes+1))
+		w.WriteHeader(http.StatusOK)
+		// 故意不写正文: 客户端应当在读之前就放弃。
+	}))
+	defer srv.Close()
+
+	m := NewManager(DefaultConfig(), testEgress(t), nil)
+	defer m.Close()
+	resp, err := m.Fetch(context.Background(), FetchRequest{URL: srv.URL})
+	if err == nil || resp == nil || resp.Document != nil {
+		t.Fatalf("超限页面应失败: resp=%+v err=%v", resp, err)
+	}
+	if KindOf(err) != ErrUnavailable || !strings.Contains(err.Error(), "skipped before download") {
+		t.Fatalf("kind=%s err=%v", KindOf(err), err)
+	}
 }

@@ -801,12 +801,37 @@ func TestQuotaCooldown(t *testing.T) {
 	if !q.available("p", now) {
 		t.Fatal("fresh provider should be available")
 	}
-	q.recordError("p", ErrRateLimited, now)
+	q.recordError("p", Wrap("p", ErrRateLimited, errors.New("429")), now)
 	if q.available("p", now.Add(time.Second)) {
 		t.Fatal("rate-limited provider should be cooling down")
 	}
 	if !q.available("p", now.Add(quotaPenalty+time.Second)) {
 		t.Fatal("provider should recover after penalty")
+	}
+}
+
+// TestQuotaCooldownHonorsRetryAfter 验证上游给的 Retry-After 覆盖固定 60s。
+//
+// 这条不是"顺手加个用例": 固定 quotaPenalty 正是 opencode 免费层反复撞 429 的
+// 根源 —— 头里写着 ~17h, 调度器 60s 后就又把它选成主源。
+func TestQuotaCooldownHonorsRetryAfter(t *testing.T) {
+	q := newQuotaTracker()
+	now := time.Now()
+	q.recordError("p", WrapRetryAfter("p", ErrRateLimited, errors.New("429"), 10*time.Minute), now)
+	if q.available("p", now.Add(9*time.Minute)) {
+		t.Fatal("Retry-After 未生效: 9 分钟后就被重新选中")
+	}
+	if !q.available("p", now.Add(11*time.Minute)) {
+		t.Fatal("过了 Retry-After 仍不可用")
+	}
+	// 上游给得比兜底短时仍按兜底 60s 冷却 (floor, 不是 ceiling)。
+	q2 := newQuotaTracker()
+	q2.recordError("p", WrapRetryAfter("p", ErrRateLimited, errors.New("429"), time.Second), now)
+	if q2.available("p", now.Add(30*time.Second)) {
+		t.Fatal("短 Retry-After 把冷却压到兜底值以下")
+	}
+	if !q2.available("p", now.Add(quotaPenalty+time.Second)) {
+		t.Fatal("兜底冷却结束后仍不可用")
 	}
 }
 
@@ -1225,5 +1250,38 @@ func TestSearchFallsBackToNextCandidatesWhenScheduledFail(t *testing.T) {
 	}
 	if ok.callCount() != 1 {
 		t.Fatalf("fallback provider calls = %d, want 1", ok.callCount())
+	}
+}
+
+// TestZeroResultWithFailureFallsThrough 钉住"零结果但有源失败 → 换下一批"。
+//
+// 分割线是"失败"而不是"空": 两个源都正常返回空是真实的 empty (由
+// TestSearchQualityFailureIsExplicitWithoutHiddenExtraSources 守着), 但
+// "一个源 429/超时 + 另一个返回空"只是一份残缺观测, 不能当成 query 没结果。
+func TestZeroResultWithFailureFallsThrough(t *testing.T) {
+	broken := newFake("a", TierL0, func(context.Context, SearchRequest) ([]Result, error) {
+		return nil, Wrap("a", ErrRateLimited, errors.New("HTTP 429: quota"))
+	})
+	empty := newFake("b", TierL0, func(context.Context, SearchRequest) ([]Result, error) { return nil, nil })
+	good := newFake("c", TierL0, func(context.Context, SearchRequest) ([]Result, error) {
+		return []Result{{URL: "https://good.example/x", Title: "x", Snippet: "evidence"}}, nil
+	})
+	cfg := DefaultConfig()
+	cfg.HedgeDelay = 0
+	m := NewManager(cfg, testEgress(t), []Provider{broken, empty, good})
+	defer m.Close()
+	resp, err := m.Search(context.Background(), SearchRequest{Query: "recovery"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if good.callCount() != 1 {
+		t.Fatalf("零结果+失败时没有换源: good calls=%d", good.callCount())
+	}
+	if len(resp.Results) != 1 || resp.Status != "partial" {
+		t.Fatalf("resp=%+v", resp)
+	}
+	// 失败原因必须带出去 —— 面板此前只能看到 provider_error:a 这个类别标签。
+	if len(resp.ProviderErrors) != 1 || !strings.Contains(resp.ProviderErrors[0], "429") {
+		t.Fatalf("providerErrors=%v", resp.ProviderErrors)
 	}
 }

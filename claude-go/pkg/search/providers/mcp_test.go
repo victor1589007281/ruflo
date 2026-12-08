@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/anthropic/claude-go/pkg/search"
 )
@@ -413,5 +414,46 @@ func TestParseMCPResultsKeepsPublishDate(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Published.IsZero() {
 		t.Fatalf("Published 丢失: %+v", got)
+	}
+}
+
+// TestMCPSharedEndpointBackoff 钉住"同一 endpoint 的退避跨客户端共享"。
+//
+// exa_anon 与 techdocs 都指向 https://mcp.exa.ai/mcp。各算各的熔断时,
+// 一个被限流、另一个仍 Healthy, 调度器就会对着同一份已耗尽的额度继续打。
+func TestMCPSharedEndpointBackoff(t *testing.T) {
+	const endpoint = "https://shared-backoff.example/mcp"
+
+	// 清掉可能的残留 (其他用例可能用过同名 endpoint)。
+	sharedEndpointBackoff(endpoint).Store(0)
+
+	a := newMCPClient("a", endpoint, http.DefaultClient, "ua")
+	b := newMCPClient("b", endpoint, http.DefaultClient, "ua")
+	other := newMCPClient("other", endpoint+"/other", http.DefaultClient, "ua")
+
+	if !a.Healthy() || !b.Healthy() {
+		t.Fatal("初始应健康")
+	}
+	a.mu.Lock()
+	a.failLocked(search.Wrap("a", search.ErrRateLimited, errors.New("HTTP 429")))
+	a.mu.Unlock()
+
+	if a.Healthy() {
+		t.Fatal("失败的客户端应进入退避")
+	}
+	if b.Healthy() {
+		t.Fatal("同 endpoint 的另一客户端也必须一起退避")
+	}
+	if !other.Healthy() {
+		t.Fatal("不同 endpoint 不应被连坐")
+	}
+
+	// 上游带 Retry-After 时以它为准, 且共享窗口同样延长。
+	c := newMCPClient("c", endpoint, http.DefaultClient, "ua")
+	c.mu.Lock()
+	c.failLocked(search.WrapRetryAfter("c", search.ErrRateLimited, errors.New("HTTP 429"), time.Hour))
+	c.mu.Unlock()
+	if until := sharedEndpointBackoff(endpoint).Load(); until < time.Now().Add(50*time.Minute).UnixNano() {
+		t.Fatalf("共享窗口没有采用 Retry-After: %v", time.Until(time.Unix(0, until)))
 	}
 }

@@ -319,6 +319,7 @@ func (m *Manager) executeSearch(ctx context.Context, req SearchRequest, plan Que
 	var raw []Result
 	var used []string
 	var executionDegraded []string
+	var providerErrors []string
 	var actualCost float64
 	anySuccess := false
 	applyOutcomes := func(outcomes []sourceResult) {
@@ -328,6 +329,7 @@ func (m *Manager) executeSearch(ctx context.Context, req SearchRequest, plan Que
 				failure := degradedFor(o.name, o.err)
 				degraded = append(degraded, failure)
 				executionDegraded = append(executionDegraded, failure)
+				providerErrors = append(providerErrors, errorSummary(o.err))
 				continue
 			}
 			anySuccess = true
@@ -385,6 +387,32 @@ func (m *Manager) executeSearch(ctx context.Context, req SearchRequest, plan Que
 		return SearchResponse{}, errAll
 	}
 	filteredRaw := filterResultDomains(raw, req)
+	// 零结果**且**本批有源失败时, 换下一批候选再试一次。
+	//
+	// 只在"有失败"时才换: 两个源都正常返回了空, 那就是这条 query 真的没有
+	// 结果, 继续换源等于用更多源去掩盖一个真实的 empty (contract_test 里
+	// TestSearchQualityFailureIsExplicitWithoutHiddenExtraSources 守的正是这条)。
+	// 但"一个源 429/超时, 另一个返回空"完全是另一回事 —— 空是残缺的观测,
+	// 此前却和"全体正常但无结果"一样直接判 empty, 候选表里更对口的源一次都
+	// 没被调度过。
+	if len(filteredRaw) == 0 && len(executionDegraded) > 0 && len(candidates) > len(attempted) {
+		next := candidates[len(attempted):]
+		if len(next) > maxSourceConcurrency {
+			next = next[:maxSourceConcurrency]
+		}
+		for _, p := range next {
+			m.metrics.Inc("egress_requests_total", map[string]string{
+				"provider": p.Name(),
+				"egress":   string(providerPin(p, m.cfg, m.egress)),
+			})
+		}
+		attempted = append(attempted, next...)
+		applyOutcomes(m.scheduleSearch(ctx, providerReq, next))
+		if err := ctx.Err(); err != nil {
+			return SearchResponse{}, Wrap("", classifyError(err), err)
+		}
+		filteredRaw = filterResultDomains(raw, req)
+	}
 	degraded = dedupeStrings(degraded)
 	if len(filteredRaw) == 0 {
 		// 有源成功但零结果 (含域名过滤后为空): 如实返回 empty, 不伪造也不回退。
@@ -393,12 +421,13 @@ func (m *Manager) executeSearch(ctx context.Context, req SearchRequest, plan Que
 			reason = "domain_filter"
 		}
 		resp := SearchResponse{
-			Status:     "empty",
-			Results:    []Result{},
-			Providers:  used,
-			Degraded:   degraded,
-			CostUSD:    actualCost,
-			GateReason: reason,
+			Status:         "empty",
+			Results:        []Result{},
+			Providers:      used,
+			Degraded:       degraded,
+			ProviderErrors: dedupeStrings(providerErrors),
+			CostUSD:        actualCost,
+			GateReason:     reason,
 		}
 		resp = m.putSearchCache(ctx, cacheKey, resp, m.cacheTTL(plan, req))
 		m.recordSearch(plan, req, &resp, nil, time.Since(start), perProvider)
@@ -417,14 +446,15 @@ func (m *Manager) executeSearch(ctx context.Context, req SearchRequest, plan Que
 	resp := SearchResponse{
 		// 未调度源的退避仍留在 Degraded 供运维归因, 但只有本次实际打源
 		// 失败才把可用结果标成 partial; 缓存故障也不改变数据源自身状态。
-		Status:       responseStatus(len(fused), executionDegraded),
-		Results:      fused,
-		Providers:    used,
-		Degraded:     degraded,
-		CostUSD:      actualCost,
-		GatePassed:   passed,
-		GateReason:   quality.gateReason(needFresh),
-		DatedResults: quality.DatedResults,
+		Status:         responseStatus(len(fused), executionDegraded),
+		Results:        fused,
+		Providers:      used,
+		Degraded:       degraded,
+		ProviderErrors: dedupeStrings(providerErrors),
+		CostUSD:        actualCost,
+		GatePassed:     passed,
+		GateReason:     quality.gateReason(needFresh),
+		DatedResults:   quality.DatedResults,
 	}
 	// 时效门失败时在错误现场给模型可执行的下一步 (见 freshGateHint 注释)。
 	if resp.GateReason == "fresh" {
@@ -433,6 +463,23 @@ func (m *Manager) executeSearch(ctx context.Context, req SearchRequest, plan Que
 	resp = m.putSearchCache(ctx, cacheKey, resp, m.cacheTTL(plan, req))
 	m.recordSearch(plan, req, &resp, nil, time.Since(start), perProvider)
 	return resp, nil
+}
+
+// errorSummary 把一次打源失败压成一行可读原因 (≤300 字符)。
+//
+// 保留原文而不是只留类别: 2026-12-08 遥测里两条 exa_anon 失败只剩 741ms/475ms
+// 两个数字, "到底是超时、429 还是挑战页"事后无法复原。300 字符足够装下
+// "exa_anon: rate_limited: HTTP 429: {...}" 这类真实形态。
+func errorSummary(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := strings.TrimSpace(err.Error())
+	const maxRunes = 300
+	if r := []rune(s); len(r) > maxRunes {
+		s = string(r[:maxRunes])
+	}
+	return s
 }
 
 // recordSearch 写一条检索使用记录。
@@ -461,6 +508,7 @@ func (m *Manager) recordSearch(plan QueryPlan, req SearchRequest, resp *SearchRe
 		rec.Dated = resp.DatedResults
 		rec.Providers = resp.Providers
 		rec.Failed = resp.Degraded
+		rec.ProviderErrors = resp.ProviderErrors
 		rec.Results = len(resp.Results)
 		rec.CostUSD = resp.CostUSD
 		rec.TopDomains = topDomains(resp.Results, 3)

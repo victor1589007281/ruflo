@@ -24,6 +24,8 @@
 package engine
 
 import (
+	"strings"
+
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -39,6 +41,17 @@ type RunUsage struct {
 	OutputTokens             int `json:"output_tokens"`
 	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	// TruncatedCalls 是 stop_reason 落在 max_tokens/length 的调用次数。
+	//
+	// 为什么要单独计数: 输出被截断时上游**不报错**, 交付物只是"写到一半"。
+	// 2026-12-05/12-07 的 deck 工单就是这样挂的 —— 8.5k~9.8k 字符处断在句子
+	// 中间, exit code 0, 事后完全没有 stop_reason 可查, 只能靠猜。这个计数让
+	// "本次 run 有多少次被截断"进 result 事件, 下游 (deck/评测) 才能区分
+	// "模型写得短" 与 "预算被砍"。
+	TruncatedCalls int `json:"truncated_calls,omitempty"`
+	// StopReasons 是 stop_reason → 次数 (空值不计)。上游换模型/换协议
+	// (Anthropic 是 max_tokens, OpenAI 兼容层是 length) 时口径一目了然。
+	StopReasons map[string]int `json:"stop_reasons,omitempty"`
 }
 
 // noteRunUsage 把一次 LLM 调用的用量并入 run 级聚合。writeLLMCallSpan 专用,
@@ -60,6 +73,30 @@ func (e *QueryEngine) noteRunUsage(u *types.Usage) {
 	e.runUsage.CacheCreationInputTokens += u.CacheCreationInputTokens
 }
 
+// noteRunStopReason 把一次调用上报的 stop_reason 并进 run 级聚合。
+//
+// 与 noteRunUsage 同址调用 (writeLLMCallSpan), 同样必须在 TraceStore 守卫之前:
+// 没有轨迹底座的 deck 宿主恰恰是最需要"这次是不是被截断"的那个环境。
+// stop 为空 (流式失败、上游不报) 时只计入 Calls 口径之外的空白, 不污染统计。
+func (e *QueryEngine) noteRunStopReason(stop string) {
+	if e == nil {
+		return
+	}
+	stop = strings.ToLower(strings.TrimSpace(stop))
+	if stop == "" {
+		return
+	}
+	e.runUsageMu.Lock()
+	defer e.runUsageMu.Unlock()
+	if e.runUsage.StopReasons == nil {
+		e.runUsage.StopReasons = make(map[string]int, 2)
+	}
+	e.runUsage.StopReasons[stop]++
+	if stop == "max_tokens" || stop == "length" {
+		e.runUsage.TruncatedCalls++
+	}
+}
+
 // RunUsageSnapshot 返回 run 级用量聚合的拷贝。ok=false 表示一次调用都没记到
 // (此时调用方应整段省略 usage 字段, 而不是发一个全零段冒充"没花钱")。
 func (e *QueryEngine) RunUsageSnapshot() (u RunUsage, ok bool) {
@@ -68,7 +105,14 @@ func (e *QueryEngine) RunUsageSnapshot() (u RunUsage, ok bool) {
 	}
 	e.runUsageMu.Lock()
 	defer e.runUsageMu.Unlock()
-	return e.runUsage, e.runUsage.Calls > 0
+	out := e.runUsage
+	if len(e.runUsage.StopReasons) > 0 {
+		out.StopReasons = make(map[string]int, len(e.runUsage.StopReasons))
+		for k, v := range e.runUsage.StopReasons {
+			out.StopReasons[k] = v
+		}
+	}
+	return out, e.runUsage.Calls > 0
 }
 
 // runUsageMu/runUsage 的零值即可用 —— 字段声明在 QueryEngine 上 (engine.go),

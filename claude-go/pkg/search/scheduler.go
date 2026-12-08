@@ -186,7 +186,7 @@ func (m *Manager) callSource(ctx context.Context, p Provider, req SearchRequest)
 				"provider": name, "error_class": string(kind),
 			})
 		} else {
-			m.quota.recordError(name, kind, time.Now())
+			m.quota.recordError(name, out.err, time.Now())
 			m.metrics.Inc("provider_errors_total", map[string]string{
 				"provider":    name,
 				"error_class": string(kind),

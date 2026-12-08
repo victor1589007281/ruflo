@@ -70,6 +70,9 @@ func (e *QueryEngine) writeLLMCallSpan(ctx context.Context, in llmCallSpan) {
 	// 没有轨迹底座的 run 同样要出 usage 段 —— 评测的宿主二进制恰恰可能不开
 	// TraceStore, 把聚合放在守卫之后就等于"越需要它的环境越没有它"。
 	e.noteRunUsage(in.Usage)
+	// stop_reason 与 usage 同址聚合: 截断 (max_tokens/length) 是"有产出但没写完",
+	// 上游不报错, 只有这个字段能说明它发生过。
+	e.noteRunStopReason(in.StopReason)
 	if e.TraceStore == nil {
 		return
 	}

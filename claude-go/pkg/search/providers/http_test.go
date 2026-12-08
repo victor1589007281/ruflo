@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/anthropic/claude-go/pkg/search"
 )
 
 // TestLimitedReaderRejectsOversize 覆盖 5MB 上限与不静默截断。
@@ -57,5 +60,39 @@ func TestWithQueryPreservesExisting(t *testing.T) {
 	got := withQuery("https://x.example/api?format=rss", map[string][]string{"q": {"a b"}})
 	if !strings.Contains(got, "format=rss") || !strings.Contains(got, "q=a+b") {
 		t.Fatalf("unexpected url: %s", got)
+	}
+}
+
+// TestStatusErrorCarriesRetryAfter 钉住 429/403 的 Retry-After 被带进错误。
+//
+// 解析只是链路第一段: 值必须落到 search.Error.RetryAfter, 否则 quotaTracker
+// 永远退回固定 60s —— 那正是限流源被反复重打的根因。
+func TestStatusErrorCarriesRetryAfter(t *testing.T) {
+	h := http.Header{}
+	h.Set("Retry-After", "3600")
+	err := statusError("p", http.StatusTooManyRequests, h, []byte("quota"))
+	if got := search.RetryAfterOf(err); got != time.Hour {
+		t.Fatalf("retry-after=%v", got)
+	}
+
+	// HTTP 日期形式同样要认。
+	future := time.Now().Add(90 * time.Minute).UTC().Format(http.TimeFormat)
+	h2 := http.Header{}
+	h2.Set("Retry-After", future)
+	if got := search.RetryAfterOf(statusError("p", http.StatusTooManyRequests, h2, nil)); got < 80*time.Minute {
+		t.Fatalf("HTTP-date retry-after=%v", got)
+	}
+
+	// 坏值不能变成"永久冷却"。
+	h3 := http.Header{}
+	h3.Set("Retry-After", "not-a-number")
+	if got := search.RetryAfterOf(statusError("p", http.StatusTooManyRequests, h3, nil)); got != 0 {
+		t.Fatalf("坏头应被忽略, got=%v", got)
+	}
+	// 超过 24h 的值要截断。
+	h4 := http.Header{}
+	h4.Set("Retry-After", "999999999")
+	if got := search.RetryAfterOf(statusError("p", http.StatusTooManyRequests, h4, nil)); got != 24*time.Hour {
+		t.Fatalf("超长 retry-after 未截断: %v", got)
 	}
 }

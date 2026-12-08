@@ -368,10 +368,10 @@ func statusError(name string, status int, h http.Header, body []byte) error {
 	msg := snippetText(string(body), 200)
 	switch {
 	case status == http.StatusTooManyRequests:
-		return search.Wrap(name, search.ErrRateLimited, fmt.Errorf("HTTP %d: %s", status, msg))
+		return search.WrapRetryAfter(name, search.ErrRateLimited, fmt.Errorf("HTTP %d: %s", status, msg), retryAfterFromHeader(h))
 	case status == http.StatusForbidden:
 		if isRateLimitSignal(h, body) {
-			return search.Wrap(name, search.ErrRateLimited, fmt.Errorf("HTTP %d: %s", status, msg))
+			return search.WrapRetryAfter(name, search.ErrRateLimited, fmt.Errorf("HTTP %d: %s", status, msg), retryAfterFromHeader(h))
 		}
 		return search.Wrap(name, search.ErrBlocked, fmt.Errorf("HTTP %d: %s", status, msg))
 	case status == http.StatusRequestTimeout || status == http.StatusGatewayTimeout:
@@ -383,6 +383,36 @@ func statusError(name string, status int, h http.Header, body []byte) error {
 	default:
 		return search.Wrap(name, search.ErrUnavailable, fmt.Errorf("HTTP %d: %s", status, msg))
 	}
+}
+
+// retryAfterFromHeader 解析 Retry-After (秒数或 HTTP 日期), 上限 24h。
+//
+// 上限不是"猜一个安全值", 是防坏数据: 一个写错的头 (比如 10 年) 会让源在
+// 整个进程生命周期内都不可用, 而错误本身可能只是一次网络抖动。
+func retryAfterFromHeader(h http.Header) time.Duration {
+	raw := strings.TrimSpace(h.Get("Retry-After"))
+	if raw == "" {
+		return 0
+	}
+	var d time.Duration
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d = time.Duration(secs) * time.Second
+	} else if t, err := http.ParseTime(raw); err == nil {
+		d = time.Until(t)
+	} else {
+		return 0
+	}
+	if d <= 0 {
+		return 0
+	}
+	const maxRetryAfter = 24 * time.Hour
+	if d > maxRetryAfter {
+		d = maxRetryAfter
+	}
+	return d
 }
 
 // isRateLimitSignal 判断 403 是否其实是配额耗尽而非封锁。

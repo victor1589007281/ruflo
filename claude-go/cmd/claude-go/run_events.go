@@ -235,6 +235,12 @@ func attachRunUsage(data map[string]any, eng *engine.QueryEngine) map[string]any
 		"cache_read_input_tokens":     u.CacheReadInputTokens,
 		"cache_creation_input_tokens": u.CacheCreationInputTokens,
 	}
+	// stop_reason 分布: 只在真出现过时附上。截断 (max_tokens/length) 是
+	// "有产出但没写完", 下游据此判断交付物是否被预算砍断, 而不是猜。
+	if len(u.StopReasons) > 0 {
+		data["usage"].(map[string]any)["stop_reasons"] = u.StopReasons
+		data["usage"].(map[string]any)["truncated_calls"] = u.TruncatedCalls
+	}
 	return data
 }
 

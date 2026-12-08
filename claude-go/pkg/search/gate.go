@@ -28,8 +28,13 @@ type Quality struct {
 	FreshResults    int       // 有日期且落在时效窗口内的条数; freshGateHint 的分子
 	NewestPublished time.Time // 有日期结果中最新的一篇; 零值表示没有任何日期
 	LangMatch       float64   // 语言与请求匹配的比例
-	Consensus       float64   // 被两个以上 provider 同时命中的 URL 比例
-	DuplicateRatio  float64   // 重复 canonical URL 的比例
+	// AcademicLang 是"请求中文、命中英文论文"的豁免条数 (见 academicLanguageMatch)。
+	//
+	// 它计入 LangMatch 的分子, 但单独留一份计数: 面板/日志看到 lang 通过率高时,
+	// 需要能区分"结果真是中文"与"中文 query 命中英文一手论文被豁免"。
+	AcademicLang   int
+	Consensus      float64 // 被两个以上 provider 同时命中的 URL 比例
+	DuplicateRatio float64 // 重复 canonical URL 的比例
 	// AuthoritativeRatio 结果中来自官方/一手域名的比例。
 	//
 	// 只用于域名多样性那一条的例外: 官方文档/监管/统计站点本身就只有一两个
@@ -135,6 +140,10 @@ func evaluateQualityAt(results []Result, req SearchRequest, now time.Time) Quali
 		}
 		if languageMatches(r, req.Language) {
 			langMatch++
+		} else if academicLanguageMatch(r, req.Language) {
+			// 中文 query → 英文论文: 这是**正确召回**, 不是语言不匹配。
+			langMatch++
+			q.AcademicLang++
 		}
 	}
 
@@ -266,6 +275,8 @@ var authoritativeHosts = map[string]struct{}{
 	// 数据库产品官方文档/发布说明: 功能矩阵、版本变更的一手来源。
 	"postgresql.org":    {},
 	"mysql.com":         {},
+	"mariadb.com":       {},
+	"duckdb.org":        {},
 	"mongodb.com":       {},
 	"redis.io":          {},
 	"elastic.co":        {},
@@ -296,6 +307,17 @@ var authoritativeHosts = map[string]struct{}{
 	"huawei.com":        {},
 	"aws.amazon.com":    {},
 	"cloudflare.com":    {},
+	// 中间件/消息队列与数据湖仓的官方文档站。2026-12 的数据库日报里
+	// RabbitMQ/Kafka/DuckDB 的版本与变更都只在这些站上有一手页面, 漏列会让
+	// "8 条全来自 rabbitmq.com" 被域名门判成不达标。
+	"rabbitmq.com":     {},
+	"kafka.apache.org": {},
+	// apache.org 是全部 Apache 项目的官方落地域 (kafka/spark/flink/arrow...),
+	// 父域判据按 label 边界归并, 一并不会把非官方站放进来。
+	"apache.org":        {},
+	"github.blog":       {},
+	"huggingface.co":    {},
+	"strandsagents.com": {},
 	// AI 厂商官方模型目录/文档/定价页。
 	"openrouter.ai":   {},
 	"mistral.ai":      {},
@@ -417,6 +439,86 @@ func IsPlatformDomain(host string) bool {
 		}
 	}
 	return false
+}
+
+// academicHosts 是论文/会议/期刊的落地域名 (只收"页面本身就是论文或摘要页"的站)。
+//
+// 它只服务语言门的一条豁免, 不参与权威比例 (那张表另有 authoritativeHosts)。
+// 为什么不合并: 权威表还包含厂商文档、交易所、政府站 —— 那些站的中文缺失不是
+// 常态, 不该因为"权威"就放过语言不匹配。
+var academicHosts = map[string]struct{}{
+	"arxiv.org":               {},
+	"doi.org":                 {},
+	"dl.acm.org":              {},
+	"ieeexplore.ieee.org":     {},
+	"jmlr.org":                {},
+	"proceedings.mlr.press":   {},
+	"papers.nips.cc":          {},
+	"openreview.net":          {},
+	"neurips.cc":              {},
+	"iclr.cc":                 {},
+	"icml.cc":                 {},
+	"aclweb.org":              {},
+	"aaai.org":                {},
+	"ijcai.org":               {},
+	"thecvf.com":              {},
+	"usenix.org":              {},
+	"vldb.org":                {},
+	"sigmod.org":              {},
+	"cidrdb.org":              {},
+	"openproceedings.org":     {},
+	"dagstuhl.de":             {},
+	"springer.com":            {},
+	"sciencedirect.com":       {},
+	"nature.com":              {},
+	"science.org":             {},
+	"acm.org":                 {},
+	"ieee.org":                {},
+	"biorxiv.org":             {},
+	"medrxiv.org":             {},
+	"ssrn.com":                {},
+	"ncbi.nlm.nih.gov":        {},
+	"pubmed.ncbi.nlm.nih.gov": {},
+}
+
+// isAcademicHost 判断 host 是否属于论文/会议/期刊站 (子域按 label 边界归并)。
+func isAcademicHost(host string) bool {
+	host = normalizeDomainHost(host)
+	if host == "" {
+		return false
+	}
+	if _, ok := academicHosts[host]; ok {
+		return true
+	}
+	for h := host; strings.Contains(h, "."); {
+		i := strings.IndexByte(h, '.')
+		h = h[i+1:]
+		if _, ok := academicHosts[h]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// academicLanguageMatch 判断一条语言不匹配的结果是否属于学术一手来源。
+//
+// 背景: 中文技术 query (「数据库内核 查询优化 分布式事务 论文」) 的正确召回
+// 几乎全是英文论文 —— 这个领域没有中文一手文献。旧口径 want=zh 只接受 zh,
+// 2026-12-07 因此把两条本来正确的学术检索判成 lang 失败, 日报只能在「数据缺口」
+// 里解释"中文 query 触发 lang gate 失败"。豁免只对 en 生效、只对学术站生效:
+// 中文 query 命中英文博客/新闻仍然算不匹配 (那本来就有中文来源可选)。
+func academicLanguageMatch(r Result, want string) bool {
+	if normalizeLang(want) != "zh" {
+		return false
+	}
+	if !isAcademicHost(canonicalHost(r.URL)) {
+		return false
+	}
+	got := normalizeLang(r.Lang)
+	if got == "" {
+		got = detectLanguage(r.Title + " " + r.Snippet)
+	}
+	return got == "en"
 }
 
 // languageMatches 判断结果是否匹配请求语言。

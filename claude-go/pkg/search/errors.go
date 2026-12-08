@@ -10,6 +10,7 @@ package search
 import (
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ErrorKind 是归一化后的错误类别。调度器按类别决定重试、熔断或降级。
@@ -34,6 +35,12 @@ type Error struct {
 	Provider string
 	Kind     ErrorKind
 	Err      error
+	// RetryAfter 是上游在 429/403 响应里给出的冷却时长 (Retry-After 头)。
+	//
+	// 零值表示上游没给。quotaTracker 用它替代固定的 quotaPenalty: 固定 60s
+	// 对真实配额毫无意义 —— opencode 免费层实测带 ~17h Retry-After, 冷却
+	// 60s 后立刻再打, 结果是一整个窗口内反复撞 429、每次还把对冲源一起拖下水。
+	RetryAfter time.Duration
 }
 
 // Error 实现 error 接口。
@@ -62,6 +69,26 @@ func KindOf(err error) ErrorKind {
 // Wrap 构造归一化错误。
 func Wrap(provider string, kind ErrorKind, err error) *Error {
 	return &Error{Provider: provider, Kind: kind, Err: err}
+}
+
+// WrapRetryAfter 构造带上游冷却时长的归一化错误。
+//
+// d<=0 时退化为 Wrap —— 上游给不出版权/格式不对时不能凭一个坏头把源封很久。
+func WrapRetryAfter(provider string, kind ErrorKind, err error, d time.Duration) *Error {
+	e := Wrap(provider, kind, err)
+	if d > 0 {
+		e.RetryAfter = d
+	}
+	return e
+}
+
+// RetryAfterOf 提取错误里携带的冷却时长; 没有时返回 0。
+func RetryAfterOf(err error) time.Duration {
+	var se *Error
+	if errors.As(err, &se) {
+		return se.RetryAfter
+	}
+	return 0
 }
 
 // IsBlocked 判断是否被目标站拒绝 (403/CAPTCHA/挑战页)。

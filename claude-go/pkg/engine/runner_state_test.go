@@ -105,6 +105,10 @@ type stateUpstreamRun struct {
 	// thinking 非空时在每个回应前加一个 thinking 块, 用于验证"thinking 不得
 	// 混进最终交付文本"。
 	thinking string
+	// custom 非 nil 时完全接管回应 (按 turn 与现场自己造 APIResponse)。
+	// 截断续写用例要精确控制每年 stop_reason, 用 toolTurns/text 这套
+	// "前 N 轮工具" 语义表达不了。
+	custom func(turn int, req seenRequest) *types.APIResponse
 }
 
 // handoffMarker 只出现在交接请求的 prompt 里 (见 runner_handoff.go 的 handoffPrompt)。
@@ -180,7 +184,18 @@ func (u *stateUpstreamRun) start(t *testing.T) {
 		}
 
 		var resp types.APIResponse
-		if seen.Handoff {
+		if u.custom != nil {
+			if r := u.custom(turn, seen); r != nil {
+				resp = *r
+			} else {
+				resp = types.APIResponse{
+					ID: "msg_custom", Type: "message", Role: "assistant", Model: req.Model,
+					Content:    []types.ContentBlock{{Type: types.ContentBlockText, Text: "done"}},
+					StopReason: "end_turn",
+					Usage:      &types.Usage{InputTokens: 5, OutputTokens: 5},
+				}
+			}
+		} else if seen.Handoff {
 			// H3-3 的交接请求: 按 u.handoff 的配置回应。
 			//
 			// 这条分支是必需的 —— 没有它, 交接请求会落进下面按 turn 计数的业务分支,
