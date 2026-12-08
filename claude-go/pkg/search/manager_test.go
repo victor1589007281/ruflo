@@ -1285,3 +1285,17 @@ func TestZeroResultWithFailureFallsThrough(t *testing.T) {
 		t.Fatalf("providerErrors=%v", resp.ProviderErrors)
 	}
 }
+
+// TestProviderErrorSummaryAddsProviderPrefix 钉住 providerErrors 的归因前缀。
+//
+// 面板按 `name: kind: detail` 把失败原因归因到源。对冲层抛出的裸错误
+// (如 context deadline exceeded) 不带 Provider, 不补前缀就会在面板上
+// 变成一条无法归属的原因。
+func TestProviderErrorSummaryAddsProviderPrefix(t *testing.T) {
+	if got := providerErrorSummary("a", Wrap("a", ErrRateLimited, errors.New("HTTP 429"))); got != "a: rate_limited: HTTP 429" {
+		t.Fatalf("已带前缀的错误被重复包装: %q", got)
+	}
+	if got := providerErrorSummary("parallel", context.DeadlineExceeded); got != "parallel: timeout: context deadline exceeded" {
+		t.Fatalf("裸错误没有补 provider 前缀: %q", got)
+	}
+}

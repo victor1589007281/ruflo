@@ -43,12 +43,19 @@ var mcpRetryBackoff = 30 * time.Second
 var mcpEndpointBackoff sync.Map // endpoint -> *atomic.Int64
 
 // sharedEndpointBackoff 返回某个 endpoint 的共享退避窗 (懒建)。
+//
+// 新建窗口时先读回上一个进程落盘的冷却 (quota.json endpoints): deck 工单、
+// 调度器、会话各起各的进程, 纯内存窗口跨不过进程边界。
 func sharedEndpointBackoff(endpoint string) *atomic.Int64 {
 	if v, ok := mcpEndpointBackoff.Load(endpoint); ok {
 		return v.(*atomic.Int64)
 	}
-	v, _ := mcpEndpointBackoff.LoadOrStore(endpoint, new(atomic.Int64))
-	return v.(*atomic.Int64)
+	v := new(atomic.Int64)
+	if until := search.EndpointCooldownUntil(endpoint); !until.IsZero() {
+		v.Store(until.UnixNano())
+	}
+	actual, _ := mcpEndpointBackoff.LoadOrStore(endpoint, v)
+	return actual.(*atomic.Int64)
 }
 
 // mcpTool 是 tools/list 返回的工具描述。
@@ -134,16 +141,22 @@ func newMCPClient(name, endpoint string, client *http.Client, ua string) *mcpCli
 	}
 }
 
-// Healthy 返回是否已脱离退避窗口 (本客户端与同 endpoint 的共享窗口都要检查)。
+// Healthy 返回是否已脱离退避窗口 (本客户端、同 endpoint 的共享窗口、以及
+// 其它进程落盘的窗口都要检查)。
 func (c *mcpClient) Healthy() bool {
-	now := time.Now().UnixNano()
-	if until := c.openUntil.Load(); until != 0 && now < until {
+	now := time.Now()
+	if until := c.openUntil.Load(); until != 0 && now.UnixNano() < until {
 		return false
 	}
 	if c.shared != nil {
-		if until := c.shared.Load(); until != 0 && now < until {
+		if until := c.shared.Load(); until != 0 && now.UnixNano() < until {
 			return false
 		}
+	}
+	// 长驻会话也要看到别的进程刚写下的冷却: 每次选源前读一次 quota.json
+	// (百字节级文件, 相对一次网络检索的开销可忽略)。
+	if search.EndpointCooldownUntil(c.endpoint).After(now) {
+		return false
 	}
 	return true
 }
@@ -161,11 +174,14 @@ func (c *mcpClient) failLocked(err error) {
 		if d := search.RetryAfterOf(err); d > backoff {
 			backoff = d
 		}
-		until := time.Now().Add(backoff).UnixNano()
-		c.openUntil.Store(until)
+		until := time.Now().Add(backoff)
+		c.openUntil.Store(until.UnixNano())
 		if c.shared != nil {
-			c.shared.Store(until)
+			c.shared.Store(until.UnixNano())
 		}
+		// 落盘共享: 其它进程 (deck 工单/调度器/会话) 选源时也能看到这个
+		// endpoint 正在退避, 而不是对着同一个耗尽的上游继续重连。
+		search.CoolEndpoint(c.endpoint, until)
 		c.initialized = false
 		c.sessionID = ""
 		c.toolDone = false

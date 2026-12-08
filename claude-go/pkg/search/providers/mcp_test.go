@@ -457,3 +457,42 @@ func TestMCPSharedEndpointBackoff(t *testing.T) {
 		t.Fatalf("共享窗口没有采用 Retry-After: %v", time.Until(time.Unix(0, until)))
 	}
 }
+
+// TestMCPEndpointBackoffPersistsAcrossProcesses 钉住 endpoint 退避跨进程。
+//
+// deck 工单/调度器/会话各起各的进程: 进程 A 撞 429 落盘后, 进程 B 启动时
+// 必须从 quota.json 读回窗口, 而不是对着同一个耗尽的上游再打一次。
+func TestMCPEndpointBackoffPersistsAcrossProcesses(t *testing.T) {
+	t.Setenv("SEARCH_STATE_DIR", t.TempDir())
+	const endpoint = "https://persist-backoff.example/mcp"
+
+	reset := func() { mcpEndpointBackoff = sync.Map{} }
+	reset()
+	t.Cleanup(reset)
+
+	a := newMCPClient("a", endpoint, http.DefaultClient, "ua")
+	a.mu.Lock()
+	a.failLocked(search.WrapRetryAfter("a", search.ErrRateLimited, errors.New("HTTP 429"), time.Hour))
+	a.mu.Unlock()
+	if until := search.EndpointCooldownUntil(endpoint); until.IsZero() {
+		t.Fatal("failLocked 没有把 endpoint 冷却写进 quota.json")
+	}
+
+	// 模拟新进程: 进程内共享表为空, 只剩磁盘。
+	reset()
+	b := newMCPClient("b", endpoint, http.DefaultClient, "ua")
+	if b.Healthy() {
+		t.Fatal("新进程的客户端应从 quota.json 读回退避窗口")
+	}
+
+	// 长驻客户端也要看到别的进程后写的窗口 (本进程共享表里没有这条)。
+	const other = "https://persist-backoff.example/other"
+	c := newMCPClient("c", other, http.DefaultClient, "ua")
+	if !c.Healthy() {
+		t.Fatal("不同 endpoint 初始应健康")
+	}
+	search.CoolEndpoint(other, time.Now().Add(time.Hour))
+	if c.Healthy() {
+		t.Fatal("Healthy 应读取其它进程落盘的 endpoint 冷却")
+	}
+}

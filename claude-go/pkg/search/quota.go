@@ -21,7 +21,8 @@ import (
 // 冷却 60s 后立刻再打, 只会在整个窗口里反复撞 429。
 const quotaPenalty = 60 * time.Second
 
-// quotaStateFile 是冷却状态的落盘文件名 (与 sources.json / telemetry 同目录)。
+// quotaStateFile 是冷却状态的落盘文件名 (与 sources.json / telemetry 同目录),
+// 同时保存 provider 级 cool 与 MCP endpoint 级 endpoints 两段。
 //
 // 为什么要落盘: 冷却此前只在进程内。deck 工单、调度器、会话是**不同进程**,
 // 一个进程刚被 429 冷却, 下一个进程启动时对这段冷却一无所知, 立刻再打同一个
@@ -30,8 +31,128 @@ const quotaPenalty = 60 * time.Second
 const quotaStateFile = "quota.json"
 
 // quotaState 是 quota.json 的结构。时间用 unix 毫秒, 便于人读也便于 prune。
+//
+// 两个段共用一份文件:
+//   - cool: provider 级限流冷却 (quotaTracker);
+//   - endpoints: MCP endpoint 级退避窗口 (providers.mcpClient 的共享熔断)。
+//
+// 它们必须写同一份文件, 因为两段都会在检索过程中被独立更新; 拆成两个文件
+// 只会把"后写覆盖"的丢更新概率翻倍。读-改-写由 quotaFileMu 串行化。
 type quotaState struct {
-	Cool map[string]int64 `json:"cool"`
+	Cool      map[string]int64 `json:"cool,omitempty"`
+	Endpoints map[string]int64 `json:"endpoints,omitempty"`
+}
+
+// quotaFileMu 串行化本进程对 quota.json 的读-改-写。
+//
+// 进程间仍是"后写覆盖" (见 quotaStateFile 注释): 这是几个 provider/endpoint
+// → 时间戳的小表, 丢一次更新的代价远小于跨进程文件锁。这里只保证同一进程里
+// Cool 与 Endpoints 两个子系统不会把对方刚写的段整个抹掉。
+var quotaFileMu sync.Mutex
+
+// quotaStatePath 返回状态文件路径; 不可落盘 (测试/无 HOME) 时返回空串。
+//
+// telemetryOff() 复用在这里是刻意的: 它的语义正是"这个进程不该往真实状态
+// 目录写东西", 单测进程不该因为跑了一次限流用例就给宿主机的 parallel 源
+// 留下 60s 冷却。
+func quotaStatePath() string {
+	if telemetryOff() {
+		return ""
+	}
+	dir := StateDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, quotaStateFile)
+}
+
+// readQuotaState 读回完整状态; 文件缺失/损坏一律当作空状态。
+func readQuotaState(path string) quotaState {
+	var st quotaState
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return st
+	}
+	_ = json.Unmarshal(data, &st)
+	return st
+}
+
+// writeQuotaState 先 prune 过期条目再 tmp+rename 落盘 (调用方持 quotaFileMu)。
+func writeQuotaState(path string, st quotaState) {
+	now := time.Now()
+	prune := func(m map[string]int64) map[string]int64 {
+		for k, ms := range m {
+			if !time.UnixMilli(ms).After(now) {
+				delete(m, k)
+			}
+		}
+		if len(m) == 0 {
+			return nil
+		}
+		return m
+	}
+	st.Cool = prune(st.Cool)
+	st.Endpoints = prune(st.Endpoints)
+	data, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
+// updateQuotaState 在文件锁内完成一次读-改-写, 供 Cool/Endpoints 两个子系统共用。
+func updateQuotaState(fn func(*quotaState)) {
+	path := quotaStatePath()
+	if path == "" {
+		return
+	}
+	quotaFileMu.Lock()
+	defer quotaFileMu.Unlock()
+	st := readQuotaState(path)
+	fn(&st)
+	writeQuotaState(path, st)
+}
+
+// EndpointCooldownUntil 返回 MCP endpoint 的持久化退避截止时间; 没有或已过期
+// 返回零值。
+//
+// 为什么需要: MCP 退避窗口此前只在进程内存 (providers.mcpEndpointBackoff)。
+// deck 工单、调度器、会话是不同进程, 一个进程刚被 429 冷却, 下一个进程启动时
+// 对这段窗口一无所知, 立刻再打同一个已耗尽的上游。
+func EndpointCooldownUntil(endpoint string) time.Time {
+	path := quotaStatePath()
+	if path == "" || endpoint == "" {
+		return time.Time{}
+	}
+	quotaFileMu.Lock()
+	st := readQuotaState(path)
+	quotaFileMu.Unlock()
+	ms, ok := st.Endpoints[endpoint]
+	if !ok {
+		return time.Time{}
+	}
+	until := time.UnixMilli(ms)
+	if !until.After(time.Now()) {
+		return time.Time{}
+	}
+	return until
+}
+
+// CoolEndpoint 把 endpoint 的退避截止时间写进 quota.json, 跨进程共享。
+func CoolEndpoint(endpoint string, until time.Time) {
+	if endpoint == "" || !until.After(time.Now()) {
+		return
+	}
+	updateQuotaState(func(st *quotaState) {
+		if st.Endpoints == nil {
+			st.Endpoints = make(map[string]int64)
+		}
+		st.Endpoints[endpoint] = until.UnixMilli()
+	})
 }
 
 // remainingReporter 是 provider 可选实现的配额查询接口。
@@ -55,36 +176,15 @@ func newQuotaTracker() *quotaTracker {
 	return q
 }
 
-// statePath 返回冷却状态文件路径; 不可落盘 (测试/无 HOME) 时返回空串。
-//
-// telemetryOff() 复用在这里是刻意的: 它的语义正是"这个进程不该往真实状态
-// 目录写东西", 单测进程不该因为跑了一次限流用例就给宿主机的 parallel 源
-// 留下 60s 冷却。
-func (q *quotaTracker) statePath() string {
-	if telemetryOff() {
-		return ""
-	}
-	dir := StateDir()
-	if dir == "" {
-		return ""
-	}
-	return filepath.Join(dir, quotaStateFile)
-}
-
 // load 读回未到期的冷却; 文件损坏/不存在一律当作空状态。
 func (q *quotaTracker) load() {
-	path := q.statePath()
+	path := quotaStatePath()
 	if path == "" {
 		return
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	var st quotaState
-	if err := json.Unmarshal(data, &st); err != nil {
-		return
-	}
+	quotaFileMu.Lock()
+	st := readQuotaState(path)
+	quotaFileMu.Unlock()
 	now := time.Now()
 	for name, ms := range st.Cool {
 		until := time.UnixMilli(ms)
@@ -95,27 +195,20 @@ func (q *quotaTracker) load() {
 }
 
 // saveLocked 把未到期的冷却写回磁盘 (调用方必须持 q.mu)。
+//
+// 只替换 cool 段; updateQuotaState 会读回 endpoints 段并原样保留, 避免
+// provider 冷却写入把 MCP endpoint 退避窗口抹掉 (反之亦然)。
 func (q *quotaTracker) saveLocked() {
-	path := q.statePath()
-	if path == "" {
-		return
-	}
 	now := time.Now()
-	st := quotaState{Cool: make(map[string]int64, len(q.cool))}
+	live := make(map[string]int64, len(q.cool))
 	for name, until := range q.cool {
 		if until.After(now) {
-			st.Cool[name] = until.UnixMilli()
+			live[name] = until.UnixMilli()
 		}
 	}
-	data, err := json.Marshal(st)
-	if err != nil {
-		return
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, path)
+	updateQuotaState(func(st *quotaState) {
+		st.Cool = live
+	})
 }
 
 // available 判断 provider 是否已过冷却期。

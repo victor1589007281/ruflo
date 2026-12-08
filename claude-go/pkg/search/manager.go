@@ -329,7 +329,7 @@ func (m *Manager) executeSearch(ctx context.Context, req SearchRequest, plan Que
 				failure := degradedFor(o.name, o.err)
 				degraded = append(degraded, failure)
 				executionDegraded = append(executionDegraded, failure)
-				providerErrors = append(providerErrors, errorSummary(o.err))
+				providerErrors = append(providerErrors, providerErrorSummary(o.name, o.err))
 				continue
 			}
 			anySuccess = true
@@ -470,6 +470,22 @@ func (m *Manager) executeSearch(ctx context.Context, req SearchRequest, plan Que
 // 保留原文而不是只留类别: 2026-12-08 遥测里两条 exa_anon 失败只剩 741ms/475ms
 // 两个数字, "到底是超时、429 还是挑战页"事后无法复原。300 字符足够装下
 // "exa_anon: rate_limited: HTTP 429: {...}" 这类真实形态。
+// providerErrorSummary 给真实打源失败原因补上 provider 前缀。
+//
+// 面板按 `name: kind: detail` 把原因归因到源 (见 searchMonitor 的 errByName)。
+// 调度器里有些错误是裸的 (如对冲层的 context deadline exceeded), 不带 Provider;
+// 这里只补缺, 已带前缀的错误原样保留, 避免 `a: a: ...` 双重包装。
+func providerErrorSummary(name string, err error) string {
+	if err == nil {
+		return ""
+	}
+	var se *Error
+	if errors.As(err, &se) && se.Provider != "" {
+		return errorSummary(err)
+	}
+	return errorSummary(Wrap(name, classifyError(err), err))
+}
+
 func errorSummary(err error) string {
 	if err == nil {
 		return ""
