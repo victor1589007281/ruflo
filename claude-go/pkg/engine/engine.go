@@ -33,6 +33,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/agentdbsemantic"
 	"github.com/anthropic/claude-go/pkg/api"
 	"github.com/anthropic/claude-go/pkg/compact"
+	"github.com/anthropic/claude-go/pkg/edg"
 	"github.com/anthropic/claude-go/pkg/engine/internal_hook"
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
 	"github.com/anthropic/claude-go/pkg/hooks"
@@ -127,6 +128,10 @@ type QueryEngine struct {
 	// HookChain、不影响正在跑的 run** 的前提下翻转, 而 HookChain 只提供遍历、
 	// 不提供按名字取。重建链是另一条路, 但会连带重置其它 hook 的会话态。
 	memHook *internal_hook.MemoryInjectHook
+
+	// edgCfg 是热加载后的决策图配置; nil = 用 Config.EDG (启动时的值)。
+	// 读写在 mu 下进行, 见 pkg/engine/edg.go。
+	edgCfg *edg.Config
 
 	// RunBudget run 级 token 预算闸门 (P0-1)。nil = 不设限。
 	//
@@ -320,6 +325,9 @@ type Config struct {
 	MetricsPurpose string // 额外维度: chatID / team / stage / compact 等
 	Workflow       string // Agent Team 工作流名
 	Role           string // Agent 角色名
+	// EDG 可执行决策图 (Executable Decision Graph) 开关与角色范围。
+	// 零值 = 关闭; 运行期热改走 QueryEngine.SetEDGConfig。
+	EDG edg.Config
 	// Team 池个性化身份 (13.7-P1): 经 ToolContext.Team 透传给 pool_search/pool_load,
 	// 供 Beta 后验按 (team, role, asset) 记 trial。engine 不 import pkg/agent
 	// (避免 agent↔engine 环), 团队名由装配方显式填入, 不走 RunMetadataFromContext。
@@ -340,6 +348,16 @@ type Config struct {
 	// 用途: 受限托管 agent — 平台只放开经 MCP 暴露的工具，Bash/Write 等
 	// 内置工具即使在工具表中也无法调用。白名单在会话构建时锁定。
 	AllowedTools map[string]bool
+
+	// DisablePlanNext 显式关闭 plan_next (--no-plan-next)。
+	//
+	// EDG 开启时 plan_next 默认**无视 AllowedTools 白名单**暴露给模型 ——
+	// 它是引擎的控制面入口, 不是一项能力; 图里每个节点的 action 仍逐个受
+	// 白名单校验 (见 edgPlanResult), 所以放宽广告面不扩大能力面。
+	// 真要不允许交图的场景 (纯问答、受审对话) 用这个开关, 而不是靠白名单
+	// "碰巧"漏掉 plan_next —— 那种依赖会让 --allowed-tools 的每次调整都
+	// 悄悄改变 EDG 的可用性。
+	DisablePlanNext bool
 
 	// ConstraintOrigin 记录上面两个名单/权限档由哪个 ConstraintSet 装配而来
 	// (design/01 §4.6 审计)。多次 ApplyConstraints 会以 " > " 串成继承链。
@@ -472,6 +490,34 @@ func (c *Config) toolExposedWith(allow map[string]bool, name string) bool {
 		return false
 	}
 	return true
+}
+
+// exposedAPITools 按本 run 的工具策略收窄广告面。
+//
+// 两维判据的语义都按**存在性**判 (runHasToolFilter 由调用方算好): 非 nil 的
+// 空白名单意味着"拒绝一切", 用 len 判会让它走进不过滤的分支, 把一份显式写的
+// fail-closed 白名单整个架空。
+//
+// plan_next 走独立判据 (planNextOK, 来自 planNextExposed): 它是引擎控制面
+// 入口, 不参与 AllowedTools 的能力收窄 —— 图里每个节点的 action 在提交时才
+// 逐个过白名单 (edgPlanResult), 所以广告面放宽不扩大执行面。
+func (e *QueryEngine) exposedAPITools(allTools []types.APITool, runAllow map[string]bool, runHasToolFilter, planNextOK bool) []types.APITool {
+	if !runHasToolFilter {
+		return allTools
+	}
+	apiTools := make([]types.APITool, 0, len(allTools))
+	for _, t := range allTools {
+		if t.Name == builtin.PlanNextToolName {
+			if planNextOK {
+				apiTools = append(apiTools, t)
+			}
+			continue
+		}
+		if e.Config.toolExposedWith(runAllow, t.Name) {
+			apiTools = append(apiTools, t)
+		}
+	}
+	return apiTools
 }
 
 // planExitExposed 报告"本会话模型能否看到 ExitPlanMode" — 规划模式 (自动进入或
@@ -720,12 +766,24 @@ func (e *QueryEngine) VisibleTools() []string {
 	names := e.Tools.Names()
 	out := make([]string, 0, len(names))
 	for _, n := range names {
-		if e.Config.toolExposed(n) {
+		if e.toolVisibleForReport(n) {
 			out = append(out, n)
 		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+// toolVisibleForReport 是装配自报口径的"模型能否看见"。
+//
+// plan_next 走 planNextExposed: 它在 EDG 开启时**无视 AllowedTools** 广告
+// (见 exposedAPITools), 若这里仍按 toolExposed 判, 报告会说"不可见"而出站
+// 请求里有它 —— 装配对账两边读的不是同一段代码, 就会报"一致"。
+func (e *QueryEngine) toolVisibleForReport(name string) bool {
+	if name == builtin.PlanNextToolName {
+		return e.planNextExposed(nil)
+	}
+	return e.Config.toolExposed(name)
 }
 
 // HiddenTools 返回被约束挡在模型视野之外的工具名 (已排序)。
@@ -740,7 +798,7 @@ func (e *QueryEngine) HiddenTools() []string {
 	names := e.Tools.Names()
 	out := make([]string, 0, len(names))
 	for _, n := range names {
-		if !e.Config.toolExposed(n) {
+		if !e.toolVisibleForReport(n) {
 			out = append(out, n)
 		}
 	}
@@ -1498,11 +1556,15 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 	// P1 观测面落盘 (hook 选择 / 工具结果截断): 在 ctx 上叠加 transcript 观测者,
 	// 原有 ndjson 观测者保持不变。没有扩展能力的存储类型直接跳过。
 	ctx = e.attachTranscriptObservers(ctx)
+	ctx = withEDGRunID(ctx)
 	transcriptSink, _ := e.SessionStore.(transcriptMetaSink)
 
 	turnCount := 0
 	// toolCallsUsed 是本 run 已**执行**的工具调用数（Moqi R-H10 的工具预算口径）。
 	toolCallsUsed := 0
+	// edgState 是本次 run 的决策图状态; nil = 没有活跃的图。图只活在一次 run 内。
+	var edgState *edg.RunState
+	planSubmissions := 0
 	// 本轮覆盖（Moqi R-H17 / R-H10）：角色路由与单轮上限由 ctx 传入，不写 Config。
 	// 零值覆盖时下面每一个读取点都退回 Config，与改造前逐字节相同。
 	ov, _ := RunOverridesFromContext(ctx)
@@ -1534,6 +1596,10 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 	// 黑名单或有效白名单任一存在就必须过滤。判据用**存在性**不是 len:
 	// 非 nil 的空集意味着"拒绝一切", 用 len 判会让它走进不过滤的分支。
 	runHasToolFilter := len(e.Config.DisabledTools) > 0 || runAllow != nil
+	// plan_next 的暴露判据与能力白名单**分开**: EDG 开着就默认暴露 (只读托管
+	// agent 也能交图), 显式关闭见 planNextExposed 的三条。在 run 内算一次,
+	// 保证"广告了"与"接管了"永远是同一个答案。
+	planNextOK := e.planNextExposed(&ov)
 	if ov.AllowedTools != nil {
 		// 单轮档位生效必须留痕: 否则"这轮为什么没有 Bash"在事后不可查,
 		// 而这类"工具突然少了"的排查成本极高 (看起来像模型不会用工具)。
@@ -1718,6 +1784,21 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			messages = e.injectHookContext(messages, hookOut, "PostCompact")
 		}
 
+		// ============ EDG 快速链: 在模型请求之前确定性推进 ============
+		// 位置刻意在这里: 上一轮工具结果已入 messages, 而本轮请求尚未组装。
+		// 链上每个节点的执行都**替代**了一次本应发生的模型请求 —— 这正是
+		// 证书里 skipped_model_request 的含义。链走不动时自然落到下面正常的
+		// 模型调用, 不需要额外分支。
+		if e.edgActive() && edgState != nil {
+			rt := &edgChainRuntime{runAllow: runAllow, streamCh: streamCh, transcriptSink: transcriptSink,
+				overrides: ov, model: currentModel, turnCount: turnCount,
+				toolCallsUsed: &toolCallsUsed, turnToolSigs: &turnToolSigs}
+			e.edgRunChainWithRuntime(ctx, edgState, &messages, ch, rt)
+			if rt.terminal != nil {
+				return messages, *rt.terminal
+			}
+		}
+
 		// ============================================================
 		// Phase 2: 组装系统提示词
 		// 集成 G1 PromptCache: 稳定前缀 + 动态后缀 分层, 追踪本地 cache 命中率。
@@ -1897,15 +1978,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		// 而出站请求走的是这里 (21 个工具照发) —— 装配对账会因为两边读的不是同一段代码
 		// 而报"一致"。黑名单用 len() 无妨 (空黑名单与没有黑名单行为相同), 但为省掉一次
 		// 遍历而把语义判错的收益是负数, 所以两维统一按存在性判。
-		if runHasToolFilter {
-			for _, t := range allTools {
-				if e.Config.toolExposedWith(runAllow, t.Name) {
-					apiTools = append(apiTools, t)
-				}
-			}
-		} else {
-			apiTools = allTools
-		}
+		apiTools = e.exposedAPITools(allTools, runAllow, runHasToolFilter, planNextOK)
 		// 方案三 L4 动态掩码 (使用感知渐进披露): API 面收窄到
 		// 核心集 ∪ 本会话已实际调用的工具 ∪ ToolSearch; 执行面不拦。
 		if e.Config.WeakModel.Enabled && e.Config.WeakModel.ToolMasking {
@@ -1918,6 +1991,12 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		// (基础工具+包装三件+已加载面保留); 执行面不拦 —— 未加载资产仍可直调,
 		// 结果不变 (平滑迁移: reg.pool 为 nil 时原样返回)。
 		apiTools = e.Tools.Pool().FilterAPITools(apiTools)
+		// 不暴露时统一摘掉: 覆盖 runHasToolFilter=false 且 --no-plan-next 的
+		// 情形, 也兜住上面任何一步过滤后残留的 plan_next。判据与拦截点共用
+		// planNextOK —— 广告了却不接受, 模型会反复尝试并浪费回合。
+		if !planNextOK {
+			apiTools = filterPlanNext(apiTools)
+		}
 
 		components := internal_hook.BuildPromptComponentMetrics(systemPrompt, apiTools, messages)
 		apiCtx := api.WithLLMMetrics(ctx, api.LLMMetricsContext{
@@ -2567,6 +2646,46 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			}
 		}
 
+		// ============ EDG: 拦截 plan_next ============
+		// plan_next 不是真实工具调用, 由引擎就地消费: 校验图、替换 run 级状态、
+		// 回一条受理/拒绝的 tool_result。位置在单轮白名单之后 —— 白名单收紧的
+		// 回合不应该还能交图。
+		if planNextOK && len(toolUseBlocks) > 0 {
+			kept := make([]types.ContentBlock, 0, len(toolUseBlocks))
+			handled := 0
+			for _, blk := range toolUseBlocks {
+				if blk.Name != builtin.PlanNextToolName {
+					kept = append(kept, blk)
+					continue
+				}
+				if edgState != nil {
+					e.edgAudit(e.edgLifecycle(ctx, edgState, "aborted", "replaced_by_new_plan", ""))
+					edgState.Clear()
+				}
+				planSubmissions++
+				if planSubmissions > edg.MaxPlanSubmissionsPerRun {
+					e.edgAudit(e.edgLifecycle(ctx, nil, "submitted", "", ""))
+					resultMsg := edgToolResult(blk.ID, fmt.Sprintf("plan_next 被拒绝: 本 run 交图次数已超过 %d，请直接使用当前可用工具，不要重复规划。", edg.MaxPlanSubmissionsPerRun), true)
+					messages = append(messages, resultMsg)
+					ch <- resultMsg
+					e.edgAudit(e.edgLifecycle(ctx, nil, "rejected", "plan_submission_limit", ""))
+					handled++
+					continue
+				}
+				st, resultMsg := e.edgPlanResult(ctx, blk, e.edgCwd(), runAllow)
+				edgState = st
+				messages = append(messages, resultMsg)
+				ch <- resultMsg
+				handled++
+			}
+			toolUseBlocks = kept
+			if handled > 0 && len(toolUseBlocks) == 0 {
+				// 本次模型请求只交了图: 计一轮, 回模型拿第一个动作。
+				turnCount++
+				continue
+			}
+		}
+
 		// run 级预算检查 (P0-1)。**放在 tool 执行之后**, 与 maxTurns 同一位置。
 		//
 		// 为什么不放在 usage 累加的那一刻就返回: 那时 assistant 消息里的 tool_use
@@ -2624,24 +2743,8 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			return messages, types.Terminal{Reason: "max_turns"}
 		}
 
-		// 动态 Plan Mode 联动: LLM 调用 EnterPlanMode → 自动切换只读
-		effectivePerm := e.Config.PermissionMode
-		if e.Config.DynamicPlanCheck != nil && e.Config.DynamicPlanCheck() {
-			if e.Config.planExitExposed(runAllow) {
-				effectivePerm = types.PermissionModePlan
-			} else {
-				// 无出口死锁兜底: plan flag 已置位 (自动规划/旧全局接口/白名单热改
-				// 都可能), 但本轮有效白名单不含 ExitPlanMode — 模型出不来。忽略
-				// 规划档并**清 flag 自愈**: 不清的话 flag 每轮都真, 每轮都被忽略,
-				// 而"你正处于规划模式"的引导已注进上下文, 状态谎言持续整场。
-				// 清完 DynamicPlanCheck 下一轮即返回 false, 本分支不会重复触发。
-				if e.Config.PlanModeSetter != nil {
-					e.Config.PlanModeSetter(false)
-				}
-				logging.For("engine").Warn("plan flag 置位但 ExitPlanMode 不在有效工具白名单, 忽略规划档并清除 flag (无出口死锁防护)",
-					"session", e.sessionFrom(ctx))
-			}
-		}
+		// 动态 Plan Mode 与 EDG 共用同一个权限判据。
+		effectivePerm := e.edgPermissionMode(runAllow)
 
 		// 工具调用数预算 (Moqi R-H10)。**必须在执行之前判**。
 		//
@@ -2683,51 +2786,55 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		}
 		toolCallsUsed += len(toolUseBlocks)
 
-		tctx := &tool.ToolContext{
-			Cwd:                e.Config.Cwd,
-			PermissionMode:     effectivePerm,
-			MainLoopModel:      currentModel,
-			ExecutionModel:     e.Config.ExecutionModel, // delegate_task 用它确定子代理模型
-			IsNonInteractive:   e.Config.IsNonInteractive,
-			Debug:              e.Config.Debug,
-			Messages:           messages,
-			MaxToolResultChars: internal_hook.MicroCompactMaxChars,
-			// 方案三 L3: 弱模型 tool_result 确定性后处理 (单行截断+保头尾)。
-			WeakResultPostprocess: e.Config.WeakModel.Enabled && e.Config.WeakModel.ResultPostprocess,
-			// 方案三 L2 护栏: edit/write 写入前语法校验 (与 SchemaRetry 同属 L2 开关)。
-			WeakEditGuard: e.Config.WeakModel.Enabled && e.Config.WeakModel.SchemaRetry,
-			// session 与 owner 同口径 (R-H6): 都走 ctx 优先的解析, 因为引擎被多个
-			// session 复用 —— 读 Config.SessionID 会让 plan flag 落到装配时那一个
-			// 会话上, 且不报错。
-			SessionID: e.sessionFrom(ctx), // EnterPlanMode/ExitPlanMode 用会话级 plan flag
-			// owner 从 ctx 解析 (R-H6): 工具据此给按 owner 隔离的数据做命名空间。
-			// 与 trace/metrics 同源, 都走 ownerFrom, 保证"日志里的 owner"与
-			// "工具看到的 owner" 永远是同一个值。
-			OwnerID:     e.ownerFrom(ctx),
-			PlanFileDir: e.Config.PlanFileDir, // ExitPlanMode 将计划落盘供实施阶段读取
-			// 13.7-P1 池个性化身份透传 (team_stage 路径才有值; CLI/主会话为空)。
-			Team:       e.Config.Team,
-			Role:       e.Config.Role,
-			GlobalPerm: e.PermChecker,
-			// R-H9 闸门接线: 从**本 run 的覆盖**取宿主确认与去重闸。
-			//
-			// ov 是 queryLoop 入口用同一个 ctx 解析出来的，所以这三类逐 run 的
-			// 能力（模型/上限/白名单、确认、去重）共用一个来源；分开各读一次 ctx
-			// 会在将来某次重构里出现"白名单生效了、确认没生效"的半通电状态。
-			//
-			// 刻意不给任何内置工具（Bash/Write/…）加 NeedsConfirmation() 或
-			// Idempotent() 声明: orchestration 对"声明了需确认但 Confirmed==nil"
-			// 的处置是**拒绝执行**，给存量工具加默认声明会让所有尚未配置 checker
-			// 的部署在上线瞬间全部拒执行 —— 这是把安全加固做成停摆。真正的闸门
-			// 由业务工具自己声明后生效；未声明时这里的两项为 nil，行为与改造前
-			// 逐字节相同（R-H16）。
-			Confirmed:   ov.Confirmation,
-			Idempotency: ov.Idempotency,
+		// ============ EDG: 把模型的真实批次与图节点对齐 ============
+		// 恰好一个可执行节点、且模型的这个批次 (action + 字面参数) 与它一致时,
+		// 这次调用就算图的首步; 否则整图 abstain —— 模型没按计划走, 引擎不替它
+		// 猜。终止写在这里补 pre-image (执行前), 失败则拒绝执行。
+		var edgNode *edg.Node
+		var edgPre *edg.PreImage
+		if e.edgActive() && edgState != nil && edgState.Graph != nil && len(toolUseBlocks) > 0 {
+			n, ok := edgMatchBatch(edgState, toolUseBlocks, e.edgCwd())
+			if !ok {
+				e.edgAudit(e.edgLifecycle(ctx, edgState, "native_fallback", "batch_mismatch", "模型批次未匹配唯一可执行节点"))
+				edgState.Clear()
+				edgState = nil
+			} else if edg.IsWriteAction(n.Action) {
+				p, werr := edg.WritePathFromArgs(toolUseBlocks[0].Input, e.edgCwd())
+				if werr == nil {
+					var pi *edg.PreImage
+					pi, werr = edg.CapturePreImage(p)
+					if werr == nil {
+						edgPre = pi
+						edgNode = n
+						edgState.Armed = true
+						e.edgAudit(e.edgLifecycle(ctx, edgState, "armed", "first_node_matched", n.ID))
+					}
+				}
+				if werr != nil {
+					// 拿不到写前现场就不写: 终止写是图里唯一一次不可逆动作。
+					e.edgAudit(e.edgLifecycle(ctx, edgState, "aborted", "preimage_failed", werr.Error()))
+					msg := edgToolResult(toolUseBlocks[0].ID, fmt.Sprintf("终止写未执行: pre-image 失败: %v", werr), true)
+					messages = append(messages, msg)
+					ch <- msg
+					edgState.Clear()
+					edgState = nil
+					turnCount++
+					continue
+				}
+			} else {
+				edgNode = n
+				edgState.Armed = true
+				e.edgAudit(e.edgLifecycle(ctx, edgState, "armed", "first_node_matched", n.ID))
+			}
 		}
+
+		tctx := e.newToolContext(ctx, messages, currentModel, ov, effectivePerm)
 
 		toolExecStart := time.Now()
 		toolResults := tool.RunTools(ctx, toolUseBlocks, e.Tools, tctx, e.HookRunner)
 		toolExecLatency := time.Since(toolExecStart)
+
+		// EDG 首节点在 tool_result 入上下文后记账，失败中止说明才能保持协议配对。
 
 		// run 级进展: 有任何一个工具**成功执行**, 就认为这个 run 还在产出,
 		// 清空无进展错误账本 (见 internal_hook.RunFailureLedgerWindow)。
@@ -2791,38 +2898,12 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		for _, result := range toolResults {
 			ch <- result
 			messages = append(messages, result)
-			if streamCh != nil {
-				for _, cb := range result.Content {
-					if cb.Type == types.ContentBlockToolResult {
-						summary := cb.Content
-						if len(summary) > 200 {
-							summary = summary[:200] + "..."
-						}
-						// ToolName 从 tool_use 块反查: tool_result 块自己只有
-						// tool_use_id。事件里必须带名字 —— 消费方按 ID 配对时用它
-						// 做交叉校验, 而按名字配对的旧消费方 (XML 回退路径) 少了
-						// 它就一条都配不上。
-						// H-F1/H-F2: 摘要字段保持 200B (既有 SSE 出口只读它),
-						// 全文与信任标记走**新增**字段。ToolResultFull 只给进程内
-						// harness (drain → ToolResultSink), 不进入 SSE/HTTP 出口。
-						// cb.Content 就是引擎手里该 tool_result 块的完整内容 ——
-						// 如果它已被 ResultLimiter/压缩裁剪, 这里拿到的也是裁剪后的
-						// 版本, 与模型实际看到的内容一致 (证据口径必须同源)。
-						streamCh <- types.StreamEvent{
-							Kind:           types.StreamEventToolDone,
-							ToolName:       toolNameForUseID(toolUseBlocks, cb.ToolUseID),
-							ToolUseID:      cb.ToolUseID,
-							ToolResult:     summary,
-							ToolResultFull: cb.Content,
-							// P1: 结果完整字节数 (整数, 无内容) —— 与 args_hash 配对
-							// 区分"卡死"(同参同果) 与"轮询"(同参果在变)。
-							ToolResultBytes: len(cb.Content),
-							ToolTrust:       cb.Trust,
-							ToolSource:      cb.SourceURI,
-						}
-					}
-				}
-			}
+		}
+		emitToolDoneEvents(streamCh, toolUseBlocks, toolResults)
+
+		// EDG: 首节点回执/审计/失败中止。位置在结果之后，保证协议配对完整。
+		if edgNode != nil && edgState != nil {
+			e.edgNodeExecuted(ctx, edgState, edgNode, toolUseBlocks[0].ID, toolResults, toolExecLatency, edgPre, e.edgCwd(), &messages, ch)
 		}
 
 		// 工具结果度量落 transcript (大小 / 是否截断 / 原始字节)。

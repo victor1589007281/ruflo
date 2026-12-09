@@ -236,6 +236,7 @@ func RunToolUse(
 				ToolUseID: toolUseID,
 				Content:   errMsg,
 				IsError:   true,
+				Receipt:   genericReceipt(toolName, errMsg, true),
 			}},
 		}
 	}
@@ -418,6 +419,17 @@ func RunToolUse(
 	if result.IsError {
 		trust, sourceURI = "", ""
 	}
+	// 回执在**截断之前**取: content 可能被 ResultLimiter / 弱模型后处理裁剪,
+	// 而守卫要的是工具真实产出的公开事实。工具自带回执时用它, 否则用通用回执
+	// (Tool + IsError + 截断前内容), 保证任何已注册只读工具都有东西可读。
+	receipt := result.Receipt
+	if receipt == nil {
+		receipt = genericReceipt(toolName, result.Content, result.IsError)
+	} else if result.IsError && !receipt.IsError {
+		// 错误状态以 RunToolUse 的最终判定为准: 工具可能在 Call 里返回了 success
+		// 形态的结果、随后被超时/权限/hook 改写, 回执不能与 tool_result 唱反调。
+		receipt.IsError = true
+	}
 	resultBlocks := []types.ContentBlock{{
 		Type:      types.ContentBlockToolResult,
 		ToolUseID: toolUseID,
@@ -425,6 +437,7 @@ func RunToolUse(
 		IsError:   result.IsError,
 		Trust:     trust,
 		SourceURI: sourceURI,
+		Receipt:   receipt,
 	}}
 	// 图像附件: 以 image 块追加在同一条 user 消息里 (Anthropic 多模态格式),
 	// tool_result 文本负责说明来源, 视觉模型 (kimi/qwen) 可直接查看图像内容。
@@ -440,6 +453,18 @@ func RunToolUse(
 		Type:    types.MessageTypeUser,
 		Content: resultBlocks,
 	}
+}
+
+// genericReceipt 为没有自带回执的工具构造一条最小公开事实。
+//
+// 截断上限刻意远大于 tool_result 的展示上限: 守卫可能需要匹配输出中段,
+// 而 64KB 对回执来说已经足够, 又不会让长输出在内存里被复制一份无限大的副本。
+func genericReceipt(toolName, content string, isErr bool) *types.ToolReceipt {
+	const maxReceiptChars = 64 * 1024
+	if len(content) > maxReceiptChars {
+		content = content[:maxReceiptChars]
+	}
+	return &types.ToolReceipt{Tool: toolName, Stdout: content, IsError: isErr}
 }
 
 const defaultMaxToolResultChars = 24000

@@ -52,6 +52,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/complexity"
 	"github.com/anthropic/claude-go/pkg/dashboard"
 	"github.com/anthropic/claude-go/pkg/dreaming"
+	"github.com/anthropic/claude-go/pkg/edg"
 	"github.com/anthropic/claude-go/pkg/engine"
 	"github.com/anthropic/claude-go/pkg/engine/internal_hook"
 	"github.com/anthropic/claude-go/pkg/evolution/console"
@@ -197,6 +198,7 @@ var (
 	flagAutoPlan         string // --auto-plan on|off (空=读配置, 默认开)
 	flagComplexityMode   string // --complexity-mode heuristic|llm|hybrid
 	flagAllowedTools     string // --allowed-tools t1,t2 (whitelist; non-empty = only these)
+	flagNoPlanNext       bool   // --no-plan-next (显式不暴露决策图入口; EDG 开启时默认暴露)
 	flagOutputFormat     string // --output-format text|json
 	flagEventFormat      string // --event-format text|ndjson (ndjson: stdout 只出 NDJSON 运行事件行, 见 run_events.go)
 	flagRunID            string // --run-id <id> 调用方传入的 run 身份 (缺省内部发号 run-<sid>-<n>)
@@ -339,7 +341,8 @@ func main() {
 	rootCmd.PersistentFlags().StringVar(&flagAdvisor, "advisor", "", "启用 advisor 顾问工具并指定模型别名 (provider:model); \"off\" 强制关闭 (覆盖配置文件)")
 	rootCmd.PersistentFlags().StringVar(&flagAutoPlan, "auto-plan", "", "引擎级复杂任务自判断 → 自动 Plan Mode (on|off); 空=读配置, 默认开")
 	rootCmd.PersistentFlags().StringVar(&flagComplexityMode, "complexity-mode", "", "复杂度判定模式: heuristic|llm|hybrid (空=读配置, 默认 heuristic)")
-	rootCmd.PersistentFlags().StringVar(&flagAllowedTools, "allowed-tools", "", "工具白名单 (逗号分隔); 非空时仅这些工具可见且可执行, 其余硬拒 (用于受限托管 agent)")
+	rootCmd.PersistentFlags().StringVar(&flagAllowedTools, "allowed-tools", "", "工具白名单 (逗号分隔); 非空时仅这些工具可见且可执行, 其余硬拒 (用于受限托管 agent)。EDG 开启时 plan_next 默认不受此名单限制 (图内每个动作仍逐个校验); 要连入口一起关, 用 --no-plan-next")
+	rootCmd.PersistentFlags().BoolVar(&flagNoPlanNext, "no-plan-next", false, "不向模型暴露 plan_next (即使 EDG 已开启); 仅用于明确不允许交图的会话。注意: --allowed-tools 里不写 plan_next 已不再等于关闭入口")
 	rootCmd.PersistentFlags().StringVar(&flagOutputFormat, "output-format", "text", "输出格式: text (默认) | json (final/is_error/error_kind/session_id 顶层 envelope, 供程序化调用; token 用量见 metrics JSONL)")
 	rootCmd.PersistentFlags().StringVar(&flagEventFormat, "event-format", "text", "运行事件输出格式: text (默认, 原行为) | ndjson (stdout 只出一行一个 JSON 的运行事件 started/session/heartbeat/progress/result, 启动横幅与普通日志改走 stderr; result 事件取代 --output-format json 的 envelope)")
 	rootCmd.PersistentFlags().StringVar(&flagRunID, "run-id", "", "本次 run 的身份 ID, 原样写进每条 NDJSON 事件的 run_id 字段 (缺省内部生成 run-<sid>-<n>, 无会话 store 时 run-anon-<unixnano>)")
@@ -1124,7 +1127,7 @@ func runCmd() *cobra.Command {
 						if err != nil {
 							errKind = "command_error"
 						}
-						if eerr := emitRunEnvelope(slashFinal, "", errKind, nil, nil); eerr != nil {
+						if eerr := emitRunEnvelope(slashFinal, "", errKind, nil, nil, nil); eerr != nil {
 							return eerr
 						}
 					}
@@ -1134,7 +1137,7 @@ func runCmd() *cobra.Command {
 				if flagOutputFormat == "json" {
 					// 未知命令也要给信封: 静默空 stdout 会让调用方把"命令名打错"
 					// 误读成"运行没产出"。
-					return emitRunEnvelope("", "", "unknown_command", nil, nil)
+					return emitRunEnvelope("", "", "unknown_command", nil, nil, nil)
 				}
 				return nil
 			}
@@ -1368,7 +1371,7 @@ func runCmd() *cobra.Command {
 				return nil
 			}
 			if jsonMode {
-				return emitRunEnvelope(final, sessionID, errKind, cliAssembly, cliAssemblyReconcile)
+				return emitRunEnvelope(final, sessionID, errKind, cliAssembly, cliAssemblyReconcile, envelopeUsage(eng))
 			}
 			if flagEmitSession && store != nil {
 				fmt.Printf("\n__CLAUDE_GO_SESSION__=%s\n", sessionID)
@@ -1581,13 +1584,21 @@ type runEnvelope struct {
 	// 平台手里那份岗位模板是另一份声明, 它要在平台侧拿同一份报告再对一次 ——
 	// 两处都报, 才能分出"下发丢了"与"下发到了但没装配上"。
 	AssemblyReconcile *assembly.ReconcileResult `json:"assembly_reconcile,omitempty"`
+
+	// Usage 是本次 run 的 LLM 用量聚合 (同 ndjson result 的 usage 段)。
+	//
+	// 为什么 json 信封也要给: --final-only 的调用方 (webapp 规划审核/审查) 只读
+	// 信封, 拿不到 ndjson 的 result 事件。输出被 max_tokens 砍断时上游不报错,
+	// 信封里只剩一段写到一半的 final —— 调用方只能猜"模型没写完"还是"预算不够"。
+	// 有 truncated_calls/stop_reasons, 才能把"输出被截断"作为事实写进错误与告警。
+	Usage map[string]any `json:"usage,omitempty"`
 }
 
 // emitRunEnvelope 把一次 run 的结果以单行 JSON 信封写到 stdout (供程序化调用方解析)。
 //
 // errKind 非空即 IsError 为真 —— 错误种类与"是否失败"共用同一个来源, 避免出现
 // isError=false 但 errorKind 有值这种自相矛盾的信封。
-func emitRunEnvelope(final, sessionID, errKind string, report *assembly.Report, reconcile *assembly.ReconcileResult) error {
+func emitRunEnvelope(final, sessionID, errKind string, report *assembly.Report, reconcile *assembly.ReconcileResult, usage map[string]any) error {
 	env := runEnvelope{
 		Final:             final,
 		SessionID:         sessionID,
@@ -1595,6 +1606,7 @@ func emitRunEnvelope(final, sessionID, errKind string, report *assembly.Report, 
 		ErrorKind:         errKind,
 		Assembly:          report,
 		AssemblyReconcile: reconcile,
+		Usage:             usage,
 	}
 	b, err := json.Marshal(env)
 	if err != nil {
@@ -1602,6 +1614,17 @@ func emitRunEnvelope(final, sessionID, errKind string, report *assembly.Report, 
 	}
 	fmt.Println(string(b))
 	return nil
+}
+
+// envelopeUsage 取本次 run 的用量段交给 json 信封; 无数据时返回 nil (字段省略),
+// 不构造全零段冒充"没有花费"。
+func envelopeUsage(eng *engine.QueryEngine) map[string]any {
+	if eng == nil {
+		return nil
+	}
+	data := attachRunUsage(map[string]any{}, eng)
+	usage, _ := data["usage"].(map[string]any)
+	return usage
 }
 
 // ingestAttachments 把 --attach 指定的媒体文件转换为内容块 (多模态输入)。
@@ -1854,6 +1877,14 @@ JSON 配置文件示例:
 			}
 			if config.Cwd == "" {
 				config.Cwd, _ = os.Getwd()
+			}
+
+			// EDG 审计落盘跟随 stateDir: 容器里 HOME 常是 /tmp, 只靠 HOME 会把
+			// 凭据写进临时层, 宿主机上的观测面永远读不到。只设置审计路径,
+			// 不动 CLAUDE_GO_STATE_DIR —— 后者还影响任务库等其它数据。
+			if os.Getenv("CLAUDE_GO_EDG_AUDIT") == "" {
+				sd := basedir.ResolveDefault(config.StateDir, config.Cwd)
+				_ = os.Setenv("CLAUDE_GO_EDG_AUDIT", filepath.Join(sd, "edg", "audit.jsonl"))
 			}
 
 			// CLI 参数覆盖
@@ -4016,6 +4047,12 @@ func buildEngine() (*engine.QueryEngine, error) {
 	}
 	applyRuntimeSandboxConfig(jsonCfg, cwd)
 
+	// EDG 凭据落盘与 stateDir 对齐 (与 serve/worker 同一规则), 只影响审计路径。
+	if os.Getenv("CLAUDE_GO_EDG_AUDIT") == "" && jsonCfg != nil {
+		sd := basedir.ResolveDefault(jsonCfg.StateDir, cwd)
+		_ = os.Setenv("CLAUDE_GO_EDG_AUDIT", filepath.Join(sd, "edg", "audit.jsonl"))
+	}
+
 	projectSettings := settings.LoadProjectSettings(cwd)
 	projectSettings.ApplyEnv()
 
@@ -4350,7 +4387,9 @@ func buildEngine() (*engine.QueryEngine, error) {
 		IsNonInteractive: flagPrint,
 		Debug:            flagDebug,
 		AllowedTools:     effectiveAllowedTools(flagAllowedTools, jsonCfg),
+		DisablePlanNext:  flagNoPlanNext,
 		SessionID:        "_global", // EnterPlanMode/ExitPlanMode 写全局会话 plan flag
+		Role:             flagAgent, // --agent: 决策图按角色灰度时用得上
 		// 单一 plan 状态源: AutoModeHook 自动开启 / 模型工具共用同一 flag。
 		DynamicPlanCheck: builtin.NewPlanModeChecker("_global"),
 		PlanModeSetter:   func(on bool) { builtin.SetPlanModeForSession("_global", on) },
@@ -4367,6 +4406,14 @@ func buildEngine() (*engine.QueryEngine, error) {
 	// 意义 (env 要改容器清单并 rollout, 配置改完下次拉起即带上)。
 	if jsonCfg != nil && jsonCfg.Engine != nil && jsonCfg.Engine.MemoryIndexMode != nil {
 		cfg.MemoryIndexMode = jsonCfg.Engine.MemoryIndexMode
+	}
+	// 可执行决策图 (engine.edg)。CLI/headless 是一次性进程, 读一次即定型;
+	// 单次 run 内不再热改。
+	if jsonCfg != nil && jsonCfg.Engine != nil && jsonCfg.Engine.EDG != nil && jsonCfg.Engine.EDG.Enabled != nil {
+		cfg.EDG = edg.Config{
+			Enabled: *jsonCfg.Engine.EDG.Enabled,
+			Roles:   jsonCfg.Engine.EDG.Roles,
+		}
 	}
 	// 方案三 (手册 13.3): 弱模型 harness 增强——本地小模型 (Ollama 接入) 的
 	// 低级失败 (schema 违背/选错工具/上下文腐烂/不规划) 用冻结权重的确定性机制消除。
@@ -4810,6 +4857,8 @@ type agentRunSpec struct {
 	Model string
 	// MaxTurns 声明的回合上限 (0 = 跟随外层长程档)。
 	MaxTurns int
+	// MaxTokens 声明的单次模型调用输出预算 (0 = 跟随模型/引擎默认)。
+	MaxTokens int
 	// FinalizeTurns 最后 N 轮强制收口 (0 = 不收口), 由角色声明搬运。
 	FinalizeTurns int
 	// MergeBashTargets 启用 run 级 Bash 目标合并闸, 由角色声明搬运。
@@ -4905,6 +4954,7 @@ func resolveAgentRunSpec(name string, roles *agent.RoleRegistry, skillReg *skill
 			// 与某一次具体的运行绑死, 而这正是"运行时配置"要解耦的东西。
 			spec.SystemPrompt = roles.MergedPrompt(rd.Name, "", "")
 			spec.MaxTurns = rd.MaxTurns
+			spec.MaxTokens = rd.MaxTokens
 			spec.FinalizeTurns = rd.FinalizeTurns
 			spec.MergeBashTargets = rd.MergeBashTargets
 			spec.RestrictWritesToCwd = rd.RestrictWritesToCwd
@@ -5068,6 +5118,19 @@ func modelCfgForAgentRun(spec *agentRunSpec) (modelconfig.ResolvedConfig, error)
 	return mcfg, nil
 }
 
+// applyAgentTokenBudget 把角色输出预算接到 --agent 路径。
+// 显式旗标优先于角色声明；不能用 flagMaxTokens != 16384 判断显式与否，
+// 否则用户显式写 --max-tokens 16384 时会被角色声明静默盖掉。
+func applyAgentTokenBudget(spec *agentRunSpec, mcfg modelconfig.ResolvedConfig, flagValue int, flagExplicit bool) modelconfig.ResolvedConfig {
+	if spec != nil && spec.MaxTokens > 0 {
+		mcfg.MaxTokens = spec.MaxTokens
+	}
+	if flagExplicit && flagValue > 0 {
+		mcfg.MaxTokens = flagValue
+	}
+	return mcfg
+}
+
 // runAsAgent 是 `--agent` 的整条执行路径: 解析 → 应用工具面 → 跑一次 → 出结果。
 //
 // 独立成函数而不是内联在 runCmd 的 RunE 里, 是因为它要**自己**建会话存储与 trace
@@ -5136,6 +5199,7 @@ func runAsAgent(cmd *cobra.Command, eng *engine.QueryEngine, userPrompt string, 
 	if err != nil {
 		return err
 	}
+	mcfg = applyAgentTokenBudget(spec, mcfg, flagMaxTokens, cmd.Flags().Changed("max-tokens"))
 
 	// 会话存储 + trace 上下文 (与 runCmd 的默认路径同一套语义, 见那里的长注释)。
 	ctx := trace.With(context.Background(), runTraceIDs)
@@ -5266,7 +5330,7 @@ func runAsAgent(cmd *cobra.Command, eng *engine.QueryEngine, userPrompt string, 
 	if flagOutputFormat == "json" {
 		// 用默认路径同一个信封 —— 调试台按 final/is_error/error_kind/session_id
 		// 四个字段解析, 两条路径的信封形状必须一致, 否则前端要写两套解析。
-		if eerr := emitRunEnvelope(final, sessionID, errKind, nil, nil); eerr != nil {
+		if eerr := emitRunEnvelope(final, sessionID, errKind, nil, nil, envelopeUsage(eng)); eerr != nil {
 			return eerr
 		}
 	} else if !flagFinalOnly {

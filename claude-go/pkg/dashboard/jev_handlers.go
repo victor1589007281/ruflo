@@ -63,20 +63,47 @@ type JevStatsResponse struct {
 	// Recent 是最近 N 条流水（按时间倒序），供前端展示明细。
 	// 字段原样透出（不落额外解析），保证前端能拿到所有 extra 字段。
 	Recent []json.RawMessage `json:"recent"`
+
+	// ── v2 观测面（jev_insights.go）────────────────────────────────────────
+	// SchemaVersion 让前端能识别响应是否带新字段（旧 dashboard 无此字段）。
+	SchemaVersion int `json:"schema_version"`
+	// GeneratedAt 是本次聚合的服务端时间（UTC RFC3339），用于判断数据新鲜度。
+	GeneratedAt string `json:"generated_at"`
+	// Mode 是召回决策模式："dual"（只观察）或 "enabled"（Jev 生效）。
+	Mode string `json:"mode"`
+	// QualityMode 是质量门模式："off" / "dual"（默认观察）。
+	QualityMode string `json:"quality_mode"`
+
+	// Windows 是按时间窗预聚合的结果：24h / 7d / 30d / all。
+	// 前端不再用 recent（可能只有最近几百条）客户端过滤，避免窗口被截断。
+	Windows map[string]JevWindowStats `json:"windows"`
+	// Taxonomy 是全窗口真实失败的原因分类（超时/拒连/上下文溢出/schema/...）。
+	Taxonomy map[string]int `json:"taxonomy"`
+	// Freshness 是各 kind 最近一条流水的时间与陈旧判定。
+	Freshness map[string]JevFreshness `json:"freshness"`
+	// Service 是 Ollaya 决策服务与模型驻留状态（dashboard 侧探测）。
+	Service *JevServiceStatus `json:"service,omitempty"`
+	// Diagnosis 是规则引擎给出的确定性诊断（不含 LLM）。
+	Diagnosis []JevFinding `json:"diagnosis"`
+	// DualCoverage 是 recall_dual 条数 / recall 成功条数，反映观察槽是否丢样本。
+	DualCoverage float64 `json:"dual_coverage"`
+	// QualityLastAt / QualityDistinct 是质量门新鲜度与独立样本数。
+	QualityLastAt   string `json:"quality_last_at,omitempty"`
+	QualityDistinct int    `json:"quality_distinct"`
 }
 
 // JevRecallDualStats recall_dual 的聚合。
 type JevRecallDualStats struct {
 	Count          int     `json:"count"`
-	AgreeCount     int     `json:"agree_count"`      // bm25 与 jev 完全一致（含顺序）
-	OverlapAvg     float64 `json:"overlap_avg"`      // 平均 Jaccard 交并比
-	Top1MatchRate  float64 `json:"top1_match_rate"`  // 两边第 1 名一致的比例
+	AgreeCount     int     `json:"agree_count"`       // bm25 与 jev 完全一致（含顺序）
+	OverlapAvg     float64 `json:"overlap_avg"`       // 平均 Jaccard 交并比
+	Top1MatchRate  float64 `json:"top1_match_rate"`   // 两边第 1 名一致的比例
 	UniqueToJevAvg float64 `json:"unique_to_jev_avg"` // Jev 独有候选的平均占比（反映精判增益）
 }
 
 // JevRecallStats 单次 recall 的聚合。
 type JevRecallStats struct {
-	Count        int     `json:"count"`
+	Count         int     `json:"count"`
 	ConfidenceAvg float64 `json:"confidence_avg"`
 	ConfidenceP50 float64 `json:"confidence_p50"`
 	ConfidenceP95 float64 `json:"confidence_p95"`
@@ -107,6 +134,11 @@ type JevQualityStats struct {
 
 	// ByRole 按角色切片的对照。
 	ByRole map[string]JevQualityRoleStats `json:"by_role"`
+
+	// LastAt 是最近一条质量门流水时间；DistinctScores 是不同
+	// (role,length_conf,jev_conf) 组合数——重复 payload 会让 n 虚高。
+	LastAt         string `json:"last_at,omitempty"`
+	DistinctScores int    `json:"distinct_scores"`
 }
 
 // JevQualityRoleStats 单角色切片。
@@ -152,6 +184,12 @@ func (s *Server) handleJevStats(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, fmt.Errorf("仅支持 GET"))
 		return
 	}
+	// 服务探测与 agentDB 拉取并行：/api/ps 最多 2.5s，不应串在 8s 的流水查询后面。
+	// 即使后面 agentDB 失败提前返回，探测 goroutine 也会自行超时结束，不阻塞请求。
+	svcCh := make(chan *JevServiceStatus, 1)
+	go func() { svcCh <- probeJevService() }()
+	now := time.Now().UTC()
+
 	agentDB := strings.TrimRight(os.Getenv("CLAUDE_GO_AGENTDB_URL"), "/")
 	if agentDB == "" {
 		writeError(w, http.StatusNotImplemented, fmt.Errorf("CLAUDE_GO_AGENTDB_URL 未配置，Jev 决策流水无落点"))
@@ -220,6 +258,23 @@ func (s *Server) handleJevStats(w http.ResponseWriter, r *http.Request) {
 	if parseErr > 0 {
 		stats.ByKind["_parse_err"] = parseErr
 	}
+
+	// v2：窗口/归因/新鲜度都必须基于全量 recs，不能用 recent 在客户端过滤。
+	enrichJevStats(stats, recs, now)
+
+	// 探测通常早已完成；这里最多再等 3s。超时也要给出明确状态，不能留空。
+	select {
+	case stats.Service = <-svcCh:
+	case <-time.After(3 * time.Second):
+		stats.Service = &JevServiceStatus{
+			Reachable:      false,
+			CheckedAt:      now.Format(time.RFC3339),
+			Error:          "服务探测超时",
+			ExpectedModels: []string{"snap:2b", "jeb:4b"},
+		}
+	}
+	stats.Diagnosis = diagnoseJev(stats, now)
+
 	writeJSON(w, http.StatusOK, stats)
 }
 

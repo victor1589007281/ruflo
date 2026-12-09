@@ -210,12 +210,14 @@ spec:
       securityContext: { runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000 }
       containers:
         - name: dashboard
-          image: claude-go:agents-20261125-0048
+          image: claude-go:agents-20261209-0814
           imagePullPolicy: Never
           args: ["dashboard", "run", "--addr", "0.0.0.0:7777", "--no-open", "--config", "/etc/claude-go/config.json"]
           env:
             - name: CLAUDE_GO_BOT_API_URL
               value: "http://claude-go-control:18080"
+            # 服务探测/规则诊断要主动访问 Ollaya；Pod 内的 127.0.0.1 不是宿主。
+            - { name: CLAUDE_GO_DECISION_URL, value: "http://172.18.0.1:11435" }
             # Jev 决策流水从 agentdb 读, 缺了 /api/jev/stats 只回报错 (2026-11-05 实测)
             - { name: CLAUDE_GO_AGENTDB_URL, value: "http://agentdb:9090" }
             - { name: HOME, value: "/tmp" }

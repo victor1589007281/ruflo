@@ -220,6 +220,11 @@ func rootCmd() *cobra.Command {
 			}
 
 			stateDir := basedir.ResolveDefault(botCfg.StateDir, botCfg.Cwd)
+			// EDG 凭据跟 stateDir 走 (容器 HOME=/tmp, 不能靠它); worker 已有
+			// CLAUDE_GO_STATE_DIR, 这里显式写审计路径, 宿主机可直接聚合。
+			if os.Getenv("CLAUDE_GO_EDG_AUDIT") == "" {
+				_ = os.Setenv("CLAUDE_GO_EDG_AUDIT", filepath.Join(stateDir, "edg", "audit.jsonl"))
+			}
 			fmt.Printf("[worker] %s → 控制面 %s\n", name, control)
 			fmt.Printf("[worker] caps=%v 并发=%d cwd=%s state=%s\n", w.Caps(), maxParallel, botCfg.Cwd, stateDir)
 			if workspace != "" {

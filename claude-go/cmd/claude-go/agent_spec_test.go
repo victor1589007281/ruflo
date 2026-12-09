@@ -298,6 +298,22 @@ func TestBuildAgentRunner_收口与Bash合并声明被搬运(t *testing.T) {
 	}
 }
 
+func TestApplyAgentTokenBudget_角色声明与显式旗标优先级(t *testing.T) {
+	spec := &agentRunSpec{Name: "planning-auditor", Source: "role", MaxTokens: 65536}
+	got := applyAgentTokenBudget(spec, modelconfig.ResolvedConfig{MaxTokens: 16384}, 16384, false)
+	if got.MaxTokens != 65536 {
+		t.Fatalf("角色输出预算没有进入 agent 路径: got=%d", got.MaxTokens)
+	}
+	got = applyAgentTokenBudget(spec, got, 16384, true)
+	if got.MaxTokens != 16384 {
+		t.Fatalf("显式 --max-tokens 16384 必须能覆盖角色声明: got=%d", got.MaxTokens)
+	}
+	got = applyAgentTokenBudget(spec, got, 32768, true)
+	if got.MaxTokens != 32768 {
+		t.Fatalf("显式输出预算未生效: got=%d", got.MaxTokens)
+	}
+}
+
 func TestBuildAgentRunner_显式收口旗标覆盖角色声明(t *testing.T) {
 	oldTurns, oldInstruction := flagFinalizeTurns, flagFinalizeInstruction
 	t.Cleanup(func() {

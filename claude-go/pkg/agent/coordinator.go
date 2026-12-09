@@ -382,6 +382,14 @@ func (c *Coordinator) runPipelineWithRecovery(
 	team *ProductionTeam,
 	executor *WorkflowExecutor,
 ) ([]StageResult, error) {
+	// ★ 这里必须再应用一次运行参数: 团队默认走的就是本函数 (graph 引擎关闭时),
+	//   它直接遍历 wf.Stages 调 executor.executeStageWithRetry, **不经过**
+	//   WorkflowExecutor.Execute 里的 applyPlanningAuditRuntimeControls。
+	//   漏了这一行, planning-audit 的 26/23/18 轮与 22/22/20 分钟预算全部落空,
+	//   实际按角色默认 18 轮 / 10 分钟跑 —— 实测 DTS 的 audit 第 1 次尝试在
+	//   600s 被 "agent execution timeout after 6m43s" 砍掉, 而模型在 system 里
+	//   看到的是 22 分钟, 两边口径相反。
+	wf = applyPlanningAuditRuntimeControls(ctx, wf, objective)
 	completed := make(map[string]bool)
 	results := make(map[string]string)
 	var allResults []StageResult

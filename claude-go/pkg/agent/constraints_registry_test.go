@@ -71,6 +71,12 @@ var toolNameCaps = map[string]agent.Capability{
 	"evo_promote": agent.CapAdminExtra, "evo_rollback": agent.CapAdminExtra,
 	// 不扩大能力边界的输出/检索成型类工具, 不占特权位 (见 agent.Capability 注释)。
 	"StructuredOutput": 0, "ToolSearch": 0,
+	// plan_next 本身不执行任何动作: 它只提交一张图, 图里每个节点的 action 在
+	// 提交时逐个过会话白名单、执行时仍走原生权限/hook。没有白名单的档位
+	// (如 analysis) 交了含 Write 的图会被整图拒收, 所以它不扩大档位边界 ——
+	// 与 ToolSearch 同理归 0 (区分: EnterPlanMode/ExitPlanMode 是真改会话
+	// 权限档, 仍占 CapPlan)。
+	"plan_next": 0,
 }
 
 func realProfileTools(t *testing.T, profile builtin.ToolProfile) []string {

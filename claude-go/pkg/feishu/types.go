@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/agent/modelconfig"
+	"github.com/anthropic/claude-go/pkg/edg"
 	"github.com/anthropic/claude-go/pkg/sandbox"
 	"github.com/anthropic/claude-go/pkg/sync"
 )
@@ -188,6 +189,10 @@ type BotConfig struct {
 	// 用值类型的话这一层就把 nil 压成了 false, 于是「没配」被当成「显式关」——
 	// CLAUDE_GO_MEMORY_INDEX_MODE 这条兜底在飞书路径上会彻底失效。
 	MemoryIndexMode *bool
+
+	// EDG 可执行决策图配置 (engine.edg)：总开关 + 角色范围。
+	// 零值 = 关闭; 角色列表为空 = 所有角色。
+	EDG edg.Config
 
 	// Plans 按工作流名称覆盖模型配置 (供 Agent Teams 使用)
 	Plans map[string]PlanModelConfig
@@ -571,6 +576,19 @@ type EngineSection struct {
 	// 缺省 nil = 保持各路径原有行为 (CLI 不开 / 飞书团队路径开), 所以加上这个字段
 	// 本身不改变任何现网行为; 显式 true/false 才会覆盖。
 	EnableStopSignal *bool `json:"enableStopSignal,omitempty"`
+
+	// EDG 可执行决策图 (Executable Decision Graph)。缺省 nil = 不改变启动时的
+	// 决策图配置; 显式给出 enabled 才覆盖 (热加载同样按这个语义)。
+	EDG *EDGConfigSection `json:"edg,omitempty"`
+}
+
+// EDGConfigSection 是 engine.edg 的 JSON 形态。
+//
+// Roles 为空 = 所有角色; 灰度靠角色逐个放开, 出问题关总开关。刻意没有抽样率:
+// 抽样会让"这个会话为什么没开"不可解释。
+type EDGConfigSection struct {
+	Enabled *bool    `json:"enabled,omitempty"`
+	Roles   []string `json:"roles,omitempty"`
 }
 
 // WikiSection Wiki 配置段 (JSON)
@@ -1210,6 +1228,10 @@ func (jc *JSONConfig) ApplyToBot(bc *BotConfig) {
 		// 直接转交指针而不是解引用: 这里唯一的作用是搬运, 解引用会把「没配」压成
 		// 「显式 false」, 而两者的区别要一路传到 engine (见字段注释)。
 		bc.MemoryIndexMode = jc.Engine.MemoryIndexMode
+		// EDG: 只在显式写了 enabled 时覆盖, 避免把手写/环境注入的配置抹成零值。
+		if jc.Engine.EDG != nil && jc.Engine.EDG.Enabled != nil {
+			bc.EDG = edg.Config{Enabled: *jc.Engine.EDG.Enabled, Roles: jc.Engine.EDG.Roles}
+		}
 	}
 
 	if jc.Sync != nil {

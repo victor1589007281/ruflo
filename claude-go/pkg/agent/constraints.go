@@ -1068,12 +1068,15 @@ type StageDecl struct {
 	Hooks []string
 	// Skills 本阶段额外声明的技能名 (须已在技能注册表里)。
 	Skills []string
+	// MaxTurns / MaxTokens 是本阶段的显式执行预算；0 = 沿用模型与角色默认值。
+	// 与 Model 同通道下发，保证显式模型不会让角色输出预算静默退回模型默认值。
+	MaxTurns  int
+	MaxTokens int
 }
 
-// Declares 三项全空时返回 false —— 与 StageTools.Declares 同一语义:
-// "没写这一栏"不该在消费点上与"写了但都是空"分岔。
+// Declares 所有声明均为零值时返回 false。
 func (d StageDecl) Declares() bool {
-	return strings.TrimSpace(d.Model) != "" || len(d.Hooks) > 0 || len(d.Skills) > 0
+	return strings.TrimSpace(d.Model) != "" || len(d.Hooks) > 0 || len(d.Skills) > 0 || d.MaxTurns > 0 || d.MaxTokens > 0
 }
 
 type stageDeclKey struct{}

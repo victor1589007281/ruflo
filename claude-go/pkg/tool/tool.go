@@ -142,6 +142,12 @@ type ToolResult struct {
 	// SourceURI 是结果的来源 URI (抓取 URL、搜索 query 等), 用于证据可追溯。
 	// 同样只走进程内侧信道, 不进入请求体。
 	SourceURI string
+
+	// Receipt 是结构化公开回执 (EDG/CCS)。工具可自行填写精确事实 (如 Bash 的
+	// 退出码与截断前 stdout/stderr); 留空时 RunToolUse 会按 Tool 名 + IsError +
+	// 截断前内容构造一条通用回执。它只进 ContentBlock.Receipt (json:"-")，
+	// 不改变返回给模型的文本。
+	Receipt *types.ToolReceipt
 }
 
 // ToolCallObservation 是一次工具调用的实际执行观测。Duration 从 RunToolUse

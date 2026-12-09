@@ -708,6 +708,7 @@ func TranslateWorkflow(wf *WorkflowDef) (graph.GraphSpec, error) {
 				Prompt:          st.Prompt,
 				ToolProfile:     so.ToolProfile,
 				MaxTurns:        so.MaxTurns,
+					MaxTokens:       st.MaxTokens,
 				Tools:           so.Tools,
 				DisallowedTools: so.DisallowedTools,
 				// 三项能力声明 (P4/X1) 一并搬进 AgentSpec。**不是为了**让图引擎
@@ -1065,6 +1066,8 @@ func (r *stageNodeRunner) RunNode(ctx context.Context, node graph.NodeSpec, in g
 		DependsOn:  prevDepsWithDynamic(r.deps, node.ID, in.PrevOutputs),
 		Tools:      stageToolsFromAgentSpec(node.Agent),
 		Model:      node.Agent.Model,
+		MaxTurns:   node.Agent.MaxTurns,
+		MaxTokens:  node.Agent.MaxTokens,
 		Hooks:      node.Agent.Hooks,
 		Skills:     node.Agent.Skills,
 	}

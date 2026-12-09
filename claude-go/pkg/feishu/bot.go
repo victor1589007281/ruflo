@@ -33,6 +33,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/cluster"
 	"github.com/anthropic/claude-go/pkg/dreaming"
 	"github.com/anthropic/claude-go/pkg/dynmcp"
+	"github.com/anthropic/claude-go/pkg/edg"
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
 	"github.com/anthropic/claude-go/pkg/hotreload"
 	"github.com/anthropic/claude-go/pkg/httpauth"
@@ -75,18 +76,22 @@ type dagTaskAdapter struct {
 func (d *dagTaskAdapter) AddTask(subject, description, owner string) (string, error) {
 	return d.store.AddTask(subject, description, owner)
 }
+
 // SetTaskStatus 更新任务状态, 直接委托给 V2 TaskStore。
 func (d *dagTaskAdapter) SetTaskStatus(id, status string) error {
 	return d.store.SetTaskStatus(id, status)
 }
+
 // AddTaskWithDeps 创建带依赖与优先级的任务, 直接委托给 V2 TaskStore。
 func (d *dagTaskAdapter) AddTaskWithDeps(subject, description, owner string, dependsOn []string, priority int) (string, error) {
 	return d.store.AddTaskWithDeps(subject, description, owner, dependsOn, priority)
 }
+
 // AddTaskFull 创建带依赖/优先级/写作用域的任务, 直接委托给 V2 TaskStore。
 func (d *dagTaskAdapter) AddTaskFull(subject, description, owner string, dependsOn []string, priority int, writeScopes []string) (string, error) {
 	return d.store.AddTaskFull(subject, description, owner, dependsOn, priority, writeScopes)
 }
+
 // ReadyTasks 返回依赖已满足的可执行任务, 并把 builtin.TaskSummary 逐字段转成 agent.DAGTaskSummary。
 func (d *dagTaskAdapter) ReadyTasks() []agent.DAGTaskSummary {
 	v2Tasks := d.store.ReadyTasks()
@@ -100,10 +105,12 @@ func (d *dagTaskAdapter) ReadyTasks() []agent.DAGTaskSummary {
 	}
 	return result
 }
+
 // SetTaskStatusAndUnblock 更新任务状态并解锁因此就绪的后继任务, 返回被解锁的任务数。
 func (d *dagTaskAdapter) SetTaskStatusAndUnblock(id, status string) (int, error) {
 	return d.store.SetTaskStatusAndUnblock(id, status)
 }
+
 // GetAllTasks 返回全部任务 (含已完成), 并把 builtin.TaskSummary 逐字段转成 agent.DAGTaskSummary。
 func (d *dagTaskAdapter) GetAllTasks() []agent.DAGTaskSummary {
 	v2Tasks := d.store.GetAllTasks()
@@ -117,6 +124,7 @@ func (d *dagTaskAdapter) GetAllTasks() []agent.DAGTaskSummary {
 	}
 	return result
 }
+
 // ReevaluateBlockedTasks 重算被阻塞任务的可执行性 (依赖已满足的转就绪), 返回状态变化的任务数。
 func (d *dagTaskAdapter) ReevaluateBlockedTasks() int {
 	return d.store.ReevaluateBlockedTasks()
@@ -1128,12 +1136,21 @@ func (b *Bot) ApplyEngineSwitches(path string) error {
 	if err != nil {
 		return fmt.Errorf("加载配置失败: %w", err)
 	}
-	if jc == nil || jc.Engine == nil || jc.Engine.MemoryIndexMode == nil {
+	if jc == nil || jc.Engine == nil {
 		return nil // 未配置 = 不动 (不是"关"; 关要显式写 false)
 	}
-	on := *jc.Engine.MemoryIndexMode
-	b.sessions.SetMemoryIndexMode(on)
-	log.Printf("[HotReload] 记忆注入形态已切换: memoryIndexMode=%v", on)
+	if jc.Engine.MemoryIndexMode != nil {
+		on := *jc.Engine.MemoryIndexMode
+		b.sessions.SetMemoryIndexMode(on)
+		log.Printf("[HotReload] 记忆注入形态已切换: memoryIndexMode=%v", on)
+	}
+	// EDG: 只有显式写了 enabled 才覆盖 —— 没有这一节表示"维持启动时的配置",
+	// 不是"关" (关要显式写 false)。
+	if jc.Engine.EDG != nil && jc.Engine.EDG.Enabled != nil {
+		cfg := edg.Config{Enabled: *jc.Engine.EDG.Enabled, Roles: jc.Engine.EDG.Roles}
+		b.sessions.SetEDGConfig(cfg)
+		log.Printf("[HotReload] 决策图已切换: enabled=%v roles=%v", cfg.Enabled, cfg.Roles)
+	}
 	return nil
 }
 

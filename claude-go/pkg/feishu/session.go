@@ -19,6 +19,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/complexity"
 	"github.com/anthropic/claude-go/pkg/dreaming"
 	"github.com/anthropic/claude-go/pkg/dynmcp"
+	"github.com/anthropic/claude-go/pkg/edg"
 	"github.com/anthropic/claude-go/pkg/engine"
 	"github.com/anthropic/claude-go/pkg/engine/internal_hook"
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
@@ -463,6 +464,28 @@ func (sm *SessionManager) SetMemoryIndexMode(on bool) {
 	for _, s := range sm.sessions {
 		if s != nil && s.Engine != nil {
 			s.Engine.SetMemoryIndexMode(on)
+		}
+	}
+}
+
+// SetEDGConfig 把决策图配置推到所有已存活会话的引擎上, 并更新 BotConfig 供
+// **之后新建**的会话使用。
+//
+// 两半缺一不可: 只推引擎的话, 热加载后新建的会话仍拿启动时的 Config.EDG;
+// 只改字段的话, 已经跑了几小时的会话要等重建才生效。所以这里用写锁
+// (要改 sm.config), 而引擎侧的 SetEDGConfig 不回调 SessionManager, 不构成重入。
+func (sm *SessionManager) SetEDGConfig(cfg edg.Config) {
+	if sm == nil {
+		return
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.config != nil {
+		sm.config.EDG = cfg
+	}
+	for _, s := range sm.sessions {
+		if s != nil && s.Engine != nil {
+			s.Engine.SetEDGConfig(cfg)
 		}
 	}
 }
@@ -1354,6 +1377,7 @@ func (sm *SessionManager) createSessionWithClient(chatID string, cli *api.Client
 		MetricsSource:    "feishu_main",
 		MetricsPurpose:   chatID,
 		SessionID:        chatID, // EnterPlanMode/ExitPlanMode 写会话级 plan flag
+		EDG:              sm.config.EDG,
 		// H1-3: 压缩时把待办清单嵌进摘要, 否则折掉历史之后模型看不见"还剩什么"。
 		// 传 Snapshot (有序) 而非 GetTodos (map 顺序随机): 清单每轮重发, 顺序一抖
 		// 前缀缓存就从插入点起全废。chat profile 没有 todo 工具 → nil, 行为不变。
@@ -1771,6 +1795,7 @@ func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.R
 		Workflow:         runMeta.Workflow,
 		Role:             firstNonEmpty(opts.SubagentType, runMeta.Role),
 		Team:             runMeta.Team, // 13.7-P1 池个性化身份 (嵌套子代理继承团队名)
+		EDG:              sm.config.EDG,
 	}
 	// P2 声明三连: 模型 / 回合上限 / 权限档。三者都**只在资产真的声明了**的时候
 	// 才覆盖, 且权限档只能往严里走 (见下)。
@@ -2546,6 +2571,7 @@ func (r *sessionAgentRunner) Execute(ctx context.Context, userPrompt string) (st
 		// 13.7-P1 池个性化身份: 团队 stage 的引擎配置带 Team, 池工具经 ToolContext
 		// 拿到 (team, role, asset) 三元组记 trial。
 		Team: r.runMeta.Team,
+		EDG:  r.sm.config.EDG,
 	}
 	// 方案三: 弱模型 harness 增强装配 (与 CLI 同规则——env 显式 > provider=="ollama" 自动)。
 	// kimi 等云端 provider 恒为关, 生产零变化; ollama 别名会话自动获得 L2/L3/L4/L6b/L8 护栏。

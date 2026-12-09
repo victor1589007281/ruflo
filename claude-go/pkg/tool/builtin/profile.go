@@ -82,6 +82,8 @@ func RegisterProfileToolsWithStore(reg *tool.Registry, store *TaskStore, searche
 		reg.Register(NewEnterPlanModeTool())
 		reg.Register(NewExitPlanModeTool())
 		reg.Register(NewToolSearchTool(reg))
+		// 决策图入口: 注册进档位, 引擎在 EDG 关闭时再从广告面过滤掉。
+		reg.Register(NewPlanNextTool())
 		return todoTool, store
 	case ToolProfileTeam:
 		registerReadSearchTools(reg)
@@ -91,6 +93,7 @@ func RegisterProfileToolsWithStore(reg *tool.Registry, store *TaskStore, searche
 		reg.Register(NewAskUserQuestionTool())
 		reg.Register(NewStructuredOutputTool())
 		reg.Register(NewToolSearchTool(reg))
+		reg.Register(NewPlanNextTool())
 		return todoTool, store
 	case ToolProfileAnalysis:
 		// 只读分析/调研角色 (source-analyst / tech-investigator / reviewer / critic / fact-checker):
@@ -109,6 +112,7 @@ func RegisterProfileToolsWithStore(reg *tool.Registry, store *TaskStore, searche
 		reg.Register(NewOpsInvestigateTool())
 		reg.Register(NewStructuredOutputTool())
 		reg.Register(NewToolSearchTool(reg))
+		reg.Register(NewPlanNextTool())
 		return nil, store
 	case ToolProfileCoding:
 		fallthrough
@@ -127,6 +131,7 @@ func RegisterProfileToolsWithStore(reg *tool.Registry, store *TaskStore, searche
 		reg.Register(NewTaskStopTool(taskReg))
 		reg.Register(NewStructuredOutputTool())
 		reg.Register(NewToolSearchTool(reg))
+		reg.Register(NewPlanNextTool())
 		return todoTool, store
 	}
 }

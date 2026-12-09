@@ -203,7 +203,8 @@ func truncateToMaxRunes(s string, maxRunes int) string {
 func (t *BashTool) Call(ctx context.Context, input json.RawMessage, tctx *tool.ToolContext) (*tool.ToolResult, error) {
 	var in bashInput
 	if err := json.Unmarshal(input, &in); err != nil {
-		return &tool.ToolResult{Content: fmt.Sprintf("输入解析错误: %v", err), IsError: true}, nil
+		msg := fmt.Sprintf("输入解析错误: %v", err)
+		return &tool.ToolResult{Content: msg, IsError: true, Receipt: bashSimpleReceipt(msg)}, nil
 	}
 
 	// 工作目录: 默认用调用方给的 cwd, 显式指定时才相对它展开 (不跨调用持久化)。
@@ -217,7 +218,7 @@ func (t *BashTool) Call(ctx context.Context, input json.RawMessage, tctx *tool.T
 	// 不产生任何 I/O 与新的工具输出。
 	if tctx != nil && tctx.BashMerge != nil {
 		if reason := tctx.BashMerge.CheckAndRecord(cwd, in.Command); reason != "" {
-			return &tool.ToolResult{Content: reason, IsError: true}, nil
+			return &tool.ToolResult{Content: reason, IsError: true, Receipt: bashSimpleReceipt(reason)}, nil
 		}
 	}
 
@@ -248,12 +249,14 @@ func (t *BashTool) Call(ctx context.Context, input json.RawMessage, tctx *tool.T
 			return &tool.ToolResult{
 				Content: fmt.Sprintf("Command stopped: %s\nLogs: %s\n%s", result.FailureKind, result.LogDir, text),
 				IsError: true,
+				Receipt: bashReceipt(result),
 			}, nil
 		}
 		if cmdCtx.Err() == context.DeadlineExceeded || (result != nil && result.FailureKind == sandbox.FailureTimeout) {
 			return &tool.ToolResult{
 				Content: fmt.Sprintf("Command timed out after %v\n%s", timeout, text),
 				IsError: true,
+				Receipt: bashReceipt(result),
 			}, nil
 		}
 		// FailureSetup (logdir MkdirAll / pipe / Start 失败) 时 ExitCode 保持零值 0,
@@ -263,6 +266,7 @@ func (t *BashTool) Call(ctx context.Context, input json.RawMessage, tctx *tool.T
 			return &tool.ToolResult{
 				Content: fmt.Sprintf("命令执行失败: %v\n%s", err, text),
 				IsError: true,
+				Receipt: bashReceipt(result),
 			}, nil
 		}
 	}
@@ -271,6 +275,7 @@ func (t *BashTool) Call(ctx context.Context, input json.RawMessage, tctx *tool.T
 		return &tool.ToolResult{
 			Content: fmt.Sprintf("Exit code: %d\n\n%s", exitCode, text),
 			IsError: true,
+			Receipt: bashReceipt(result),
 		}, nil
 	}
 
@@ -279,5 +284,33 @@ func (t *BashTool) Call(ctx context.Context, input json.RawMessage, tctx *tool.T
 		text = "(no output)"
 	}
 
-	return &tool.ToolResult{Content: fmt.Sprintf("Exit code: 0\n\n%s", text)}, nil
+	return &tool.ToolResult{
+		Content: fmt.Sprintf("Exit code: 0\n\n%s", text),
+		Receipt: bashReceipt(result),
+	}, nil
+}
+
+// bashSimpleReceipt 用于命令根本没有跑起来的路径 (解析/合并闸): 没有退出码,
+// 只有失败文本。守卫拿到 exit_code=nil 会判假, 这正是"未执行"的语义。
+func bashSimpleReceipt(msg string) *types.ToolReceipt {
+	return &types.ToolReceipt{Tool: "Bash", Stderr: msg, IsError: true}
+}
+
+// bashReceipt 从 sandbox 结果构造**截断前**的公开回执。
+//
+// 只读预览字段 (StdoutPreview/StderrPreview) 而不是 CombinedPreview: 守卫的
+// stdout_contains / stderr_empty 是两个独立谓词, 合并后就分不出"命中在 stderr"
+// 还是 stdout。两者上限 192KB, 远大于任何需要匹配的模式。
+func bashReceipt(r *sandbox.CommandResult) *types.ToolReceipt {
+	if r == nil {
+		return &types.ToolReceipt{Tool: "Bash", IsError: true}
+	}
+	code := r.ExitCode
+	return &types.ToolReceipt{
+		Tool:     "Bash",
+		ExitCode: &code,
+		Stdout:   r.StdoutPreview,
+		Stderr:   r.StderrPreview,
+		IsError:  r.Failed(),
+	}
 }

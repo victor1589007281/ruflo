@@ -48,6 +48,12 @@ const (
 	// recallObserverConcurrency 限制后台观察并发，避免决策模型排队反压
 	// quality gate 的 jeb:4b 调用（同机 CPU）。满载时直接丢弃本次观察。
 	recallObserverConcurrency = 2
+
+	// recallObjectiveRuneBudget 是喂给 snap:2b（8192 上下文）的任务目标字符上限。
+	// 候选描述还要占 ~2k，指令/格式占 ~300；留 5000 给 objective 能把
+	// 2026-12-05 实测的 13158 tokens 压回 8k 以内。中文 1 字≈1 token，
+	// 英文更省，按 rune 截断是保守口径。
+	recallObjectiveRuneBudget = 5000
 )
 
 // recallConfig 是 P0 召回精判的运行配置，从 env 读取。
@@ -168,7 +174,13 @@ func (ee *EvolutionEngine) jevRefineRecall(
 		timeout = recallObserverTimeout
 	}
 	client := &decision.Client{BaseURL: cfg.DecisionURL, Timeout: timeout, MaxRetries: -1}
-	state := fmt.Sprintf("任务目标: %s\n角色: %s", objective, role)
+	// 预算保护：snap:2b 只有 8192 上下文，超长 objective 会直接 422（实测 13158
+	// tokens）。截断保留头尾——头部是任务、尾部常是约束/产物要求，中间丢的是
+	// 可牺牲的细节。截断事实写进流水，面板能看到而不是静默发生。
+	budgeted, truncated := truncateMiddleRunes(objective, recallObjectiveRuneBudget)
+	rec.Extra["objective_chars"] = len([]rune(objective))
+	rec.Extra["objective_truncated"] = truncated
+	state := fmt.Sprintf("任务目标: %s\n角色: %s", budgeted, role)
 	qs := []decision.Question{{
 		ID:           "recall_experience",
 		Type:         decision.TypeChoice,
@@ -226,4 +238,25 @@ func (ee *EvolutionEngine) jevRefineRecall(
 		return nil, false
 	}
 	return picked, true
+}
+
+// truncateMiddleRunes 把超长字符串截到 max 个 rune（含省略标记），保留头 60% /
+// 尾 40%。返回是否真的截断。max <= 0 或字符串本就不超长时原样返回。
+func truncateMiddleRunes(s string, max int) (string, bool) {
+	if max <= 0 {
+		return s, false
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s, false
+	}
+	marker := []rune(fmt.Sprintf("\n…[truncated %d chars]…\n", len(r)-max))
+	keep := max - len(marker)
+	if keep < 2 {
+		// 标记比预算还长（只可能出现在极小 max 的测试里）：退化为硬截断。
+		return string(r[:max]), true
+	}
+	head := keep * 3 / 5
+	tail := keep - head
+	return string(r[:head]) + string(marker) + string(r[len(r)-tail:]), true
 }

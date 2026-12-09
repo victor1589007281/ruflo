@@ -339,6 +339,7 @@ type AgentSpec struct {
 	Prompt      string `json:"prompt,omitempty"`       // 模板, 支持 {objective}/{prev_result}/{node.<id>} 占位 (替换由 runner 负责, 引擎只透传)
 	ToolProfile string `json:"tool_profile,omitempty"` // 显式声明工具画像, 替代角色名子串匹配
 	MaxTurns    int    `json:"max_turns,omitempty"`
+	MaxTokens   int    `json:"max_tokens,omitempty"`
 	// Tools 显式工具白名单 (21.8.12 P3/W5)。**指针**: nil = 未声明 (不限制);
 	// 非 nil 空切片 = 显式空名单 (拒绝一切)。与 ToolProfile 是正交的两维 ——
 	// 档位决定"哪一套工具注册进来", 名单决定"其中哪些允许"。

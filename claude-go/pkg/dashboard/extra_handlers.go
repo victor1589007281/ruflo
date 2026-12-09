@@ -74,6 +74,7 @@ type workflowStageDTO struct {
 	TimeoutSec            int                  `json:"timeoutSec,omitempty"`
 	Loop                  *graph.LoopPolicy    `json:"loop,omitempty"`
 	MaxTurns              int                  `json:"maxTurns,omitempty"`
+		MaxTokens             int                  `json:"maxTokens,omitempty"`
 	Placement             *graph.PlacementSpec `json:"placement,omitempty"`
 	AllowUnregisteredRole bool                 `json:"allowUnregisteredRole,omitempty"`
 }
@@ -653,6 +654,7 @@ func toWorkflowDTO(wf *agent.WorkflowDef) workflowDefDTO {
 			TimeoutSec:            st.TimeoutSec,
 			Loop:                  cloneLoopPolicy(st.Loop),
 			MaxTurns:              st.MaxTurns,
+			MaxTokens:             st.MaxTokens,
 			Placement:             clonePlacementSpec(st.Placement),
 			AllowUnregisteredRole: st.AllowUnregisteredRole,
 		})

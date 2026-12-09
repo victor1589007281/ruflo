@@ -76,6 +76,11 @@ type ContentBlock struct {
 	Trust     string `json:"-"`
 	SourceURI string `json:"-"`
 
+	// Receipt 是工具执行的公开回执 (EDG/CCS)。与 Trust/SourceURI 同样是进程内
+	// 旁路字段: 守卫读它做资格判定, 审计读它做证书, 但它不进入请求体、不跨 turn
+	// 持久化 —— 跨 turn 后历史里的回执按设计失效, 图本来就只活在一次 run 内。
+	Receipt *ToolReceipt `json:"-"`
+
 	// 以下为往返保真载体 (R-H3): 未知 content block / 未知 metadata 必须原样保留,
 	// 不能因为 harness 不认识就丢弃。它们是私有的, 不改变已知块的导出 JSON 形状,
 	// 也不会被 encoding/json 序列化。
@@ -312,6 +317,11 @@ type Message struct {
 
 	// 元数据标记 (isMeta: 由系统注入的恢复消息)
 	IsMeta bool `json:"isMeta,omitempty"`
+
+	// Synthetic 标记这条消息由引擎构造 (EDG 合成轮: 被跳过的 tool_use 与它的
+	// tool_result)。IsMeta 必须保持 false —— 它会让消息在下一轮被过滤; 这两件事
+	// 是不同语义, 所以单独一个字段。
+	Synthetic bool `json:"synthetic,omitempty"`
 
 	// tool_result 关联
 	ToolUseResult           string `json:"toolUseResult,omitempty"`

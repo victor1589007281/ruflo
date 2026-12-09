@@ -78,6 +78,11 @@ func RegisterBaseToolsWithStore(reg *tool.Registry, store *TaskStore, searcher W
 	reg.Register(NewEnterPlanModeTool())
 	reg.Register(NewExitPlanModeTool())
 
+	// 可执行决策图 (EDG) 的声明入口。工具本身由 engine 拦截执行; 注册在这里
+	// 只是为了让开启 EDG 的会话在 tools 里看到 plan_next (关闭时 engine 会把它
+	// 从 apiTools 里过滤掉)。
+	reg.Register(NewPlanNextTool())
+
 	// V2 Task system (shared store)
 	// store 为 nil 表示"由本函数自建一份"并回传 —— 四个 Task 工具必须拿到同一个 store,
 	// 否则 TaskCreate 写进去的任务 TaskGet/TaskList 永远看不到。

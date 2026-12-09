@@ -165,6 +165,7 @@ var workflowRegistry = map[string]func() *WorkflowDef{
 	"app":                          appCompositeWorkflow,
 	"game":                         gameCompositeWorkflow,
 	"code-review":                  codeReviewWorkflow,
+	"planning-audit":               planningAuditWorkflow,
 	"testing":                      testingWorkflow,
 	"creative-v2":                  creativeV2Workflow,
 	"trading-v2":                   tradingV2Workflow,
@@ -389,6 +390,13 @@ func looksLikeCodeArtifact(s string) bool {
 			return true
 		}
 	}
+	// 严格 JSON 也是**机器产物**, 不是散文。按关键行摘要会把 28K 的审核矩阵
+	// 压成 1500 字符的残片, 下游 challenge/adjudicate 拿到的是截断 JSON, 只能
+	// 重新审一遍而不是在上一版上修订 —— 实测 planning-audit 的 Deep 路径就是
+	// 这样退化成三次独立初审的。合法 JSON 走代码产物通道 (60K 上限)。
+	if trimmed := strings.TrimSpace(s); strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
+		return true
+	}
 	return false
 }
 
@@ -573,6 +581,8 @@ type StageDef struct {
 	Loop *graph.LoopPolicy `json:"loop,omitempty"`
 	// MaxTurns 本节点模型最大轮数 (0=不覆盖)。
 	MaxTurns int `json:"maxTurns,omitempty"`
+	// MaxTokens 单次模型调用的输出上限 (0=按角色/模型层级解析)。
+	MaxTokens int `json:"maxTokens,omitempty"`
 	// Deterministic 本节点为纯代码判定 (gate 节点走 runGate 的确定性分支, 零 LLM)。
 	Deterministic bool `json:"deterministic,omitempty"`
 	// Placement 本阶段的放置约束 (design/01 §4.9 逐节点放置)。
@@ -688,6 +698,9 @@ func (we *WorkflowExecutor) tryInitDAG() {
 // > switch 里的专用执行器 > 默认 executePipeline。pipeline/fanout/graph 也在 switch 内,
 // default 只是最后兜底 —— 未知 mode 静默按 pipeline 跑。
 func (we *WorkflowExecutor) Execute(ctx context.Context, wf *WorkflowDef, objective string, team *ProductionTeam) ([]StageResult, error) {
+	// 每次运行的模型/轮次/输出/超时预算随 objective 下发，只作用于 planning-audit
+	// 的本次副本；注册表里的共享定义保持不变，避免并发运行互相串配置。
+	wf = applyPlanningAuditRuntimeControls(ctx, wf, objective)
 	start := time.Now()
 	traceCtx := observability.NewRootTrace().WithBaggage("team_id", team.Name).WithBaggage("workflow", wf.Mode)
 	ctx = observability.WithTrace(ctx, traceCtx)
@@ -1008,6 +1021,8 @@ func estimateDebateDivergence(proposerOutput, opponentOutput string) float64 {
 
 // ExecuteSingleStage 暴露单阶段执行入口 (Coordinator 的恢复路径经此进入 executeStage)。
 func (we *WorkflowExecutor) ExecuteSingleStage(ctx context.Context, stage StageDef, objective string, prevResults map[string]string, team *ProductionTeam) StageResult {
+	// 恢复路径不经 Execute，需在这里同样应用本次运行预算；非规划审核阶段原样返回。
+	stage = applyPlanningAuditSingleStageControls(ctx, stage, objective)
 	return we.executeStage(ctx, stage, objective, prevResults, team)
 }
 
@@ -1188,7 +1203,10 @@ func (we *WorkflowExecutor) executeStage(ctx context.Context, stage StageDef, ob
 	// StageDef** (见 graph_adapter.go 的两处 stageDeclFromAgentSpec 邻居), 否则
 	// 它们只对 pipeline/fanout/adversarial 生效, 对 graph 静默失效 —— 一份声明在
 	// 两条执行路径上给出两个结果, 而读数上分不出哪条路在跑。
-	ctx = WithStageDecl(ctx, StageDecl{Model: stage.Model, Hooks: stage.Hooks, Skills: stage.Skills})
+	ctx = WithStageDecl(ctx, StageDecl{
+		Model: stage.Model, Hooks: stage.Hooks, Skills: stage.Skills,
+		MaxTurns: stage.MaxTurns, MaxTokens: stage.MaxTokens,
+	})
 
 	traceCtx := observability.TraceFromContext(ctx)
 
@@ -2119,6 +2137,18 @@ func computeRetryDelay(attempt int, isRateLimit bool) time.Duration {
 	return jitter
 }
 
+// applyRoleOutputBudget 给工作流阶段应用角色的单次输出预算。
+// 阶段显式模型优先，保留该模型自己的 maxTokens；否则角色声明覆盖 plan/模型默认值。
+// 这是严格 JSON 工作流不被默认 16K 截成半份对象的执行层保障。
+func applyRoleOutputBudget(roles *RoleRegistry, role string, stageModelDeclared bool, maxTokens *int) {
+	if stageModelDeclared || roles == nil || maxTokens == nil {
+		return
+	}
+	if rd := roles.Get(role); rd != nil && rd.MaxTokens > 0 {
+		*maxTokens = rd.MaxTokens
+	}
+}
+
 // runAgent 装配并运行单个 agent: 解析模型层级 (阶段声明 > role > plan) → 注入 RunMetadata
 // → 建 runner → 挂运行中信箱投递 → 限时执行 → 产出验证 → 更新 agent 状态。
 func (we *WorkflowExecutor) runAgent(ctx context.Context, role, prompt string, team *ProductionTeam) StageResult {
@@ -2159,7 +2189,9 @@ func (we *WorkflowExecutor) runAgent(ctx context.Context, role, prompt string, t
 	// executorForNode 为什么要包一层 factory 而不是直接写 ctx 的同一条理由。
 	if we.planCfgResolver != nil {
 		resolved := we.planCfgResolver.Resolve(team.Workflow, role)
+		stageModelDeclared := false
 		if decl := StageDeclFromContext(ctx); strings.TrimSpace(decl.Model) != "" {
+			stageModelDeclared = true
 			alias := strings.TrimSpace(decl.Model)
 			mc := we.planCfgResolver.ResolveRegisteredAlias(alias)
 			if mc.ProviderName != "" {
@@ -2180,6 +2212,15 @@ func (we *WorkflowExecutor) runAgent(ctx context.Context, role, prompt string, t
 					StartedAt: start, Duration: time.Since(start).String(),
 				}
 			}
+		}
+		applyRoleOutputBudget(we.roles, role, stageModelDeclared, &resolved.MaxTokens)
+		// 阶段显式预算是最后一跳：即使阶段同时声明了模型，也不能因跳过角色预算而
+		// 把严格 JSON 工作流降回该模型的默认输出上限。
+		if decl := StageDeclFromContext(ctx); decl.MaxTokens > 0 {
+			resolved.MaxTokens = decl.MaxTokens
+		}
+		if decl := StageDeclFromContext(ctx); decl.MaxTurns > 0 {
+			resolved.MaxTurns = decl.MaxTurns
 		}
 		stageCtx = context.WithValue(stageCtx, ModelConfigKey{}, resolved)
 	}
@@ -2527,9 +2568,28 @@ func buildStagePromptWithRoles(stage StageDef, objective string, prevResults map
 	// 优先从角色注册表获取 (包含专属 Skills)
 	if roles != nil {
 		if merged := roles.MergedPrompt(stage.Agent, objective, prevOutput.String()); merged != "" {
-			// 角色模板已承载任务目标 (SystemPrompt 含 {objective} 占位并已替换) → 保持原行为,
-			// 不重复注入, 避免 70+ 个正常角色出现任务双写。
+			// 角色模板已承载任务目标 (SystemPrompt 含 {objective} 占位并已替换) → 不重复
+			// 注入目标, 避免 70+ 个正常角色出现任务双写。
+			//
+			// ★ 但"目标已承载"不等于"阶段说明已承载": StageDef.Prompt 里除了
+			//   {objective} 还可能有阶段独有的纪律与**输出契约**。原先这里直接返回
+			//   merged + extra, 把整段阶段说明丢掉了 —— planning-audit 的严格 JSON
+			//   契约只存在于 StageDef.Prompt, 于是 Deep 团队路径下模型只看到角色人格
+			//   + 记忆, 自己造了一套 schema (items/defects/performance_conformance),
+			//   webapp 的三阶段严格解析全部失败。CLI 路径没事, 是因为 --finalize-
+			//   instruction 会把契约再送一次, 掩盖了这个丢失。
+			//
+			// 修法: 追加阶段说明的**增量** —— 目标已由角色模板承载, 这里替换成空串;
+			// 上游产出若角色模板已经包含, 也不再重复 (challenge 的上游是完整审核
+			// 对象, 复制一份会白白吃掉数万字符上下文)。
 			if strings.TrimSpace(objective) == "" || strings.Contains(merged, objective) {
+				deltaPrev := ""
+				if strings.TrimSpace(prevOutput.String()) != "" && !strings.Contains(merged, prevOutput.String()) {
+					deltaPrev = prevOutput.String()
+				}
+				if delta := strings.TrimSpace(substituteStagePlaceholders(stage.Prompt, "", deltaPrev, prevResults)); delta != "" {
+					return merged + "\n\n---\n\n" + delta + extra
+				}
 				return merged + extra
 			}
 			// 角色模板是纯人格 (persona-only, 无 {objective} 占位, 如 creative-v2 的
