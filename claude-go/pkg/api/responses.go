@@ -31,6 +31,20 @@ import (
 // ProtocolOpenAIResponses 客户端出站协议 (OpenAI Responses API)。
 const ProtocolOpenAIResponses = "openai-responses"
 
+// ProtocolOpenAIResponsesWS 是 Responses API 的 WebSocket 传输变体。
+//
+// 与 ProtocolOpenAIResponses 的区别不在 wire 格式 (都是 response.create 帧和
+// Responses 事件流), 而在**会话状态的位置**: opencode Go Console 把
+// previous_response_id 对应的上下文存在**同一条 WebSocket 连接**上。
+// 同一连接上第二轮只发增量 item + previous_response_id 即可续上下文;
+// 换一条连接再带同一个 ID 会报 previous_response_not_found。
+//
+// 实测 (2026-12-11): store 字段无关紧要; conversation 参数被 Console 拒绝
+// ("portable routing requires the full conversation in input"); 只有
+// previous_response_id + 同连接 + 增量的组合能记住上一轮 (含工具结果)。
+// 详见 responses_ws.go 头注。
+const ProtocolOpenAIResponsesWS = "openai-responses-ws"
+
 // ── 出站请求 wire 类型 ──────────────────────────────────────────────────────
 
 // responsesInputItem 是所有 input item 的公共形态 (用 RawMessage 保持异构)。
@@ -55,14 +69,17 @@ type responsesTool struct {
 }
 
 type responsesRequest struct {
-	Model           string              `json:"model"`
-	Instructions    string              `json:"instructions,omitempty"`
+	Model           string               `json:"model"`
+	Instructions    string               `json:"instructions,omitempty"`
 	Input           []responsesInputItem `json:"input"`
-	Tools           []responsesTool     `json:"tools,omitempty"`
-	ToolChoice      interface{}         `json:"tool_choice,omitempty"`
-	MaxOutputTokens int                 `json:"max_output_tokens,omitempty"`
-	Stream          bool                `json:"stream,omitempty"`
-	Temperature     *float64            `json:"temperature,omitempty"`
+	Tools           []responsesTool      `json:"tools,omitempty"`
+	ToolChoice      interface{}          `json:"tool_choice,omitempty"`
+	MaxOutputTokens int                  `json:"max_output_tokens,omitempty"`
+	Stream          bool                 `json:"stream,omitempty"`
+	Temperature     *float64             `json:"temperature,omitempty"`
+	// PreviousResponseID 仅 WebSocket 会话增量模式使用: 指向同一连接上
+	// 上一轮 response.completed 的 id, 让 Console 从它的会话上下文续读。
+	PreviousResponseID string `json:"previous_response_id,omitempty"`
 }
 
 // input item 构造辅助 (直接产出 RawMessage)。
@@ -360,6 +377,26 @@ func responsesStatusToStop(status string) string {
 	}
 }
 
+// ResponsesStreamError 是 Responses 事件流里的**协议级终止错误**
+// (response.failed / error 事件)。与 JSON 解析失败区分开: 后者可以跳过
+// 单帧继续读, 前者意味着整轮已经失败, 必须把错误交给调用方。
+type ResponsesStreamError struct {
+	Type    string
+	Code    string
+	Message string
+}
+
+func (e *ResponsesStreamError) Error() string {
+	code := e.Code
+	if code == "" {
+		code = e.Type
+	}
+	if code == "" {
+		code = "responses_stream_error"
+	}
+	return fmt.Sprintf("responses 流错误(%s): %s", code, e.Message)
+}
+
 // ── 入站流式翻译器 ────────────────────────────────────────────────────────────
 
 // openAIResponsesStreamTranslator 把 Responses API SSE 事件翻译为 Anthropic StreamDelta。
@@ -379,11 +416,17 @@ type openAIResponsesStreamTranslator struct {
 	textOpen       bool
 	textBlockIndex int
 	textItemID     string
+	textBuf        strings.Builder
 
 	// 进行中的 function_call 工具块, 按 item_id 索引
 	toolItems map[string]*responsesToolState
 	toolOrder []string // 关闭顺序
 	curToolID string   // 最近一个收到 arguments.delta 的 item
+
+	// assistantItems 按流内顺序记录本轮真正产生的助手 item (message /
+	// function_call) 的规范形态。WebSocket 增量模式靠它判断"下一轮客户端
+	// 回显的历史里, 哪些 item 是 Console 已经存过的", 从而只发真正的新增部分。
+	assistantItems []responsesInputItem
 
 	usage *types.Usage
 }
@@ -410,19 +453,20 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 		Type string `json:"type"`
 		// output_item.added / done 时携带 item
 		Item *struct {
-			ID      string `json:"id"`
-			Type    string `json:"type"` // reasoning | message | function_call
-			Name    string `json:"name"`
-			CallID  string `json:"call_id"`
-			Content []struct {
+			ID        string `json:"id"`
+			Type      string `json:"type"` // reasoning | message | function_call
+			Name      string `json:"name"`
+			CallID    string `json:"call_id"`
+			Arguments string `json:"arguments"`
+			Content   []struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			} `json:"content"`
 		} `json:"item"`
 		// output_text.delta / function_call_arguments.delta
-		Delta   string `json:"delta"`
-		ItemID  string `json:"item_id"`
-		// response.completed 时携带完整 response
+		Delta  string `json:"delta"`
+		ItemID string `json:"item_id"`
+		// response.completed / response.incomplete 时携带完整 response
 		Response *struct {
 			ID     string `json:"id"`
 			Status string `json:"status"`
@@ -433,7 +477,14 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 					CachedTokens int `json:"cached_tokens"`
 				} `json:"input_tokens_details"`
 			} `json:"usage"`
+			Error *struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
 		} `json:"response"`
+		// error 事件 (非 response.failed) 直接在顶层带 code/message。
+		Code    string `json:"code"`
+		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(data, &ev); err != nil {
 		return nil, err
@@ -492,12 +543,14 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 			t.textOpen = true
 			t.textBlockIndex = t.nextBlockIndex
 			t.nextBlockIndex++
+			t.textBuf.Reset()
 			out = append(out, types.StreamDelta{
 				Type: "content_block_start", Index: t.textBlockIndex,
 				ContentBlock: &types.ContentBlock{Type: types.ContentBlockText},
 			})
 		}
 		if ev.Delta != "" {
+			t.textBuf.WriteString(ev.Delta)
 			out = append(out, types.StreamDelta{
 				Type: "content_block_delta", Index: t.textBlockIndex,
 				Delta: &types.DeltaContent{Type: "text_delta", Text: ev.Delta},
@@ -551,6 +604,7 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 			if t.textOpen {
 				t.textOpen = false
 				out = append(out, types.StreamDelta{Type: "content_block_stop", Index: t.textBlockIndex})
+				t.assistantItems = append(t.assistantItems, responsesAssistantText(t.textBuf.String()))
 			}
 		case "function_call":
 			if st := t.toolItems[ev.Item.ID]; st != nil {
@@ -580,12 +634,29 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 				}
 				out = append(out, types.StreamDelta{Type: "content_block_stop", Index: st.blockIndex})
 				st.stopped = true
+				args := st.args.String()
+				if args == "" {
+					args = ev.Item.Arguments
+				}
+				id := st.id
+				if id == "" {
+					id = ev.Item.ID
+				}
+				name := st.name
+				if name == "" {
+					name = ev.Item.Name
+				}
+				t.assistantItems = append(t.assistantItems,
+					responsesFunctionCall(id, name, normalizeJSONArgs(args)))
 			}
 		}
 		return out, nil
-	case "response.completed":
+	case "response.completed", "response.incomplete":
 		if ev.Response != nil {
 			t.status = ev.Response.Status
+			if t.status == "" && ev.Type == "response.incomplete" {
+				t.status = "incomplete"
+			}
 			if ev.Response.ID != "" {
 				t.id = ev.Response.ID
 			}
@@ -601,11 +672,15 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 		if t.textOpen {
 			t.textOpen = false
 			out = append(out, types.StreamDelta{Type: "content_block_stop", Index: t.textBlockIndex})
+			t.assistantItems = append(t.assistantItems, responsesAssistantText(t.textBuf.String()))
 		}
 		for _, id := range t.toolOrder {
 			// 已在其 item.done 处关闭的块不重复 stop
 			if st := t.toolItems[id]; st != nil && st.started && !st.stopped {
 				out = append(out, types.StreamDelta{Type: "content_block_stop", Index: st.blockIndex})
+				st.stopped = true
+				t.assistantItems = append(t.assistantItems,
+					responsesFunctionCall(st.id, st.name, normalizeJSONArgs(st.args.String())))
 			}
 		}
 		// 与 parseOpenAIResponsesResponse 同理: 出现过工具块就报 tool_use,
@@ -624,7 +699,41 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 		})
 		t.finished = true
 		return out, nil
+	case "response.failed":
+		rse := &ResponsesStreamError{Type: "response.failed", Message: "upstream response failed"}
+		if ev.Response != nil {
+			if ev.Response.Status != "" {
+				rse.Type = ev.Response.Status
+			}
+			if ev.Response.Error != nil {
+				rse.Code = ev.Response.Error.Code
+				if ev.Response.Error.Message != "" {
+					rse.Message = ev.Response.Error.Message
+				}
+			}
+		}
+		return out, rse
+	case "error":
+		rse := &ResponsesStreamError{Type: "error", Code: ev.Code, Message: ev.Message}
+		if rse.Message == "" {
+			rse.Message = "upstream error event"
+		}
+		return out, rse
 	}
 	// ping / response.in_progress / 其它 → 忽略
 	return out, nil
 }
+
+// AssistantItems 返回本轮流里真正产生的助手 item 的规范形态 (message /
+// function_call, 按输出顺序)。增量会话据此判断下一轮客户端回显的历史里
+// 哪些 item 已经存在于 Console 的会话上下文中。
+//
+// 只在正常收尾 (completed / incomplete) 后调用; 失败轮的半截 item 不可用于
+// 会话状态, 调用方应丢弃整条连接。
+func (t *openAIResponsesStreamTranslator) AssistantItems() []responsesInputItem {
+	return t.assistantItems
+}
+
+// ResponseID 返回本轮 response id (response.created/completed 里带的 id)。
+func (t *openAIResponsesStreamTranslator) ResponseID() string { return t.id }
+

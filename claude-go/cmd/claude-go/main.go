@@ -2813,11 +2813,22 @@ func llmGatewayCmd() *cobra.Command {
 					}
 					var groups []grp
 					for alias, mc := range p.Models {
-						// 分组键 = 代理 + 重试配置。两者都是模型级设置, 一条 route
-						// 只能承载一份; 只按 Proxy 分组会让同组内后一个模型的重试
-						// 配置悄悄覆盖前一个 (或反过来, 谁都以为自己的配置生效了)。
-						key := fmt.Sprintf("%s\x00%d\x00%d\x00%d\x00%v", mc.Proxy,
-							mc.RetryCount, mc.RetryBaseSec, mc.RetryMaxSec, mc.RetryStatuses)
+						// 分组键 = 代理 + 重试配置 + 网关传输协议 + 有效出站 base。
+						// 每一项都是模型级设置, 一条 route 只能承载一份; 只按 Proxy
+						// 分组会让同组内后一个模型的配置悄悄覆盖前一个
+						// (或反过来, 谁都以为自己的配置生效了)。
+						//
+						// base 必须进键: 聚合上游把不同 wire 放在不同 base 下
+						// (opencode 对话 /zen/go/v1、向量 /inference/go/openai/v1),
+						// 同 provider 的两个模型可能指向不同 base, 合并成一条 route
+						// 会把请求发错端点。
+						base := p.BaseURL
+						if mc.UpstreamBaseURL != "" {
+							base = mc.UpstreamBaseURL
+						}
+						key := fmt.Sprintf("%s\x00%d\x00%d\x00%d\x00%v\x00%s\x00%s", mc.Proxy,
+							mc.RetryCount, mc.RetryBaseSec, mc.RetryMaxSec, mc.RetryStatuses,
+							mc.GatewayProtocol, base)
 						var found *llmgw.Route
 						for i := range groups {
 							if groups[i].key == key {
@@ -2827,7 +2838,8 @@ func llmGatewayCmd() *cobra.Command {
 						}
 						if found == nil {
 							rt := llmgw.Route{
-								Provider: name, BaseURL: p.BaseURL, APIKey: p.APIKey, Proxy: mc.Proxy,
+								Provider: name, BaseURL: base, APIKey: p.APIKey, Proxy: mc.Proxy,
+								Protocol:   mc.GatewayProtocol,
 								RetryCount: mc.RetryCount, RetryBaseSec: mc.RetryBaseSec,
 								RetryMaxSec: mc.RetryMaxSec, RetryStatuses: mc.RetryStatuses,
 							}
@@ -2835,7 +2847,7 @@ func llmGatewayCmd() *cobra.Command {
 							if env := os.Getenv(strings.ToUpper(name) + "_API_KEY"); env != "" {
 								rt.APIKey = env
 							}
-							groups = append(groups, grp{rt: &rt, key: mc.Proxy})
+							groups = append(groups, grp{rt: &rt, key: key})
 							found = &rt
 						}
 						// 别名 "provider:model" → 裸模型名入路由表

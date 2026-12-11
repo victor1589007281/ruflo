@@ -654,6 +654,12 @@ type ProviderModelConfig struct {
 	// | "openai-responses" (/v1/responses, opencode 对 muse-spark 等 Meta 模型推荐)
 	// | "embeddings" (向量) | "systemone" (决策, 概率输出)。
 	Protocol string `json:"protocol,omitempty"`
+	// GatewayProtocol 仅网关进程使用的出站传输覆盖 (客户端直连路径忽略)。
+	// 与 Protocol 的分工: Protocol 说"这个模型本身说什么协议", 客户端/直连照着说;
+	// GatewayProtocol 说"网关把请求转给上游时用什么传输", 客户端仍对本网关说
+	// Anthropic。唯一取值 "openai-responses-ws" = Responses WebSocket 增量会话
+	// (只省网关→Console 的上传量)。空 = 网关按 Protocol 透传。
+	GatewayProtocol string `json:"gatewayProtocol,omitempty"`
 	// UpstreamBaseURL 模型级出站根地址覆盖。聚合上游把不同 wire 分在不同 base 下
 	// (opencode: 对话 /zen/go/v1、决策 /inference/go/systemone/v1、向量 /inference/go/openai/v1),
 	// 而 provider 只有一个 baseUrl。留空 = 用 provider.baseUrl。见 modelconfig.ModelConfig。
@@ -979,6 +985,7 @@ func (jc *JSONConfig) ToModelConfigJSON() modelconfig.ConfigJSON {
 					PromptCacheMode:      mc.PromptCacheMode,
 					ContextWindow:        mc.ContextWindow,
 					Protocol:             mc.Protocol,
+					GatewayProtocol:      mc.GatewayProtocol,
 					UpstreamBaseURL:      mc.UpstreamBaseURL,
 					ReasoningPlayback:    mc.ReasoningPlayback,
 					Proxy:                mc.Proxy,

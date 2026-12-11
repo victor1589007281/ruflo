@@ -375,6 +375,11 @@ func (g *gateway) resolveModel(model string) (modelconfig.ResolvedConfig, error)
 // 与 cmd/claude-go/main.go 的 client 构造逻辑保持一致。
 func buildClient(rc modelconfig.ResolvedConfig) *api.Client {
 	baseURL := strings.TrimRight(rc.BaseURL, "/")
+	// upstreambaseUrl 是模型级出站根地址覆盖 (聚合上游把不同 wire 分在不同 base 下)。
+	// 与 cmd/claude-go 的 buildRoutes 同语义: 非空即替换, 空则用 provider baseUrl。
+	if b := strings.TrimRight(strings.TrimSpace(rc.UpstreamBaseURL), "/"); b != "" {
+		baseURL = b
+	}
 	if strings.HasSuffix(baseURL, "/anthropic") || strings.HasSuffix(baseURL, "/compatible-mode") {
 		baseURL += "/v1"
 	}
@@ -386,6 +391,11 @@ func buildClient(rc modelconfig.ResolvedConfig) *api.Client {
 		c = api.NewClient(baseURL, rc.APIKey, rc.ProviderName)
 	}
 	c.Protocol = rc.Protocol
+	// gatewayProtocol 只覆盖网关转发时的出站传输 (客户端仍对网关说 Anthropic)。
+	// 空 = 沿用 protocol; 目前唯一取值 openai-responses-ws 会走 WS 增量连接池。
+	if gp := strings.TrimSpace(rc.GatewayProtocol); gp != "" {
+		c.Protocol = gp
+	}
 	c.ReasoningPlayback = rc.ReasoningPlayback
 	c.SetProxy(rc.Proxy)
 
@@ -509,8 +519,12 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 	// 落成 claimed:<id> 后只写进 ctx 再转给上游 —— 不印出来的话, "这个 APP 的请求到底
 	// 带没带标签"在日志里完全不可见 (上游 opencode 会把未知头丢掉)。纯 id 表示身份
 	// 由 ctx 背书 (claude-go 内部转发), claimed: 表示仅自报头, unknown 表示没带。
-	log.Printf("[anthropic-gateway] request_id=%s app=%s model=%s resolved=%s protocol=%s proxy=%s stream=%v messages=%d tools=%d",
-		gatewayRequestTraceFrom(r).id, gatewayAppLabel(r), req.Model, rc.ProviderName, protoName(rc.Protocol), rc.Proxy, req.Stream, len(req.Messages), len(req.Tools))
+	// transport 是**真正出站**的传输: gatewayProtocol 非空时覆盖 protocol (见 buildClient)。
+	// 两者都打印, 才能从日志区分"客户端协议"与"网关选了什么线上形状" —— 否则
+	// openai-responses 与 openai-responses-ws 在日志里长得一模一样。
+	transport := outboundTransport(rc)
+	log.Printf("[anthropic-gateway] request_id=%s app=%s model=%s resolved=%s protocol=%s transport=%s proxy=%s stream=%v messages=%d tools=%d",
+		gatewayRequestTraceFrom(r).id, gatewayAppLabel(r), req.Model, rc.ProviderName, protoName(rc.Protocol), protoName(transport), rc.Proxy, req.Stream, len(req.Messages), len(req.Tools))
 
 	// 向量/决策模型不在对话面上: 按翻译路径发出去只会换来一个与原因无关的上游错误。
 	if rejectNonChatProtocol(w, rc) {
@@ -518,7 +532,9 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// anthropic 协议模型 → 原样透传 (保真, 避免重编码丢 metadata/tool_choice/stop_sequences 等)。
-	if rc.Protocol == "" || rc.Protocol == "anthropic" {
+	// 判据是**出站传输**而不是客户端协议: gatewayProtocol 可以把一个 anthropic 协议
+	// (protocol 为空) 的模型改走翻译传输 (例: deepseek-v4.1-flash 走 Responses WS)。
+	if transport == "" || transport == "anthropic" {
 		// 裸名请求 (客户端 ProviderName 路径) 须把 model 改写为限定别名再透传:
 		// opencode/kimi 这类聚合上游按 "provider:model" 限定名路由, 裸名会被拒
 		// ("Model k3 is not supported")。已是限定名时改写为同值, 无副作用。
@@ -532,7 +548,7 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 	// 错误, 但那里报不出**解析后的模型名与协议**, 且流式路径的错误文本到不了
 	// claude CLI (streamMessages 只补 message_stop)。在这里统一 400, 信息带着
 	// 模型与协议, stream/non-stream 走同一条拒绝路径, 响应头未写、随时可 400。
-	if err := validateBlockSupport(req.Messages, rc.Protocol, rc.Alias); err != nil {
+	if err := validateBlockSupport(req.Messages, transport, rc.Alias); err != nil {
 		writeError(w, 400, "unsupported_block", err.Error())
 		return
 	}
@@ -1183,6 +1199,16 @@ func protoName(p string) string {
 		return "anthropic"
 	}
 	return p
+}
+
+// outboundTransport 返回网关→上游真正使用的传输: gatewayProtocol 非空时覆盖 protocol。
+// 分派、块承载预校验、日志都必须用它而不是 rc.Protocol —— 否则一个 anthropic 原生
+// (protocol 为空) 的模型配了 gatewayProtocol 也会被当成透传, 覆盖配置静默失效。
+func outboundTransport(rc modelconfig.ResolvedConfig) string {
+	if t := strings.TrimSpace(rc.GatewayProtocol); t != "" {
+		return t
+	}
+	return rc.Protocol
 }
 
 // gatewayVersion 出站 User-Agent 标识, 便于 opencode 等上游按客户端维度计量/限流。

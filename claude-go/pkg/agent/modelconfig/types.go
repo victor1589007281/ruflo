@@ -37,6 +37,13 @@ type ModelConfig struct {
 	// tool_use 必须走 OpenAI 协议 (opencode Anthropic→OpenAI 转换层丢 name 字段返回 400),
 	// opencode:muse-spark-1.2-contributor 走 OpenAI Responses API, 其余 opencode 模型走 Anthropic。
 	Protocol string `json:"protocol,omitempty"`
+	// GatewayProtocol 仅网关进程使用的出站传输覆盖 —— 直连客户端忽略。
+	//
+	// 与 Protocol 的分工: Protocol 是"模型本身的协议", 客户端要照着说;
+	// GatewayProtocol 是"网关转发时用的传输", 客户端仍对网关说 Anthropic。
+	// 唯一取值 "openai-responses-ws" = Responses WebSocket 增量会话。
+	// 空 = 网关按 Protocol 透传 (默认, 行为与改造前逐字节相同)。
+	GatewayProtocol string `json:"gatewayProtocol,omitempty"`
 	// UpstreamBaseURL 覆盖该模型的出站根地址 (含 /v1 之类路径, 不带尾斜杠)。
 	//
 	// 只对非对话协议有意义: 聚合上游把不同 wire 放在不同 base 下 ——
@@ -195,6 +202,8 @@ type ResolvedConfig struct {
 	MaxTurns        int
 	PromptCacheMode string
 	Protocol        string // "anthropic"(默认) | "openai" | "openai-responses" | "embeddings" | "systemone"; 见 ModelConfig.Protocol
+	// GatewayProtocol 网关进程的出站传输覆盖; 直连客户端忽略。见 ModelConfig.GatewayProtocol。
+	GatewayProtocol string
 	// UpstreamBaseURL 模型级出站根地址覆盖 (非对话协议用); 空 = 用 BaseURL。见 ModelConfig.UpstreamBaseURL。
 	UpstreamBaseURL string
 	// ReasoningPlayback 出站回传推理用的 OpenAI 字段名; 见 ModelConfig.ReasoningPlayback。

@@ -4226,6 +4226,8 @@ func buildModelConfigJSON(cfg *BotConfig) modelconfig.ConfigJSON {
 				PromptCacheMode: mc.PromptCacheMode,
 				ContextWindow:   mc.ContextWindow,
 				Protocol:        mc.Protocol,
+				GatewayProtocol: mc.GatewayProtocol,
+				UpstreamBaseURL: mc.UpstreamBaseURL,
 				// 与 Protocol 同源: 这里漏一个字段, 配置热重载后这条链路上的回传开关
 				// 就永远停在零值 —— 而零值恰好是"不回传", 于是开关看起来"没生效"而不是报错。
 				ReasoningPlayback: mc.ReasoningPlayback,

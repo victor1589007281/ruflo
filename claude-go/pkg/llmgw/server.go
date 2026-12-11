@@ -30,6 +30,7 @@ import (
 
 	"github.com/anthropic/claude-go/pkg/api"
 	"github.com/anthropic/claude-go/pkg/degeneration"
+	"github.com/anthropic/claude-go/pkg/types"
 )
 
 // Route 一个 provider 的路由项。
@@ -42,6 +43,13 @@ type Route struct {
 	// (如 muse-spark 大陆不可达, 须经东京 tailnet 代理出口), 直连组 Proxy 为空。
 	// main.go 构建路由时同一 provider 按 Proxy 分组, 保证"没配置代理的模型绝不走代理"。
 	Proxy string
+
+	// Protocol 出站协议。空/"anthropic" = 原样透传 Anthropic Messages
+	// (可选 /chat/completions 与 /responses 透传); api.ProtocolOpenAIResponsesWS
+	// 时 /messages 走**翻译 + WebSocket 增量会话**分支 (见 responses_ws.go):
+	// 入站仍是 Anthropic 协议 (客户端无需感知), 网关把它翻成 Responses 事件,
+	// 经 Console 的 WS 通道只发增量。
+	Protocol string
 
 	// 网关层重试与退避 (模型级可配置; 语义同 api.RetryPolicyFromConfig):
 	// RetryCount 0 = 网关默认 2 次, -1 = 显式禁用, >0 = 该次数;
@@ -80,6 +88,16 @@ type AccessRecord struct {
 	// ("lines" / "words")。与 Err 分开: 上游 HTTP 仍是 200, 但这次输出不可用。
 	DegenerateReason  string `json:"degenerate_reason,omitempty"`
 	DegenerateAtRunes int    `json:"degenerate_at_runes,omitempty"`
+
+	// Responses WebSocket 增量会话观测 (Protocol=openai-responses-ws)。
+	// WSMode: "delta" 只发了新增 item; "full" 发了完整历史 (首次/前缀失配/回退)。
+	WSMode       string `json:"ws_mode,omitempty"`
+	WSItemsSent  int    `json:"ws_items_sent,omitempty"`
+	WSItemsTotal int    `json:"ws_items_total,omitempty"`
+	WSAttempts   int    `json:"ws_attempts,omitempty"`
+	// WSSession 是实际的 Console 会话键前 8 位 (不含明文会话 id): 用来把
+	// access.jsonl 的行按会话归组, 判断"同一会话是否真在复用同一条连接"。
+	WSSession string `json:"ws_session,omitempty"`
 }
 
 // Server 网关服务。
@@ -97,6 +115,10 @@ type Server struct {
 	// retryPolicy 控制写响应前的上游重试 (受 s.mu 保护, 热加载可通过
 	// SetRetryPolicy 替换)。默认 DefaultGatewayRetryPolicy: 含 400, 重试 2 次。
 	retryPolicy api.RetryPolicy
+
+	// wsPool 是 Responses WebSocket 增量会话池。Console 的会话上下文挂在
+	// 连接上, 所以池必须长驻 —— 由 Server 持有, 跨请求复用 (见 responses_ws.go)。
+	wsPool *api.ResponsesWSPool
 }
 
 // NewServer 构建网关。defaultProvider 为空时取第一个 route。
@@ -115,6 +137,7 @@ func NewServer(routes []Route, defaultProvider, stateDir string) (*Server, error
 			ResponseHeaderTimeout: 120 * time.Second,
 		}},
 		proxyClients: map[string]*http.Client{},
+		wsPool:       api.NewResponsesWSPool(),
 	}
 	for i := range routes {
 		if routes[i].Provider == defaultProvider {
@@ -358,6 +381,13 @@ func (s *Server) handleMessagesWithPath(w http.ResponseWriter, r *http.Request, 
 		NodeID: r.Header.Get(api.TraceHeaderNodeID),
 		TurnID: r.Header.Get(api.TraceHeaderTurnID),
 		CallID: r.Header.Get(api.TraceHeaderCallID),
+	}
+
+	// Responses WebSocket 增量会话: 入站 Anthropic 协议 → 网关翻译后经 WS 发上游
+	// (只对 /messages 生效; /chat/completions 与 /responses 仍是原样透传)。
+	if upstreamPath == "/messages" && rt.Protocol == api.ProtocolOpenAIResponsesWS {
+		s.handleResponsesWSTranslated(w, r, body, rt, &rec, start)
+		return
 	}
 
 	// 模型名若带 "provider:" 前缀, 出站前剥掉 (上游只认裸模型名)。
@@ -605,4 +635,240 @@ func (s *Server) writeLog(rec *AccessRecord) {
 	}
 	defer f.Close()
 	_, _ = f.Write(append(b, '\n'))
+}
+
+// handleResponsesWSTranslated 把 Anthropic /messages 请求翻译成 Responses 协议,
+// 经 WebSocket 增量会话发往上游 (opencode Go Console), 再把事件流翻译回
+// Anthropic SSE 写给客户端。
+//
+// 客户端完全不需要知道上游是 WS: 它照常 POST /v1/messages 拿 SSE。增量省下的
+// 是网关→Console 的上传量, 对建在网关后面的所有 agent 同时生效。
+func (s *Server) handleResponsesWSTranslated(
+	w http.ResponseWriter,
+	r *http.Request,
+	body []byte,
+	rt *Route,
+	rec *AccessRecord,
+	start time.Time,
+) {
+	var req types.APIRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		s.fail(w, rec, http.StatusBadRequest, "解析 Anthropic 请求失败: "+err.Error())
+		return
+	}
+	// 本分支在 handleMessagesWithPath 的剥壳逻辑之前 return, 必须自己剥一次:
+	// 上游 (Console) 只认裸模型名, "opencode:deepseek-v4.1-flash" 原样发过去会
+	// 稳定 400。判定与 HTTP 路径一致 —— 冒号前段必须等于已路由的 provider 名,
+	// 否则 "gemma4:26b-..." 这类裸名里的冒号会被误当成前缀分隔符。
+	if i := strings.IndexByte(req.Model, ':'); i > 0 && req.Model[:i] == rt.Provider {
+		req.Model = req.Model[i+1:]
+	}
+	// 无显式会话头时, 种子混入对话首条消息的指纹: 同一段对话后续回合指纹不变
+	// (可继续增量), 不同对话只要开口不同就不会共用同一条 Console 会话。
+	seed := rt.Provider
+	if fp := api.ConversationFingerprint(req); fp != "" {
+		seed += "\n" + fp
+	}
+	cfg := api.ResponsesWSConfig{
+		BaseURL:   rt.BaseURL,
+		APIKey:    rt.APIKey,
+		Proxy:     rt.Proxy,
+		SessionID: api.OpencodeSessionID(r, seed),
+	}
+	ctx := r.Context()
+
+	if !req.Stream {
+		resp, turn, err := api.CollectResponsesWS(ctx, s.wsPool, cfg, req)
+		// 非流式也落同一组 WS 观测字段: 否则 /messages 的非流式调用在
+		// access.jsonl 里看不出走没走增量、有没有回退。
+		rec.WSMode = "full"
+		if turn.Delta {
+			rec.WSMode = "delta"
+		}
+		rec.WSItemsSent = turn.SentItems
+		rec.WSItemsTotal = turn.TotalItems
+		rec.WSAttempts = turn.Attempts
+		rec.Attempts = turn.Attempts
+		rec.WSSession = shortSessionKey(turn.SessionID)
+		// WS 未产出任何内容前失败 → 同一 route 的 HTTP /responses 回退重发全量。
+		// 这是 CLI/sdk 走 /messages 非流式时的兜底: 除 WS 观测外, 与 WS 成功
+		// 路径的响应形状完全一致 (CollectResponsesHTTP 复用同一个解析器)。
+		if err != nil && !turn.Committed && ctx.Err() == nil {
+			if fb, ferr := api.CollectResponsesHTTP(ctx, s.clientFor(rt), rt.BaseURL, rt.APIKey, cfg.SessionID, req); ferr == nil {
+				resp, err = fb, nil
+				rec.WSMode = "http_fallback"
+				rec.WSAttempts = turn.Attempts + 1
+				rec.Attempts = turn.Attempts + 1
+			} else {
+				err = fmt.Errorf("%w (HTTP 回退亦失败: %v)", err, ferr)
+			}
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				rec.Status = 499
+				rec.Err = "canceled: " + err.Error()
+				rec.DurMS = time.Since(start).Milliseconds()
+				s.writeLog(rec)
+				return
+			}
+			s.fail(w, rec, http.StatusBadGateway, "upstream ws: "+err.Error())
+			return
+		}
+		if resp.Usage != nil {
+			rec.InputTokens = resp.Usage.InputTokens
+			rec.OutputTokens = resp.Usage.OutputTokens
+		}
+		if rec.InputTokens == 0 {
+			rec.InputTokens = len(body) / 4
+			rec.InputEstimated = true
+		}
+		rec.Status = http.StatusOK
+		rec.DurMS = time.Since(start).Milliseconds()
+		s.writeLog(rec)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+		return
+	}
+
+	flusher, _ := w.(http.Flusher)
+	bw := bufio.NewWriter(w)
+	guard := degeneration.New()
+	seenStop := false
+	wroteHeader := false
+
+	writeEvent := func(d types.StreamDelta) error {
+		if text := deltaGuardText(d); text != "" && guard.Feed(text) {
+			return fmt.Errorf("degenerate_output: %s after %d characters",
+				guard.Reason(), guard.TriggeredAtRunes())
+		}
+		if d.Message != nil && d.Message.Usage != nil {
+			u := d.Message.Usage
+			if u.InputTokens > 0 {
+				rec.InputTokens = u.InputTokens
+			}
+			if u.OutputTokens > 0 {
+				rec.OutputTokens = u.OutputTokens
+			}
+		}
+		if d.Usage != nil {
+			if d.Usage.InputTokens > 0 {
+				rec.InputTokens = d.Usage.InputTokens
+			}
+			if d.Usage.OutputTokens > 0 {
+				rec.OutputTokens = d.Usage.OutputTokens
+			}
+		}
+		data, err := json.Marshal(d)
+		if err != nil {
+			return err
+		}
+		if !wroteHeader {
+			// 头部延迟到第一个事件写出前: 增量回退失败时还能回正常的 HTTP 错误。
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			w.WriteHeader(http.StatusOK)
+			wroteHeader = true
+		}
+		if _, err := fmt.Fprintf(bw, "event: %s\ndata: %s\n\n", d.Type, data); err != nil {
+			return err
+		}
+		if d.Type == "message_stop" {
+			seenStop = true
+		}
+		bw.Flush()
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return nil
+	}
+
+	res, err := api.StreamResponsesWS(ctx, s.wsPool, cfg, req, writeEvent)
+	// 无论成败都落 WS 观测字段: 失败时 res 仍带本轮的模式与 attempts,
+	// "增量回退全量后仍失败"必须能和"一次都没连上"在 access.jsonl 里区分开
+	// (attempts 为 0 且 omitempty 会让两者长得一样)。
+	rec.WSMode = "full"
+	if res.Delta {
+		rec.WSMode = "delta"
+	}
+	rec.WSItemsSent = res.SentItems
+	rec.WSItemsTotal = res.TotalItems
+	rec.WSAttempts = res.Attempts
+	rec.Attempts = res.Attempts
+	rec.WSSession = shortSessionKey(res.SessionID)
+
+	// WS 在**产出任何可见内容之前**失败 → 同端点 HTTP /responses 回退重发全量。
+	// 与池内"增量→全量"不同, 这里换的是传输层 (握手被拒、连接被单方面关闭、
+	// 升级失败)。边界仍是 Committed: runTurn 会把所有 delta 缓冲到首个正文,
+	// 未提交时 writeEvent 连响应头都还没写, 因此回退不会产生重复的流首。
+	if err != nil && !res.Committed && ctx.Err() == nil {
+		if ferr := api.StreamResponsesHTTP(ctx, s.clientFor(rt), rt.BaseURL, rt.APIKey, cfg.SessionID, req, writeEvent); ferr == nil {
+			err = nil
+			rec.WSMode = "http_fallback"
+			rec.WSAttempts = res.Attempts + 1
+			rec.Attempts = res.Attempts + 1
+		} else {
+			err = fmt.Errorf("%w (HTTP 回退亦失败: %v)", err, ferr)
+		}
+	}
+
+	if err != nil {
+		rec.Err = err.Error()
+		if !wroteHeader {
+			if ctx.Err() != nil {
+				rec.Status = 499
+				rec.Err = "canceled: " + err.Error()
+				rec.DurMS = time.Since(start).Milliseconds()
+				s.writeLog(rec)
+				return
+			}
+			s.fail(w, rec, http.StatusBadGateway, "upstream ws: "+err.Error())
+			return
+		}
+		// 已经流出部分事件: 按 Anthropic SSE 的形状补一个 error 事件,
+		// 再走正常收尾 (message_stop + [DONE]), 让客户端能收干净。
+		errData, _ := json.Marshal(map[string]any{
+			"type":  "error",
+			"error": map[string]string{"type": "gateway_error", "message": err.Error()},
+		})
+		fmt.Fprintf(bw, "event: error\ndata: %s\n\n", errData)
+		bw.Flush()
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	if !seenStop {
+		fmt.Fprintf(bw, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}
+	fmt.Fprintf(bw, "data: [DONE]\n\n")
+	bw.Flush()
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	if rec.InputTokens == 0 {
+		rec.InputTokens = len(body) / 4
+		rec.InputEstimated = true
+	}
+	rec.Status = http.StatusOK
+	rec.DurMS = time.Since(start).Milliseconds()
+	s.writeLog(rec)
+}
+
+// shortSessionKey 取会话键前 8 位用于访问日志。会话键可能由入站会话头派生,
+// 完整值属于客户端标识, 没必要进日志; 8 位足够把同一会话的行归到一起。
+func shortSessionKey(id string) string {
+	if len(id) <= 8 {
+		return id
+	}
+	return id[:8]
+}
+
+// deltaGuardText 取一个 delta 里用于退化检测的正文 (文本 + 思考)。
+func deltaGuardText(d types.StreamDelta) string {
+	if d.Delta == nil {
+		return ""
+	}
+	return d.Delta.Text + d.Delta.Thinking
 }

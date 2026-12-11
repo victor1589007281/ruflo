@@ -1,0 +1,692 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/anthropic/claude-go/pkg/types"
+)
+
+// fakeConsole 模拟 opencode Go Console 的 Responses WebSocket 语义:
+//   - 上下文按**连接**保存 (history 只在同一连接内累积);
+//   - previous_response_id 只认本连接最后一条 response, 否则回
+//     previous_response_not_found;
+//   - 收到 function_call_output 时把 output 回显进正文。
+type fakeConsole struct {
+	t      *testing.T
+	server *httptest.Server
+
+	// rejectDeltas: 前 N 个增量帧直接报 previous_response_not_found (测试回退全量)。
+	rejectDeltas int32
+	// frames 记录所有收到的帧 (跨连接)。
+	mu     sync.Mutex
+	frames []fakeFrame
+	// delay 让服务端在收到帧后延迟回应; frameHook 在回应之前回调。
+	// 两者都受 mu 保护 (测试 goroutine 写, 服务端 goroutine 读)。
+	delay     time.Duration
+	frameHook func()
+	// connections 建连次数。
+	connections int32
+}
+
+// setTurnDelay 设置在收到帧后延迟多久才回应, 并在回应前回调 hook。
+// 用于构造"一轮正在进行中"的窗口 (此时会话的 sess.mu 被该轮持有)。
+func (f *fakeConsole) setTurnDelay(d time.Duration, hook func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.delay, f.frameHook = d, hook
+}
+
+type fakeFrame struct {
+	Model              string            `json:"model"`
+	Instructions       string            `json:"instructions"`
+	Input              []json.RawMessage `json:"input"`
+	PreviousResponseID string            `json:"previous_response_id"`
+	ToolChoice         any               `json:"tool_choice"`
+}
+
+func newFakeConsole(t *testing.T) *fakeConsole {
+	f := &fakeConsole{t: t}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/responses", f.handle)
+	f.server = httptest.NewServer(mux)
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+func (f *fakeConsole) cfg() ResponsesWSConfig {
+	return ResponsesWSConfig{BaseURL: f.server.URL, APIKey: "test-key", SessionID: "sess-test"}
+}
+
+func (f *fakeConsole) snapshot() []fakeFrame {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeFrame(nil), f.frames...)
+}
+
+func (f *fakeConsole) handle(w http.ResponseWriter, r *http.Request) {
+	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	conn, err := up.Upgrade(w, r, nil)
+	if err != nil {
+		f.t.Logf("upgrade: %v", err)
+		return
+	}
+	defer conn.Close()
+	atomic.AddInt32(&f.connections, 1)
+
+	var history []json.RawMessage
+	lastID := ""
+	seq := 0
+
+	writeEvent := func(v any) error {
+		b, _ := json.Marshal(v)
+		return conn.WriteMessage(websocket.TextMessage, b)
+	}
+	fail := func(code, msg string) error {
+		return writeEvent(map[string]any{"type": "error", "code": code, "message": msg})
+	}
+
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var fr fakeFrame
+		if err := json.Unmarshal(data, &fr); err != nil {
+			f.t.Errorf("bad frame: %v (%s)", err, data)
+			return
+		}
+		f.mu.Lock()
+		f.frames = append(f.frames, fr)
+		delay, hook := f.delay, f.frameHook
+		f.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+
+		if fr.PreviousResponseID != "" {
+			if atomic.LoadInt32(&f.rejectDeltas) > 0 {
+				atomic.AddInt32(&f.rejectDeltas, -1)
+				_ = fail("previous_response_not_found", "This connection has no completed response with that ID.")
+				continue
+			}
+			if fr.PreviousResponseID != lastID {
+				_ = fail("previous_response_not_found", "This connection has no completed response with that ID.")
+				continue
+			}
+		} else {
+			// 无 previous_response_id = 在 Console 上开一段新上下文
+			// (探针实测同连接上不带 prev id 就记不住上一轮)。
+			history = nil
+		}
+		history = append(history, fr.Input...)
+
+		seq++
+		respID := fmt.Sprintf("resp_%d_%d", atomic.LoadInt32(&f.connections), seq)
+
+		// 工具调用: 最后一条用户文本包含 CALL_TOOL 时回一个 function_call。
+		if lastUserText(fr.Input) != "" && strings.Contains(lastUserText(fr.Input), "CALL_TOOL") {
+			callID := fmt.Sprintf("call_%d", seq)
+			itemID := fmt.Sprintf("fc_%d", seq)
+			args := `{"word":"BANANA"}`
+			_ = writeEvent(map[string]any{"type": "response.created", "response": map[string]any{"id": respID}})
+			_ = writeEvent(map[string]any{"type": "response.output_item.added", "item": map[string]any{
+				"id": itemID, "type": "function_call", "call_id": callID, "name": "lookup",
+			}})
+			_ = writeEvent(map[string]any{"type": "response.function_call_arguments.delta", "item_id": itemID, "delta": args})
+			_ = writeEvent(map[string]any{"type": "response.output_item.done", "item": map[string]any{
+				"id": itemID, "type": "function_call", "call_id": callID, "name": "lookup", "arguments": args,
+			}})
+			history = append(history, responsesFunctionCall(callID, "lookup", args).Raw)
+			_ = writeEvent(map[string]any{"type": "response.completed", "response": map[string]any{
+				"id": respID, "status": "completed",
+				"usage": map[string]any{"input_tokens": 10, "output_tokens": 3},
+				"output": []map[string]any{{
+					"type": "function_call", "id": itemID, "call_id": callID, "name": "lookup", "arguments": args,
+				}},
+			}})
+			lastID = respID
+			continue
+		}
+
+		text := fmt.Sprintf("items=%d", len(history))
+		if out := lastToolOutput(fr.Input); out != "" {
+			text = "tool=" + out
+		}
+		itemID := fmt.Sprintf("msg_%d", seq)
+		_ = writeEvent(map[string]any{"type": "response.created", "response": map[string]any{"id": respID}})
+		_ = writeEvent(map[string]any{"type": "response.output_item.added", "item": map[string]any{
+			"id": itemID, "type": "message",
+		}})
+		_ = writeEvent(map[string]any{"type": "response.output_text.delta", "item_id": itemID, "delta": text})
+		_ = writeEvent(map[string]any{"type": "response.output_item.done", "item": map[string]any{
+			"id": itemID, "type": "message",
+			"content": []map[string]any{{"type": "output_text", "text": text}},
+		}})
+		history = append(history, responsesAssistantText(text).Raw)
+		_ = writeEvent(map[string]any{"type": "response.completed", "response": map[string]any{
+			"id": respID, "status": "completed",
+			"usage": map[string]any{"input_tokens": 10, "output_tokens": 2},
+			"output": []map[string]any{{
+				"type": "message", "id": itemID,
+				"content": []map[string]any{{"type": "output_text", "text": text}},
+			}},
+		}})
+		lastID = respID
+	}
+}
+
+func lastUserText(items []json.RawMessage) string {
+	for i := len(items) - 1; i >= 0; i-- {
+		var it struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(items[i], &it) != nil || it.Role != "user" {
+			continue
+		}
+		for _, c := range it.Content {
+			if c.Type == "input_text" {
+				return c.Text
+			}
+		}
+	}
+	return ""
+}
+
+func lastToolOutput(items []json.RawMessage) string {
+	for i := len(items) - 1; i >= 0; i-- {
+		var it struct {
+			Type   string `json:"type"`
+			Output string `json:"output"`
+		}
+		if json.Unmarshal(items[i], &it) == nil && it.Type == "function_call_output" {
+			return it.Output
+		}
+	}
+	return ""
+}
+
+// userReq 构造一条单用户文本消息的 Anthropic 请求。
+func userReq(messages ...types.APIMessage) types.APIRequest {
+	return types.APIRequest{Model: "deepseek-v4.1-flash", Messages: messages, MaxTokens: 128, Stream: true}
+}
+
+func textMsg(role, text string) types.APIMessage {
+	content, _ := json.Marshal([]map[string]any{{"type": "text", "text": text}})
+	return types.APIMessage{Role: role, Content: content}
+}
+
+// runTurn 走一次 StreamResponsesWS 并把正文拼起来。
+func runTurn(t *testing.T, pool *ResponsesWSPool, f *fakeConsole, req types.APIRequest) (ResponsesWSTurnResult, string, error) {
+	t.Helper()
+	var b strings.Builder
+	res, err := StreamResponsesWS(context.Background(), pool, f.cfg(), req, func(d types.StreamDelta) error {
+		if d.Delta != nil {
+			b.WriteString(d.Delta.Text)
+		}
+		return nil
+	})
+	return res, b.String(), err
+}
+
+func TestResponsesWS_DeltaSecondTurn(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	// turn1: 一条用户消息。
+	r1, text1, err := runTurn(t, pool, f, userReq(textMsg("user", "hello")))
+	if err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	if text1 != "items=1" {
+		t.Fatalf("turn1 text=%q", text1)
+	}
+	if r1.Delta {
+		t.Fatalf("turn1 不应走增量")
+	}
+
+	// turn2: 客户端回显 [user, assistant(items=1), user] —— 助手消息与本地记录一致,
+	// 只有最后一条是新的。
+	req2 := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "items=1"),
+		textMsg("user", "again"),
+	)
+	r2, text2, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if !r2.Delta {
+		t.Fatalf("turn2 应走增量, res=%+v", r2)
+	}
+	if r2.SentItems != 1 || r2.TotalItems != 3 {
+		t.Fatalf("turn2 发送 %d/%d item, want 1/3", r2.SentItems, r2.TotalItems)
+	}
+	if text2 != "items=3" {
+		t.Fatalf("turn2 text=%q (Console 侧应看到完整历史)", text2)
+	}
+}
+
+func TestResponsesWS_PrefixMismatchFallsBackToFull(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	if _, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"))); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	// 历史首条被改写 → 前缀失配, 必须发全量。
+	req2 := userReq(
+		textMsg("user", "different"),
+		textMsg("assistant", "items=1"),
+		textMsg("user", "again"),
+	)
+	r2, text2, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if r2.Delta {
+		t.Fatalf("前缀失配时不应走增量")
+	}
+	if r2.SentItems != 3 {
+		t.Fatalf("全量应发 3 条, got %d", r2.SentItems)
+	}
+	if text2 != "items=3" {
+		t.Fatalf("turn2 text=%q", text2)
+	}
+}
+
+func TestResponsesWS_RejectedDeltaRetriesFull(t *testing.T) {
+	f := newFakeConsole(t)
+	atomic.StoreInt32(&f.rejectDeltas, 1)
+	pool := NewResponsesWSPool()
+
+	if _, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"))); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	req2 := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "items=1"),
+		textMsg("user", "again"),
+	)
+	r2, text2, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if r2.Attempts != 2 {
+		t.Fatalf("应发生一次全量回退, attempts=%d", r2.Attempts)
+	}
+	if text2 != "items=3" {
+		t.Fatalf("回退全量后 text=%q", text2)
+	}
+	if len(f.snapshot()) != 3 {
+		t.Fatalf("帧数=%d, want 3 (turn1 + 被拒增量 + 全量)", len(f.snapshot()))
+	}
+}
+
+func TestResponsesWS_ToolCallDelta(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	r1, _, err := runTurn(t, pool, f, userReq(textMsg("user", "CALL_TOOL please")))
+	if err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	if len(r1.Assistant) != 1 {
+		t.Fatalf("turn1 助手 item 数=%d, want 1", len(r1.Assistant))
+	}
+	var fc struct {
+		Type   string `json:"type"`
+		CallID string `json:"call_id"`
+		Name   string `json:"name"`
+	}
+	if err := json.Unmarshal(r1.Assistant[0].Raw, &fc); err != nil || fc.Type != "function_call" {
+		t.Fatalf("turn1 助手 item=%s", r1.Assistant[0].Raw)
+	}
+	if fc.CallID == "" {
+		t.Fatalf("function_call 缺 call_id")
+	}
+
+	// turn2: 只新增一条 function_call_output。
+	toolMsg := types.APIMessage{
+		Role: "user",
+		Content: json.RawMessage(fmt.Sprintf(
+			`[{"type":"tool_result","tool_use_id":%q,"content":"BANANA"}]`, fc.CallID)),
+	}
+	req2 := userReq(
+		textMsg("user", "CALL_TOOL please"),
+		types.APIMessage{Role: "assistant", Content: json.RawMessage(fmt.Sprintf(
+			`[{"type":"tool_use","id":%q,"name":"lookup","input":{"word":"BANANA"}}]`, fc.CallID))},
+		toolMsg,
+	)
+	r2, text2, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if !r2.Delta || r2.SentItems != 1 {
+		t.Fatalf("turn2 应只发 1 条增量, res=%+v", r2)
+	}
+	if text2 != "tool=BANANA" {
+		t.Fatalf("turn2 text=%q", text2)
+	}
+}
+
+func TestResponsesWS_CollectNonStream(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+	resp, turn, err := CollectResponsesWS(context.Background(), pool, f.cfg(), userReq(textMsg("user", "hello")))
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if len(resp.Content) != 1 || resp.Content[0].Text != "items=1" {
+		t.Fatalf("content=%+v", resp.Content)
+	}
+	if resp.StopReason != "end_turn" {
+		t.Fatalf("stop_reason=%q", resp.StopReason)
+	}
+	if resp.Usage == nil || resp.Usage.OutputTokens != 2 {
+		t.Fatalf("usage=%+v", resp.Usage)
+	}
+	// 非流式同样要带观测字段 (P1): 否则 /messages 非流式调用在 access.jsonl
+	// 里看不出走没走增量。
+	if turn.SessionID != "sess-test" || turn.Attempts != 1 {
+		t.Fatalf("turn=%+v", turn)
+	}
+	if !turn.Committed {
+		t.Fatalf("成功轮 Committed 应为 true")
+	}
+}
+
+// TestResponsesWS_EvictedWhileBusyConnClosed 锁定"回合进行中被摘表"的收尾:
+// sweep 对正在使用的会话 TryLock 失败、不能关连接, 因此成功的一轮结束后
+// streamTurn 必须发现会话已不在池中并补关 —— 否则连接失去引用, 只能等 GC。
+func TestResponsesWS_EvictedWhileBusyConnClosed(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	if _, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"))); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	key := poolKey(f.cfg(), "deepseek-v4.1-flash")
+	sess := pool.lookup(key)
+	if sess == nil {
+		t.Fatalf("turn1 后会话未入池")
+	}
+
+	// 第二轮: 服务端收到帧后停住 200ms (此时 sess.mu 被该轮持有)。
+	got := make(chan struct{}, 1)
+	f.setTurnDelay(200*time.Millisecond, func() {
+		select {
+		case got <- struct{}{}:
+		default:
+		}
+	})
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello")))
+		errCh <- err
+	}()
+
+	select {
+	case <-got:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("第二轮未开始")
+	}
+
+	// 容量淘汰把仍在使用的会话摘表 (TryLock 失败 → sweep 不能关闭)。
+	pool.maxSess = 0
+	pool.sweep()
+	if pool.lookup(key) != nil {
+		t.Fatalf("会话应已被摘表")
+	}
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	sess.mu.Lock()
+	connClosed := sess.conn == nil
+	sess.mu.Unlock()
+	if !connClosed {
+		t.Fatalf("被摘表的会话成功收尾后应关闭连接")
+	}
+}
+
+// TestResponsesWS_TurnHonorsContext 锁定"一轮进行中取消": runTurn 的读循环会阻塞在
+// ReadMessage 上 (最长 responsesWSTurnTimeout=150s), watchConnOnCancel 必须在 ctx
+// 取消时立刻关连接, 让这一轮毫秒级返回 —— 否则该 goroutine 一直持有 sess.mu,
+// 同会话后续请求只能退化临时连接, 上游也继续生成烧 token。
+func TestResponsesWS_TurnHonorsContext(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	started := make(chan struct{}, 1)
+	f.setTurnDelay(700*time.Millisecond, func() {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-started:
+			cancel()
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	begin := time.Now()
+	_, err := StreamResponsesWS(ctx, pool, f.cfg(), userReq(textMsg("user", "hi")), nil)
+	elapsed := time.Since(begin)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v, want context.Canceled", err)
+	}
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("取消未中断读循环, 耗时 %v", elapsed)
+	}
+}
+
+// TestResponsesWS_DialHonorsContext 锁定建连阶段传播调用方 ctx:
+// 上游接受 TCP 但迟迟不完成 WS 握手时, 取消应在毫秒级返回, 而不是等满
+// responsesWSHandshakeTimeout。
+func TestResponsesWS_DialHonorsContext(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	var mu sync.Mutex
+	var held []net.Conn
+	defer func() {
+		mu.Lock()
+		for _, c := range held {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	}()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			held = append(held, c)
+			mu.Unlock()
+			// 保持连接但不回应握手。
+		}
+	}()
+
+	pool := NewResponsesWSPool()
+	cfg := ResponsesWSConfig{BaseURL: "http://" + ln.Addr().String(), APIKey: "k", SessionID: "s"}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	_, err = StreamResponsesWS(ctx, pool, cfg, userReq(textMsg("user", "hi")), nil)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("取消后建连应失败")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v, want context.Canceled", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("建连未传播 ctx, 耗时 %v", elapsed)
+	}
+}
+
+// TestConversationFingerprint 锁定缺省会话键的输入: 同一段对话 (首条消息相同)
+// 指纹稳定, 不同开口的对话指纹不同, 空对话返回空串。
+// 回归背景: 缺省键只按 BaseURL+Model 派生时, 所有没有会话头的对话共用一条
+// Console 会话, 不同用户只要历史共享前缀就会被当成同一段对话续写。
+func TestConversationFingerprint(t *testing.T) {
+	same := userReq(textMsg("user", "shared kickoff"), textMsg("assistant", "ok"))
+	later := userReq(textMsg("user", "shared kickoff"), textMsg("assistant", "ok"), textMsg("user", "different"))
+	other := userReq(textMsg("user", "other opener"))
+
+	if got := ConversationFingerprint(same); got == "" {
+		t.Fatalf("非空对话的指纹不应为空")
+	}
+	if ConversationFingerprint(same) != ConversationFingerprint(later) {
+		t.Fatalf("首条相同的历史应得到相同指纹")
+	}
+	if ConversationFingerprint(same) == ConversationFingerprint(other) {
+		t.Fatalf("不同开口的对话不应共用指纹")
+	}
+	if got := ConversationFingerprint(types.APIRequest{}); got != "" {
+		t.Fatalf("空对话应返回空串, got %q", got)
+	}
+}
+
+func TestResponsesWS_PoolEvictsIdle(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+	pool.maxIdle = 10 * time.Millisecond
+
+	if _, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"))); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if _, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello2"))); err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if got := atomic.LoadInt32(&f.connections); got != 2 {
+		t.Fatalf("过期会话应被淘汰并重建连接, connections=%d", got)
+	}
+}
+
+// imageMsg 构造一条带 base64 图片的用户消息 (Anthropic 形状)。
+func imageMsg(role, text, mediaType, data string) types.APIMessage {
+	content, _ := json.Marshal([]map[string]any{
+		{"type": "text", "text": text},
+		{"type": "image", "source": map[string]any{
+			"type": "base64", "media_type": mediaType, "data": data,
+		}},
+	})
+	return types.APIMessage{Role: role, Content: content}
+}
+
+// TestResponsesWS_ImageDelta 锁定"历史里有图片时增量仍然成立":
+// 前缀比较是按规范化 JSON 字节做的, 图片 item 一旦在两次翻译间出现任何
+// 不稳定 (键序、data URL 拼接方式), itemsPrefix 就会失配, 每一轮都退化成
+// 全量 —— 功能正确但优化完全失效, 而且日志里只看到 "full", 不会报错。
+// 图片的 base64 也明显大于文本, 是全量上传里最贵的一块, 更值得锁定。
+func TestResponsesWS_ImageDelta(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+	r1, text1, err := runTurn(t, pool, f, userReq(imageMsg("user", "看这张图", "image/png", data)))
+	if err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	// 文本与图片被拆成两个 item: 先文后图的块序必须保持。
+	if r1.TotalItems != 2 {
+		t.Fatalf("turn1 应翻译出 2 个 item (text+image), got %d", r1.TotalItems)
+	}
+	if text1 != "items=2" {
+		t.Fatalf("turn1 text=%q", text1)
+	}
+	frames1 := f.snapshot()
+	if len(frames1) != 1 || len(frames1[0].Input) != 2 {
+		t.Fatalf("turn1 帧=%+v", frames1)
+	}
+	imageItem := frames1[0].Input[1]
+
+	// turn2: 回显 [text, image, assistant, 新文本] → 只发最后一条。
+	req2 := userReq(
+		imageMsg("user", "看这张图", "image/png", data),
+		textMsg("assistant", "items=2"),
+		textMsg("user", "再说一句"),
+	)
+	r2, text2, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if !r2.Delta || r2.SentItems != 1 || r2.TotalItems != 4 {
+		t.Fatalf("turn2 应只发 1/4 条增量, res=%+v", r2)
+	}
+	if text2 != "items=4" {
+		t.Fatalf("turn2 text=%q", text2)
+	}
+
+	frames := f.snapshot()
+	if len(frames) != 2 {
+		t.Fatalf("帧数=%d, want 2", len(frames))
+	}
+	if frames[1].PreviousResponseID == "" {
+		t.Fatalf("turn2 应带 previous_response_id")
+	}
+	if len(frames[1].Input) != 1 {
+		t.Fatalf("turn2 增量 item 数=%d, want 1", len(frames[1].Input))
+	}
+	// 增量帧里只带新文本, 不带历史图片 (它已在连接上下文里)。
+	var inc struct {
+		Role    string `json:"role"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(frames[1].Input[0], &inc); err != nil || inc.Role != "user" ||
+		len(inc.Content) != 1 || inc.Content[0].Type != "input_text" || inc.Content[0].Text != "再说一句" {
+		t.Fatalf("turn2 增量 item=%s", frames[1].Input[0])
+	}
+	// 图片 item 的翻译结果必须逐字节稳定: 同一份 base64 两次翻译若字节不同,
+	// itemsPrefix 就会失配, 后续每一轮都会退化成全量。
+	again, err := anthropicMessageToResponses(imageMsg("user", "看这张图", "image/png", data))
+	if err != nil || len(again) != 2 {
+		t.Fatalf("重译图片消息: %v, items=%d", err, len(again))
+	}
+	if !bytes.Equal(again[1].Raw, imageItem) {
+		t.Fatalf("图片 item 不稳定:\n第一次=%s\n第二次=%s", imageItem, again[1].Raw)
+	}
+}

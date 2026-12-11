@@ -269,6 +269,19 @@ type Client struct {
 	// 失效是无声的 (请求照常成功, 只是命中率变了), 正是本改动要消灭的那类缺陷。
 	CachePlan *CachePlan `json:"-"`
 
+	// WSPool 是 Responses WebSocket 增量会话的连接池。nil = 用进程级默认池。
+	//
+	// 池必须跨请求存活 —— Console 的 previous_response_id 上下文挂在**同一条
+	// WebSocket 连接**上 (实测换连接即 previous_response_not_found)。所以它不能
+	// 放在每次请求新建的 Client 里, 要由长驻的 Server (llmgw / anthropic-gateway)
+	// 注入, 或用包级默认池。
+	WSPool *ResponsesWSPool
+
+	// WSSessionID 是 WS 增量会话的键 (通常来自入站 X-Claude-Code-Session-Id)。
+	// 空 = 用 BaseURL+Model 派生一个稳定值 (同一进程内同一模型的连续请求
+	// 落在同一会话上, 与 applyOpencodeSessionHeader 的种子策略一致)。
+	WSSessionID string
+
 	// ReasoningPlayback 出站回传上一轮推理所用的 OpenAI 字段名。
 	// "" = 不回传; "reasoning" = messages[].reasoning; "reasoning_content" =
 	// messages[].reasoning_content。**只对 protocol:"openai" 有意义**, anthropic
@@ -342,6 +355,11 @@ func (c *Client) WithModel(model string) *Client {
 		Tag:                   c.Tag + ":" + model,
 		ExtraHeaders:          cloneHeader(c.ExtraHeaders),
 		CachePlan:             c.CachePlan,
+		// WS 增量会话的池与会话键随克隆传播: engine 每轮用 WithModel 造副本,
+		// 不传播的话副本各自落到进程级默认池且丢掉会话键 —— 同一对话的下一轮
+		// 会在另一条连接上带旧 previous_response_id, 稳定 previous_response_not_found。
+		WSPool:      c.WSPool,
+		WSSessionID: c.WSSessionID,
 		// 观测回调随克隆传播: engine 每轮用 WithModel 造临时副本, 不传播的话
 		// 回退观测在真正执行的副本上静默消失 (请求照常成功, 只是没有回退链)。
 		onFallback: c.onFallback,
@@ -388,6 +406,9 @@ func (c *Client) ConfiguredCloneFull(baseURL, apiKey, model string, fallbackMode
 		// 布局应当与主端点一致, 否则同一段 prompt 在两个端点上命中率不同,
 		// 而差异来源是"克隆时漏了一个字段" —— 无从排查。
 		CachePlan: c.CachePlan,
+		// WS 增量会话的池与会话键同样要传播 (理由见 WithModel)。
+		WSPool:      c.WSPool,
+		WSSessionID: c.WSSessionID,
 		// 回退观测同样跨克隆传播 (理由见 WithModel)。
 		onFallback: c.onFallback,
 	}
@@ -1077,13 +1098,20 @@ func (c *Client) isOpenAIResponses() bool {
 	return strings.EqualFold(c.Protocol, ProtocolOpenAIResponses)
 }
 
+// isOpenAIResponsesWS 判断是否走 Responses WebSocket 增量会话。
+func (c *Client) isOpenAIResponsesWS() bool {
+	return strings.EqualFold(c.Protocol, ProtocolOpenAIResponsesWS)
+}
+
 // endpointPath 返回协议对应的消息端点路径
 // (anthropic: /messages, openai: /chat/completions, openai-responses: /responses)。
+// WebSocket 变体的实际连接由 responses_ws.go 另行拼 /responses, 这里只用于
+// 调试记录与日志里展示的"逻辑端点"。
 func (c *Client) endpointPath() string {
 	if c.isOpenAI() {
 		return "/chat/completions"
 	}
-	if c.isOpenAIResponses() {
+	if c.isOpenAIResponses() || c.isOpenAIResponsesWS() {
 		return "/responses"
 	}
 	return "/messages"
@@ -1635,6 +1663,16 @@ func (c *Client) StreamMessage(
 				return
 			}
 		}
+		// WebSocket 增量会话: 与 SSE 路径的差别只在传输层 (见 responses_ws.go)。
+		// 直接在这里分流: 下面的重试/翻译/记账全部围绕 HTTP 响应流构建, 硬塞进
+		// 去只会让两条路径互相牵连。WS 自己实现了"失败回退全量", 不需要 HTTP
+		// 重试循环; 熔断/准入/缓存计划等前置逻辑与 SSE 完全相同, 仍然复用。
+		if c.isOpenAIResponsesWS() {
+			debug = c.newPromptDebugCapture("stream_messages_ws", true)
+			c.streamResponsesWS(ctx, req, eventCh, errCh, guard, &streamRec, &streamErrMsg, &streamRetries)
+			return
+		}
+
 		debug = c.newPromptDebugCapture("stream_messages", true)
 
 		maxRetry := c.maxRetries()
@@ -1942,6 +1980,14 @@ func (c *Client) StreamMessage(
 			} else if respTranslator != nil {
 				evs, oerr := respTranslator.translate([]byte(data))
 				if oerr != nil {
+					// 协议级终止事件 (response.failed / error) 不是"坏帧":
+					// 继续扫下去只会把失败流当正常流读完, 最后报一个空回复。
+					if rse, ok := oerr.(*ResponsesStreamError); ok {
+						streamErrMsg = rse.Error()
+						streamRec.ErrorKind = classifyErrorKind(resp.StatusCode, rse.Error())
+						errCh <- rse
+						return
+					}
 					malformedFrames++
 					continue
 				}
@@ -2298,6 +2344,11 @@ func (c *Client) sendMessageDirect(
 		}
 	}
 	debug = c.newPromptDebugCapture("messages", false)
+
+	// WebSocket 增量会话: 非流式请求在事件流上装配成完整响应 (见 responses_ws.go)。
+	if c.isOpenAIResponsesWS() {
+		return c.sendResponsesWSDirect(ctx, req, guard, guardWaitSec, emit, &debugErr)
+	}
 
 	maxRetry := c.maxRetries()
 
