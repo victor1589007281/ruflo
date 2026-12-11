@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1081,6 +1082,39 @@ func stageConstraints(ctx context.Context, hints agent.NodeExecHints, stage, tea
 		}
 	}
 	return constraints
+}
+
+// warnDeclaredToolsMissing 在阶段白名单里的工具**没有注册进本档位**时留痕。
+//
+// 白名单只与注册表取交集 —— 名单里写了、档位里没有, 那个工具就静默消失。从运行
+// 读数上看, 这与"模型自己没调用"完全一样: 可见工具列表少一项, 日志干净, 产出里
+// 却写着"本环境无 WebSearch 可用"。planning-forge 调研阶段首轮深度 run 就是这样
+// 一次联网调用都没有 —— 白名单声明了 WebSearch/WebFetch, 档位却按角色名落到
+// coding, 而 coding 档不注册联网工具。
+//
+// 判据放在**交集之前**才有意义: 交集之后这些名字已经不存在了, 无从发现。所以
+// 这里读的是阶段声明编译出的 CompiledToolAllow, 对照的正是本次装配出来的注册表。
+func warnDeclaredToolsMissing(stage string, reg *tool.Registry, cs *agent.ConstraintSet) {
+	if reg == nil || cs == nil {
+		return
+	}
+	allow := cs.CompiledToolAllow()
+	if allow == nil { // nil = 没声明白名单, 无从丢
+		return
+	}
+	missing := make([]string, 0, 2)
+	for name := range allow {
+		if _, ok := reg.Get(name); !ok {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	sort.Strings(missing)
+	log.Printf("[Constraint] ⚠️ 阶段 %q (档位 %s) 声明的工具 %s 不在本次注册表里, 已被交集丢弃; "+
+		"模型看不到也调不到它们 —— 检查 StageDef.Tools.Profile 是否覆盖了全部声明",
+		stage, cs.ToolProfile(), strings.Join(missing, ","))
 }
 
 // resolveToolProfile 飞书侧**唯一**的工具档位决策入口。
@@ -2472,6 +2506,9 @@ func (r *sessionAgentRunner) Execute(ctx context.Context, userPrompt string) (st
 	})
 	nestedReg := r.sm.newProfileRegistry(prof, registryOptions{})
 	dropInteractiveOnlyTools(nestedReg)
+	// 交集之前留痕: 白名单里声明了、档位注册表里没有的工具会被静默丢掉
+	// (见 warnDeclaredToolsMissing 的函数头)。
+	warnDeclaredToolsMissing(r.runMeta.Stage, nestedReg, constraints)
 
 	permMode := types.PermissionMode(r.sm.config.PermissionMode)
 	permChecker := permissions.NewChecker(permMode)
@@ -2581,6 +2618,12 @@ func (r *sessionAgentRunner) Execute(ctx context.Context, userPrompt string) (st
 	// 是同一份声明。当前团队角色约束只带档位、不带名单, 因此这一步对现有行为是
 	// no-op, 只把来源链写进 cfg.ConstraintOrigin 供审计。
 	applyConstraints(cfg, constraints)
+	// 阶段声明"必须联网取证"时把闸门接进引擎。团队阶段走的是主循环
+	// (SubmitMessage), 不经过 RunIsolated 的 IsolatedRunOptions, 所以不能只接
+	// 那一条路径 —— 否则声明在 workflow 里写着, 团队执行时静默不生效。
+	if decl := agent.StageDeclFromContext(ctx); decl.RequireWebSearch {
+		cfg.RequireWebSearch = true
+	}
 
 	eng := engine.NewQueryEngine(cfg, apiClient, nestedReg, hookRunner, permChecker, compactor, promptMgr)
 	// 成员 transcript: 目录由 agent.runAgent 写进 ctx (团队目录下的 members/),

@@ -199,6 +199,9 @@ var (
 	flagComplexityMode   string // --complexity-mode heuristic|llm|hybrid
 	flagAllowedTools     string // --allowed-tools t1,t2 (whitelist; non-empty = only these)
 	flagNoPlanNext       bool   // --no-plan-next (显式不暴露决策图入口; EDG 开启时默认暴露)
+	flagEDGRole          string // --edg-role 审计凭据的归因名 (无 --agent 时使用; 如 test/cli)
+	flagEDGWorkflow      string // --edg-workflow 审计凭据的工作流归因名 (固定功能的产品名)
+	flagEDGTeam          string // --edg-team 审计凭据的 team 归因名 (只进审计, 不改池身份)
 	flagOutputFormat     string // --output-format text|json
 	flagEventFormat      string // --event-format text|ndjson (ndjson: stdout 只出 NDJSON 运行事件行, 见 run_events.go)
 	flagRunID            string // --run-id <id> 调用方传入的 run 身份 (缺省内部发号 run-<sid>-<n>)
@@ -343,6 +346,9 @@ func main() {
 	rootCmd.PersistentFlags().StringVar(&flagComplexityMode, "complexity-mode", "", "复杂度判定模式: heuristic|llm|hybrid (空=读配置, 默认 heuristic)")
 	rootCmd.PersistentFlags().StringVar(&flagAllowedTools, "allowed-tools", "", "工具白名单 (逗号分隔); 非空时仅这些工具可见且可执行, 其余硬拒 (用于受限托管 agent)。EDG 开启时 plan_next 默认不受此名单限制 (图内每个动作仍逐个校验); 要连入口一起关, 用 --no-plan-next")
 	rootCmd.PersistentFlags().BoolVar(&flagNoPlanNext, "no-plan-next", false, "不向模型暴露 plan_next (即使 EDG 已开启); 仅用于明确不允许交图的会话。注意: --allowed-tools 里不写 plan_next 已不再等于关闭入口")
+	rootCmd.PersistentFlags().StringVar(&flagEDGRole, "edg-role", "", "EDG 审计凭据的归因名 (无 --agent 时使用)。固定功能应传产品名; 临时验证/测试传 test; 不传则依次回落到 CLAUDE_GO_EDG_ROLE / CLAUDE_GO_PROCESS / cli")
+	rootCmd.PersistentFlags().StringVar(&flagEDGWorkflow, "edg-workflow", "", "EDG 审计凭据的工作流归因名 (如 webapp-chat / deck-ticket); 只影响审计与指标标签")
+	rootCmd.PersistentFlags().StringVar(&flagEDGTeam, "edg-team", "", "EDG 审计凭据的 team 归因名; 只写审计, 不参与池身份 (不改变 pool_search 结果)")
 	rootCmd.PersistentFlags().StringVar(&flagOutputFormat, "output-format", "text", "输出格式: text (默认) | json (final/is_error/error_kind/session_id 顶层 envelope, 供程序化调用; token 用量见 metrics JSONL)")
 	rootCmd.PersistentFlags().StringVar(&flagEventFormat, "event-format", "text", "运行事件输出格式: text (默认, 原行为) | ndjson (stdout 只出一行一个 JSON 的运行事件 started/session/heartbeat/progress/result, 启动横幅与普通日志改走 stderr; result 事件取代 --output-format json 的 envelope)")
 	rootCmd.PersistentFlags().StringVar(&flagRunID, "run-id", "", "本次 run 的身份 ID, 原样写进每条 NDJSON 事件的 run_id 字段 (缺省内部生成 run-<sid>-<n>, 无会话 store 时 run-anon-<unixnano>)")
@@ -4388,8 +4394,11 @@ func buildEngine() (*engine.QueryEngine, error) {
 		Debug:            flagDebug,
 		AllowedTools:     effectiveAllowedTools(flagAllowedTools, jsonCfg),
 		DisablePlanNext:  flagNoPlanNext,
-		SessionID:        "_global", // EnterPlanMode/ExitPlanMode 写全局会话 plan flag
-		Role:             flagAgent, // --agent: 决策图按角色灰度时用得上
+		SessionID:        "_global",   // EnterPlanMode/ExitPlanMode 写全局会话 plan flag
+		Role:             flagAgent,   // --agent: 决策图按角色灰度时用得上
+		EDGRole:          flagEDGRole, // 仅审计归因: 无 --agent 的固定/临时入口也要有名字
+		EDGTeam:          flagEDGTeam,
+		Workflow:         flagEDGWorkflow, // 仅审计与指标标签 (团队 run 会另行覆盖)
 		// 单一 plan 状态源: AutoModeHook 自动开启 / 模型工具共用同一 flag。
 		DynamicPlanCheck: builtin.NewPlanModeChecker("_global"),
 		PlanModeSetter:   func(on bool) { builtin.SetPlanModeForSession("_global", on) },
@@ -5684,6 +5693,16 @@ func (r *cliAgentRunner) stageDeclSkillListing() string {
 	return reg.FormatShortListingForNames(r.stageDecl.Skills)
 }
 
+// isolatedPositiveEnv 读取规划调用方显式下发的正整数；缺失/非法/负数都回到
+// 原客户端默认值。上限 int32 同时避免毫秒转换成 time.Duration 时溢出。
+func isolatedPositiveEnv(name string) int {
+	n, err := strconv.ParseInt(strings.TrimSpace(os.Getenv(name)), 10, 32)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return int(n)
+}
+
 // Execute 以某个 stage/角色的身份跑一次隔离的 agent 执行, 返回最终文本。
 //
 // 走 engine.RunIsolated 的完整工具循环 (支持原生 tool_use 与 XML/[TOOL_CALL] 回退),
@@ -5791,12 +5810,17 @@ func (r *cliAgentRunner) Execute(ctx context.Context, userPrompt string) (string
 		MaxTurns:             maxTurns,
 		MaxTokens:            maxTokens,
 		Client:               client,
+		Stream:               os.Getenv("CLAUDE_GO_ISOLATED_STREAM") == "1",
+		RequestTimeout:       time.Duration(isolatedPositiveEnv("CLAUDE_GO_LLM_REQUEST_TIMEOUT_MS")) * time.Millisecond,
+		MaxAttempts:          isolatedPositiveEnv("CLAUDE_GO_LLM_MAX_ATTEMPTS"),
+		RequestMetrics:       os.Getenv("CLAUDE_GO_LLM_METRICS_JSON") == "1",
 		DisableTools:         disableTools,
 		FinalizeTurns:        r.finalizeTurns,
 		FinalizeInstruction:  r.finalizeInstruction,
 		MergeBashTargets:     r.mergeBashTargets,
 		RestrictWritesToCwd:  r.restrictWritesToCwd,
 		CitationGate:         r.citationGate,
+		RequireWebSearch:     r.stageDecl.RequireWebSearch,
 		FinalResponse:        finalResponse,
 		NormalizeEvidence:    r.normalizeEvidence,
 		Stage:                r.stage, // H3-2 中间态身份; 空 = 身份退化为 Role+Cwd

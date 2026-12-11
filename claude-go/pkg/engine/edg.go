@@ -80,6 +80,37 @@ func (e *QueryEngine) edgCwd() string {
 	return wd
 }
 
+// edgProtocolPrompt 是 plan_next 的**行为协议**，在 EDG 生效时追加进 system prompt。
+//
+// 为什么必须有这一段: 只把 plan_next 放进 tools 列表，模型几乎不会主动选它
+// （2026-12-10 实测: 请求体里已有 68 个工具、plan_next 在列，但所有生产 run 的
+// 审计里没有一次 submitted）。原因是工具描述为了防滥用写满了"什么时候不要交图"，
+// 而 system prompt 里没有任何一处告诉模型"什么时候值得交图"。工具描述负责边界，
+// 这一段负责建立习惯；两者缺一，plan_next 就只是一个可见但不会被选中的工具。
+func edgProtocolPrompt() string {
+	return `## 决策图 plan_next（本会话已启用确定性执行）
+在一次回复里提交一张 plan_next 图，引擎会按「前驱成功 + 守卫为真」替你推进后续步骤，
+省掉中间每一轮的模型往返；失败时它会告诉你哪些节点已完成、哪些没执行。
+
+值得交图（2 步以上、参数现在就能写死、分支只依赖退出码或输出文本）：
+- 清点目录 → 读关键文件 → 写结论
+- git status → git diff → 写变更说明
+- 看版本/环境 → 读配置 → 写报告
+
+图内中间节点必须是**只读命令**（ls/cat/grep/find/head/tail/wc/stat/git status|log|diff|show 等，
+可用管道）；构建/测试/安装这类会写盘的命令不能进图，逐步直接调用。终点最多一个 Write/StrReplace。
+
+不要交图：下一步参数要读上一步输出；只有一步；彼此独立的只读调用（直接并行 tool_use）。
+
+最小形状（a 先跑，a 返回 0 才跑 b）：
+{"nodes":[
+ {"id":"a","action":"Bash","literal_args":{"command":"git status --short"}},
+ {"id":"b","action":"Bash","literal_args":{"command":"git diff"},"predecessors":["a"],"guards":[{"type":"return_code","node":"a","equals":0}]}
+]}
+约束：≤8 节点、恰好一个根、至多一个写节点且必须是终点；literal_args 必须是字面量。
+首节点可以与 plan_next 同批发出，省一次往返。`
+}
+
 // planNextExposed 报告本次 run 的 plan_next 是否暴露给模型并被引擎接管。
 //
 // EDG 开启时**默认暴露**, 即使 Config.AllowedTools 是显式白名单且不含
@@ -149,11 +180,53 @@ func edgRunID(ctx context.Context, st *edg.RunState) string {
 	return ""
 }
 
+// auditRole 只用于审计凭据上的归因标签，不参与角色灰度/工具面判定。
+//
+// 优先级: --agent (Config.Role) > --edg-role (Config.EDGRole) >
+// CLAUDE_GO_EDG_ROLE > CLAUDE_GO_PROCESS > "cli"。
+//
+// 为什么要兜底: 交互式 run 没有 --agent，旧行为让 role 留空，事后只能看到一堆
+// 无主记录（分不清是哪个固定功能还是临时测试）。兜底值让每条凭据至少能归到
+// "cli / eval / test" 三类入口；固定功能继续用 --agent 给出产品名。
+func (e *QueryEngine) auditRole() string {
+	if e == nil || e.Config == nil {
+		return "cli"
+	}
+	if r := strings.TrimSpace(e.Config.Role); r != "" {
+		return r
+	}
+	if r := strings.TrimSpace(e.Config.EDGRole); r != "" {
+		return r
+	}
+	if r := strings.TrimSpace(os.Getenv("CLAUDE_GO_EDG_ROLE")); r != "" {
+		return r
+	}
+	if r := strings.TrimSpace(os.Getenv("CLAUDE_GO_PROCESS")); r != "" {
+		return r
+	}
+	return "cli"
+}
+
+// auditTeam 与 auditWorkflow 只用于审计归因。
+//
+// 为什么不能直接写 Config.Team: Team 同时是池个性化身份（pool_search/pool_load
+// 按它取经验），给一个固定入口随手填 Team 会改变检索行为。所以要一个只进审计的
+// 覆盖字段；Workflow 只作为 LLM 指标标签使用，直接复用 Config.Workflow 即可。
+func (e *QueryEngine) auditTeam() string {
+	if e == nil || e.Config == nil {
+		return ""
+	}
+	if t := strings.TrimSpace(e.Config.EDGTeam); t != "" {
+		return t
+	}
+	return e.Config.Team
+}
+
 func (e *QueryEngine) edgLifecycle(ctx context.Context, st *edg.RunState, event, reason, detail string) edg.Certificate {
 	ids := trace.From(ctx)
 	cert := edg.Certificate{
 		Event: event, RunID: edgRunID(ctx, st), SessionID: e.sessionFrom(ctx),
-		Role: e.Config.Role, Team: e.Config.Team, Workflow: e.Config.Workflow,
+		Role: e.auditRole(), Team: e.auditTeam(), Workflow: e.Config.Workflow,
 		TraceNodeID: ids.NodeID, TurnID: ids.TurnID, CallID: ids.CallID,
 		Reason: reason, Detail: detail,
 	}

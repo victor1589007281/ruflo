@@ -28,7 +28,8 @@ func (t *PlanNextTool) Name() string { return PlanNextToolName }
 // Description 说明图的形态与硬约束。文案刻意短: 约束在 validate 里强制执行,
 // 描述只负责让模型知道"什么时候值得交图、字段长什么样"。
 func (t *PlanNextTool) Description() string {
-	return `提交一张有界可执行决策图。适用于你已经能确定后续若干步的参数、且这些步骤只读或最多一次结构化写入的场景。
+	return `提交一张有界可执行决策图, 把参数已完全确定的连续步骤交给引擎推进, 省掉中间每一轮的模型往返。
+适用于你已经能确定后续若干步的参数、且这些步骤只读或最多一次结构化写入的场景。典型: 清点目录→读关键文件→写结论; git status→git diff→写说明。中间节点必须是只读命令(构建/测试/安装这类会写盘的动作不能进图)。
 
 每个节点是 {id, action, literal_args, predecessors, guards}:
 - action: 工具名。只允许当前只读工具 (Bash/Read/Glob/Grep 等) 与最多一个终止写 (Write/StrReplace)。

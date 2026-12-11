@@ -1,36 +1,109 @@
 package agent
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
 
-func TestTruncateMiddleRunes(t *testing.T) {
-	short := "短目标"
-	if got, ok := truncateMiddleRunes(short, 100); ok || got != short {
-		t.Fatalf("short string changed: %q ok=%v", got, ok)
+// TestBudgetObjectiveKeepsConstraints: 中段的硬性约束必须原样保留。
+// 旧的"截中间"实现丢掉的正是这一段，而它是召回判断最该看的依据。
+func TestBudgetObjectiveKeepsConstraints(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("任务：为 PXC 写一份高可用架构说明页。\n")
+	for i := 0; i < 120; i++ {
+		fmt.Fprintf(&b, "背景第 %d 段：Galera 多主复制与 HAProxy 健康检查的细节说明。\n", i)
+	}
+	constraints := []string{
+		"约束1 禁止引用任何外部 CDN。",
+		"约束2 至少 4 张图，每张图标注数据来源。",
+		"约束3 必须包含仲裁与故障切换一节。",
+		"约束4 页脚必须写版本号 v3。",
+		"约束5 不得下载字体，只用系统字体栈。",
+		"约束6 不允许出现模糊表述。",
+		"约束7 打印时隐藏侧边栏。",
+		"约束8 交付前自查外部链接数为 0。",
+	}
+	for _, c := range constraints {
+		b.WriteString(c + "\n")
+	}
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&b, "补充第 %d 段：跨机架部署与 gcache 的细节。\n", i)
+	}
+	objective := b.String()
+	if len([]rune(objective)) <= recallObjectiveRuneBudget {
+		t.Fatalf("test objective too short: %d runes", len([]rune(objective)))
 	}
 
-	// 头部 A、尾部 B，截断后头尾都要保住，总长不超过预算。
-	long := strings.Repeat("A", 4000) + strings.Repeat("B", 4000)
-	got, ok := truncateMiddleRunes(long, 1000)
-	if !ok {
-		t.Fatal("long string should be truncated")
+	out, truncated, total, kept := budgetObjective(objective, recallObjectiveRuneBudget)
+	if !truncated {
+		t.Fatal("expected truncation")
 	}
-	if n := len([]rune(got)); n > 1000 {
-		t.Errorf("truncated runes=%d, want <=1000", n)
+	if total != len(constraints) || kept != len(constraints) {
+		t.Fatalf("constraints total/kept = %d/%d, want %d/%d", total, kept, len(constraints), len(constraints))
 	}
-	if !strings.HasPrefix(got, "A") || !strings.HasSuffix(got, "B") {
-		t.Errorf("head/tail not preserved: head=%q tail=%q", got[:5], got[len(got)-5:])
+	if n := len([]rune(out)); n > recallObjectiveRuneBudget {
+		t.Fatalf("budget exceeded: %d runes", n)
 	}
-	if !strings.Contains(got, "truncated") {
-		t.Errorf("missing truncation marker: %q", got[maxInt(0, len(got)-60):])
+	for _, c := range constraints {
+		if !strings.Contains(out, c) {
+			t.Fatalf("constraint dropped: %q", c)
+		}
 	}
 }
 
-func maxInt(a, b int) int {
-	if a > b {
-		return a
+// TestBudgetObjectiveSkipsBackground: 背景行只保留头尾，中段以省略标记代替。
+func TestBudgetObjectiveSkipsBackground(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("任务头部：整理模块清单。\n")
+	for i := 0; i < 400; i++ {
+		fmt.Fprintf(&b, "背景行 %d：这是一段普通说明文字，用来占满预算。\n", i)
 	}
-	return b
+	b.WriteString("约束：必须输出 markdown 表格。\n")
+	objective := b.String()
+
+	out, truncated, total, kept := budgetObjective(objective, recallObjectiveRuneBudget)
+	if !truncated {
+		t.Fatal("expected truncation")
+	}
+	if kept != total {
+		t.Fatalf("constraints total/kept = %d/%d; every middle constraint must fit", total, kept)
+	}
+	if !strings.Contains(out, "…[省略 ") {
+		t.Fatal("missing omission marker")
+	}
+	if !strings.Contains(out, "任务头部") || !strings.Contains(out, "必须输出 markdown 表格") {
+		t.Fatal("head or constraint missing")
+	}
+}
+
+// TestBudgetObjectiveConstraintOverflow: 约束行本身装不下时如实报告 kept < total，
+// 调用方据此跳过决策，而不是拿一份缺约束的输入硬判。
+func TestBudgetObjectiveConstraintOverflow(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("任务：数据迁移。\n")
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&b, "约束%d：必须遵守第 %d 条迁移规则，禁止跳过校验步骤，不得在业务高峰执行。\n", i, i)
+	}
+	objective := b.String()
+
+	_, truncated, total, kept := budgetObjective(objective, 1000)
+	if !truncated {
+		t.Fatal("expected truncation")
+	}
+	if kept >= total {
+		t.Fatalf("kept = %d, total = %d; want overflow", kept, total)
+	}
+	if kept == 0 {
+		t.Fatalf("kept = 0; head/tail should still leave room for at least one constraint")
+	}
+}
+
+// TestBudgetObjectiveShortUnchanged: 预算内原样返回，不插标记。
+func TestBudgetObjectiveShortUnchanged(t *testing.T) {
+	in := "任务：读一下 README。\n约束：只输出摘要。"
+	out, truncated, total, kept := budgetObjective(in, recallObjectiveRuneBudget)
+	if truncated || out != in || total != 0 || kept != 0 {
+		t.Fatalf("short objective changed: %q truncated=%v total=%d kept=%d", out, truncated, total, kept)
+	}
 }

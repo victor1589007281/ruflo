@@ -823,8 +823,17 @@ func NewBot(config *BotConfig) (*Bot, error) {
 		}
 		browserClient := browser.NewClient(browserCfg)
 		bot.wikiEngine.SetBrowser(&wikiBrowserAdapter{client: browserClient})
-		// 注入浏览器搜索适配器，让 WebSearchTool 能发起真实搜索
-		if browserClient.Available() {
+		// 注入浏览器搜索适配器，让 WebSearchTool 能发起真实搜索。
+		//
+		// ★ 只在**没有**进程级检索数据面时才回退到浏览器: browserSearchAdapter 只
+		// 实现旧 WebSearcher 的 Search(query), 不支持 limit/freshness/域名过滤;
+		// 一旦注入, NewWebSearchTool 就不会再用 DefaultDataStack, 带任何高级参数
+		// 的 WebSearch 都会直接报 "legacy searcher does not support advanced
+		// search parameters"。serve 默认强制开启 wiki, 宿主又通常装了 Chrome,
+		// 所以这条分支会在"能搜"的机器上反而把多源数据面顶掉 —— 本机 planning-forge
+		// 调研阶段零结果就是这个原因。数据面不可用 (CLAUDE_GO_DATA_DISABLED=1 或
+		// 出口配置非法) 时才保留浏览器兜底。
+		if browserClient.Available() && builtin.DefaultDataStack() == nil {
 			bot.sessions.SetSearcher(&browserSearchAdapter{client: browserClient})
 		}
 

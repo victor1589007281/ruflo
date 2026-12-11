@@ -757,6 +757,18 @@ func diagnoseJev(out *JevStatsResponse, now time.Time) []JevFinding {
 			"检查对应 Deployment 的 CLAUDE_GO_DECISION_URL；Pod 内 127.0.0.1 不是宿主。",
 			&JevFilter{Reason: "connection_refused", OnlyFailures: true})
 	}
+	if n := w7.Taxonomy["objective_over_budget"]; n > 0 {
+		add("info", "objective_over_budget", "长目标主动跳过 Jev 精判",
+			fmt.Sprintf("近 7 天 %d 条 recall 的 objective 在压缩后仍丢掉八成以上内容，已直接走 BM25。", n),
+			"这是有意的 fail-open：snap:2b 只有 8192 上下文，压缩到 5k 后判断质量不如 BM25。长目标现在按「头部 + 约束行 + 尾部」抽取；仍触发说明没有可抽取的约束行。",
+			&JevFilter{Reason: "objective_over_budget", OnlyFailures: true})
+	}
+	if n := w7.Taxonomy["objective_constraints_over_budget"]; n > 0 {
+		add("info", "objective_constraints_over_budget", "约束行装不下，跳过 Jev 精判",
+			fmt.Sprintf("近 7 天 %d 条 recall 的硬性约束行在 5k 预算内放不下，已直接走 BM25。", n),
+			"缺约束的判断比 BM25 更差，所以不硬判。若这类占比升高，说明任务描述里的约束清单本身超过了决策模型预算，应换更大上下文的决策模型。",
+			&JevFilter{Reason: "objective_constraints_over_budget", OnlyFailures: true})
+	}
 	if n := w7.Taxonomy["context_overflow"]; n > 0 {
 		add("warn", "context_overflow", "近 7 天出现 prompt 超上下文",
 			fmt.Sprintf("近 7 天上下文溢出 %d 条。", n),

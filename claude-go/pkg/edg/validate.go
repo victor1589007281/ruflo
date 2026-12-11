@@ -136,7 +136,9 @@ func ValidateWithPolicy(g *Graph, reg *tool.Registry, cwd string, allowed func(s
 			continue
 		}
 		if !t.IsReadOnly(n.LiteralArgs) {
-			return fmt.Errorf("节点 %s 的工具 %q 在当前参数下不是只读的, 不能进入决策图", n.ID, n.Action)
+			return fmt.Errorf("节点 %s 的工具 %q 在当前参数下不是只读的, 不能进入决策图。"+
+				"图内中间节点只能用只读命令 (ls/cat/grep/find/head/tail/wc/stat/git status|log|diff|show 等, 可用管道); "+
+				"构建/测试/安装这类会写盘的命令请逐步直接调用, 不要放进图里", n.ID, n.Action)
 		}
 	}
 

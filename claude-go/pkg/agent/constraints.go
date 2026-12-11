@@ -1072,11 +1072,15 @@ type StageDecl struct {
 	// 与 Model 同通道下发，保证显式模型不会让角色输出预算静默退回模型默认值。
 	MaxTurns  int
 	MaxTokens int
+	// RequireWebSearch 本阶段必须真实调用过 WebSearch/WebFetch 才允许收口。
+	// 由引擎在收口点强制一次（见 engine.Config.RequireWebSearch）。
+	RequireWebSearch bool
 }
 
 // Declares 所有声明均为零值时返回 false。
 func (d StageDecl) Declares() bool {
-	return strings.TrimSpace(d.Model) != "" || len(d.Hooks) > 0 || len(d.Skills) > 0 || d.MaxTurns > 0 || d.MaxTokens > 0
+	return strings.TrimSpace(d.Model) != "" || len(d.Hooks) > 0 || len(d.Skills) > 0 ||
+		d.MaxTurns > 0 || d.MaxTokens > 0 || d.RequireWebSearch
 }
 
 type stageDeclKey struct{}

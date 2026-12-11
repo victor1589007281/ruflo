@@ -325,6 +325,25 @@ type Config struct {
 	MetricsPurpose string // 额外维度: chatID / team / stage / compact 等
 	Workflow       string // Agent Team 工作流名
 	Role           string // Agent 角色名
+
+	// RequireWebSearch 为 true 时, 模型第一次想结束而本 run 还没有任何
+	// WebSearch/WebFetch 调用, 引擎会注入一条"必须先联网取证"的续跑消息。
+	//
+	// 为什么必须在执行层做: 调研阶段的提示词已经写了"使用 WebSearch/WebFetch",
+	// 实测模型可以一次都不调用, 然后在产出里声称"本次运行无 WebSearch 可用" ——
+	// 提示词无法让"根本没有尝试"与"尝试后失败"区分开。这里强制一次真实调用:
+	// 调用成功就拿到外部证据, 调用失败则模型看到真实错误并可写进 warnings。
+	//
+	// 只强制一次 (webSearchGateUsed)。网络确实不可用时, 第二次直接放行, 让阶段
+	// 以"已尝试并失败"的形态交付, 而不是把整份方案卡死。
+	RequireWebSearch bool
+	// EDGRole 是审计凭据的归因名，仅在 Role 为空时使用 (--edg-role)。
+	// 与 Role 分开: Role 会影响 EDG 角色灰度、工具面与池身份，ad-hoc 运行不该
+	// 为了打标签而伪装成某个业务角色；这里只解决"记录没有主"的问题。
+	EDGRole string
+	// EDGTeam 仅用于 EDG 审计凭据的 team 归因，不参与池身份 (Config.Team 会改变
+	// pool_search/pool_load 的检索范围，不能为了让面板好看去动它)。
+	EDGTeam string
 	// EDG 可执行决策图 (Executable Decision Graph) 开关与角色范围。
 	// 零值 = 关闭; 运行期热改走 QueryEngine.SetEDGConfig。
 	EDG edg.Config
@@ -1562,6 +1581,12 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 	turnCount := 0
 	// toolCallsUsed 是本 run 已**执行**的工具调用数（Moqi R-H10 的工具预算口径）。
 	toolCallsUsed := 0
+	// webToolCalls 本 run 已交给执行面的联网工具调用数 (WebSearch/WebFetch)。
+	// 与 toolCallsUsed 同一位置累加: 只数**通过预算与白名单闸、真的会执行**的块,
+	// 否则"被拒的调用"也能满足 RequireWebSearch, 闸门就形同虚设。
+	webToolCalls := 0
+	// webSearchGateUsed 强制联网闸只触发一次 (见 Config.RequireWebSearch)。
+	webSearchGateUsed := false
 	// edgState 是本次 run 的决策图状态; nil = 没有活跃的图。图只活在一次 run 内。
 	var edgState *edg.RunState
 	planSubmissions := 0
@@ -1804,6 +1829,11 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		// 集成 G1 PromptCache: 稳定前缀 + 动态后缀 分层, 追踪本地 cache 命中率。
 		// ============================================================
 		systemPrompt := e.PromptMgr.BuildEffectiveSystemPrompt(e.Tools)
+		// plan_next 的广告面在工具表里，使用习惯只能靠系统提示建立。放在 base 之后、
+		// 任务指令之前: 它对同一个 EDG 配置逐字节稳定，不会破坏前缀缓存。
+		if planNextOK {
+			systemPrompt = append(systemPrompt, edgProtocolPrompt())
+		}
 
 		// 稳定/可变分层: 任务指令排在 hook 追加块**之前**。
 		//
@@ -2545,6 +2575,19 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 					continue
 				}
 			}
+			// 强制联网闸: 阶段声明了需要联网取证, 但整个 run 一次 WebSearch/
+			// WebFetch 都没有真正执行。提示词约束不到"根本没尝试", 这里把
+			// 第一次收口挡回去, 要求实际调用; 只挡一次, 避免网络确实不可用时
+			// 把阶段卡死 (第二次带着真实错误照常交付)。
+			if e.Config.RequireWebSearch && webToolCalls == 0 && !webSearchGateUsed {
+				webSearchGateUsed = true
+				notice := requireWebSearchNotice()
+				ch <- notice
+				messages = append(messages, notice)
+				logging.For("engine").Warn("阶段要求联网取证但本 run 尚无 WebSearch/WebFetch 调用, 已注入一次强制检索提示",
+					"workflow", e.Config.Workflow, "role", e.Config.Role, "turn", turnCount)
+				continue
+			}
 			if e.HookRunner != nil {
 				e.HookRunner.ExecutePostTurnHooks(messages, turnCount)
 			}
@@ -2785,6 +2828,13 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			}
 		}
 		toolCallsUsed += len(toolUseBlocks)
+		// 联网调用计数: 只认真的会进执行面的块 (上一段刚过完预算闸)。
+		for _, blk := range toolUseBlocks {
+			switch blk.Name {
+			case builtin.WebSearchToolName, builtin.WebFetchToolName:
+				webToolCalls++
+			}
+		}
 
 		// ============ EDG: 把模型的真实批次与图节点对齐 ============
 		// 恰好一个可执行节点、且模型的这个批次 (action + 字面参数) 与它一致时,

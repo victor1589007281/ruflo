@@ -26,6 +26,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -175,11 +176,34 @@ func (ee *EvolutionEngine) jevRefineRecall(
 	}
 	client := &decision.Client{BaseURL: cfg.DecisionURL, Timeout: timeout, MaxRetries: -1}
 	// 预算保护：snap:2b 只有 8192 上下文，超长 objective 会直接 422（实测 13158
-	// tokens）。截断保留头尾——头部是任务、尾部常是约束/产物要求，中间丢的是
-	// 可牺牲的细节。截断事实写进流水，面板能看到而不是静默发生。
-	budgeted, truncated := truncateMiddleRunes(objective, recallObjectiveRuneBudget)
-	rec.Extra["objective_chars"] = len([]rune(objective))
+	// tokens）。压缩方式刻意**不调生成模型**：
+	//
+	// 2026-12-10 实测 LFM3-1.7B 与 MiniCPM5-2B 做"压缩成长任务描述"都不可靠 ——
+	// 4.6k 字符输入下两者都丢掉了硬性约束（不得用 CDN / 单文件 HTML / 打印样式），
+	// 并且凭空补日期与"数据来源"；LFM 开 thinking 时 message.content 为空，
+	// 关 thinking 时在 500 token 预算内把预算烧在自我怀疑上。压缩要保真的恰恰是
+	// 约束行，而这两条失败模式正好把约束丢掉，所以走确定性抽取：
+	// 头部（任务）+ 全文约束行 + 尾部（验收/产物）。
+	budgeted, truncated, constraintLines, keptConstraints := budgetObjective(objective, recallObjectiveRuneBudget)
+	objectiveRunes := len([]rune(objective))
+	rec.Extra["objective_chars"] = objectiveRunes
 	rec.Extra["objective_truncated"] = truncated
+	rec.Extra["objective_constraint_lines"] = constraintLines
+	rec.Extra["objective_constraints_kept"] = keptConstraints
+	// 约束行装不下就不要勉强判断：Jev 只看到任务与背景时挑出的经验不如 BM25 基线。
+	if truncated && constraintLines > 0 && keptConstraints < constraintLines && constraintLines-keptConstraints > maxInt(2, constraintLines/5) {
+		rec.FellBack = true
+		rec.Extra["reason"] = "objective_constraints_over_budget"
+		return nil, false
+	}
+	// 没有约束行可保时退回旧判据：丢掉超过 80% 直接按 BM25 回退。planning-auditor
+	// 这类角色的 objective 中位数就有 ~11.5k runes，塞进 5k 预算后 Jev 只看到
+	// 40% 的文本，挑出来的经验相关性反而不如 BM25 基线。面板能区分"没判"与"判错"。
+	if truncated && constraintLines == 0 && objectiveRunes > 0 && float64(objectiveRunes-recallObjectiveRuneBudget)/float64(objectiveRunes) >= 0.8 {
+		rec.FellBack = true
+		rec.Extra["reason"] = "objective_over_budget"
+		return nil, false
+	}
 	state := fmt.Sprintf("任务目标: %s\n角色: %s", budgeted, role)
 	qs := []decision.Question{{
 		ID:           "recall_experience",
@@ -238,6 +262,98 @@ func (ee *EvolutionEngine) jevRefineRecall(
 		return nil, false
 	}
 	return picked, true
+}
+
+// recallConstraintLineRe 匹配"硬性要求"行。
+//
+// 宁可多留：多留一行只占预算，少留一条约束会让 Jev 的判断依据失真。因此这里
+// 是宽口径词表（中英混排），而不是精确的语法识别。
+var recallConstraintLineRe = regexp.MustCompile(`(?i)(必须|禁止|不得|不允许|不要|务必|至少|最多|不超过|只能|仅限|要求|约束|验收|产物|交付|输出格式|格式要求|must|never|only|required|constraint|do not|don't)`)
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// budgetObjective 在 rune 预算内挑选 objective 里最有判别力的片段：
+// 头部（任务本体）→ 全文约束行 → 尾部（常见验收/产物要求）。
+//
+// 返回值：压缩后的文本、是否发生压缩、中段约束行总数、真正保留的约束行数。
+// 只统计**中段**约束行：头尾本来就会原样保留，把它们算进 kept 会让"约束是否
+// 丢失"永远看不出问题。
+//
+// 为什么不是"截中间"：截断丢的正好是中段的约束清单，而约束是召回判断最该看
+// 的部分。生成式摘要也不行（见 jevRefineRecall 里的实测），所以这里只做抽取，
+// 不做改写——抽取不会引入原文没有的事实。
+func budgetObjective(objective string, max int) (string, bool, int, int) {
+	if max <= 0 {
+		return objective, false, 0, 0
+	}
+	if len([]rune(objective)) <= max {
+		return objective, false, 0, 0
+	}
+	// 预算分配：头 35% / 约束 45% / 尾 20%，另留 80 rune 给省略标记。
+	headBudget := max * 35 / 100
+	tailBudget := max * 20 / 100
+	consBudget := max - headBudget - tailBudget - 80
+
+	// 头尾用 rune 切片而不是整行: 真实 objective 里经常有"一行就是 1 万字"的
+	// 粘贴块, 按整行取舍会让头或尾直接为空。切片后尽量对齐到换行处。
+	r := []rune(objective)
+	headText := string(r[:headBudget])
+	if i := strings.LastIndex(headText, "\n"); i > 0 {
+		headText = headText[:i]
+	}
+	headText = strings.TrimRight(headText, " \t\n")
+	tailText := string(r[len(r)-tailBudget:])
+	if i := strings.Index(tailText, "\n"); i >= 0 && i < len(tailText)-1 {
+		tailText = tailText[i+1:]
+	}
+	tailText = strings.TrimLeft(tailText, " \t\n")
+
+	headLen := len([]rune(headText))
+	tailLen := len([]rune(tailText))
+	middle := ""
+	if len(r)-tailLen > headLen {
+		middle = string(r[headLen : len(r)-tailLen])
+	}
+	middleLines := strings.Split(middle, "\n")
+
+	var cons []string
+	totalCons, keptCons, usedCons := 0, 0, 0
+	if consBudget > 0 {
+		for _, ln := range middleLines {
+			if !recallConstraintLineRe.MatchString(ln) {
+				continue
+			}
+			totalCons++
+			n := len([]rune(ln)) + 1
+			if usedCons+n <= consBudget {
+				cons = append(cons, strings.TrimSpace(ln))
+				usedCons += n
+				keptCons++
+			}
+		}
+	}
+
+	var sb strings.Builder
+	sb.WriteString(headText)
+	if len(cons) > 0 {
+		sb.WriteString("\n…[约束摘录]…\n")
+		sb.WriteString(strings.Join(cons, "\n"))
+	}
+	if omitted := len(middleLines) - keptCons; omitted > 0 {
+		fmt.Fprintf(&sb, "\n…[省略 %d 行背景]…\n", omitted)
+	}
+	sb.WriteString(tailText)
+
+	out := sb.String()
+	if or := []rune(out); len(or) > max {
+		out = string(or[:max])
+	}
+	return out, true, totalCons, keptCons
 }
 
 // truncateMiddleRunes 把超长字符串截到 max 个 rune（含省略标记），保留头 60% /

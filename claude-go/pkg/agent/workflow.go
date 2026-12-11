@@ -166,6 +166,7 @@ var workflowRegistry = map[string]func() *WorkflowDef{
 	"game":                         gameCompositeWorkflow,
 	"code-review":                  codeReviewWorkflow,
 	"planning-audit":               planningAuditWorkflow,
+	"planning-forge":               planningForgeWorkflow,
 	"testing":                      testingWorkflow,
 	"creative-v2":                  creativeV2Workflow,
 	"trading-v2":                   tradingV2Workflow,
@@ -551,6 +552,15 @@ type StageDef struct {
 	// 下都是"未声明"; 真正需要区分的是 Allow 那一栏的 nil 与 &[] —— 见 StageTools 的注释。
 	Tools *StageTools `json:"tools,omitempty"`
 
+	// RequireWebSearch 强制本阶段至少真实调用一次 WebSearch/WebFetch 后才允许收口。
+	//
+	// 为什么是声明而不是写死在提示词里: 提示词已经写了"使用 WebSearch/WebFetch"，
+	// 实测模型可以零调用收口并声称"本次运行无 WebSearch 可用"——提示词区分不了
+	// "没试"与"试了失败"。引擎看到这条声明后会把第一次收口挡回去一次；模型要么
+	// 拿到证据，要么拿到真实错误并写进 warnings。只挡一次，网络确实不可用时仍能
+	// 以"已尝试并失败"的形态交付。
+	RequireWebSearch bool `json:"requireWebSearch,omitempty"`
+
 	// ---------------------------------------------------------------------------
 	// 图能力声明 (21.8.12 P4 / X1 的 9 字段)
 	// ---------------------------------------------------------------------------
@@ -701,6 +711,8 @@ func (we *WorkflowExecutor) Execute(ctx context.Context, wf *WorkflowDef, object
 	// 每次运行的模型/轮次/输出/超时预算随 objective 下发，只作用于 planning-audit
 	// 的本次副本；注册表里的共享定义保持不变，避免并发运行互相串配置。
 	wf = applyPlanningAuditRuntimeControls(ctx, wf, objective)
+	// 方案规划有独立的阶段名与预算行；同样只改本次副本。
+	wf = applyPlanningForgeRuntimeControls(ctx, wf, objective)
 	start := time.Now()
 	traceCtx := observability.NewRootTrace().WithBaggage("team_id", team.Name).WithBaggage("workflow", wf.Mode)
 	ctx = observability.WithTrace(ctx, traceCtx)
@@ -1021,8 +1033,9 @@ func estimateDebateDivergence(proposerOutput, opponentOutput string) float64 {
 
 // ExecuteSingleStage 暴露单阶段执行入口 (Coordinator 的恢复路径经此进入 executeStage)。
 func (we *WorkflowExecutor) ExecuteSingleStage(ctx context.Context, stage StageDef, objective string, prevResults map[string]string, team *ProductionTeam) StageResult {
-	// 恢复路径不经 Execute，需在这里同样应用本次运行预算；非规划审核阶段原样返回。
+	// 恢复路径不经 Execute，需在这里同样应用本次运行预算；非规划阶段原样返回。
 	stage = applyPlanningAuditSingleStageControls(ctx, stage, objective)
+	stage = applyPlanningForgeSingleStageControls(ctx, stage, objective)
 	return we.executeStage(ctx, stage, objective, prevResults, team)
 }
 
@@ -1206,6 +1219,7 @@ func (we *WorkflowExecutor) executeStage(ctx context.Context, stage StageDef, ob
 	ctx = WithStageDecl(ctx, StageDecl{
 		Model: stage.Model, Hooks: stage.Hooks, Skills: stage.Skills,
 		MaxTurns: stage.MaxTurns, MaxTokens: stage.MaxTokens,
+		RequireWebSearch: stage.RequireWebSearch,
 	})
 
 	traceCtx := observability.TraceFromContext(ctx)

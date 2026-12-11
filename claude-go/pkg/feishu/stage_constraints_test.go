@@ -218,3 +218,34 @@ func TestStageConstraints展开式空白名单拒绝一切(t *testing.T) {
 		t.Fatalf("空名单不该含任何工具, got %v", m)
 	}
 }
+
+// TestStageConstraints阶段声明档位压过角色名推断 锁住 planning-forge 调研阶段的真实故障。
+//
+// 故障链: 调研阶段只声明了白名单 (Read/Grep/Glob/WebSearch/WebFetch)、没声明档位
+// ⇒ 档位退回角色名推断, planning-architect 含 "architect" 被判成 coding
+// ⇒ coding 档不注册 WebSearch/WebFetch ⇒ 白名单交集后两项消失
+// ⇒ 阶段一次联网调用都没有, 产出却写"本次运行无 WebSearch 可用"。
+//
+// 这里同时钉住两端: 角色名推断**确实**给的是 coding (证明这条链真实存在, 不是臆测),
+// 而阶段一旦显式声明 analysis, 档位与来源都必须随之改变。
+func TestStageConstraints阶段声明档位压过角色名推断(t *testing.T) {
+	if got := profileForTeamRole("planning-architect", "planning-forge"); got != builtin.ToolProfileCoding {
+		t.Fatalf("前置条件变了: 角色名推断已不再是 coding (%q); 请重新确认本用例的前提", got)
+	}
+
+	allow := []string{"Read", "Grep", "Glob", "WebSearch", "WebFetch"}
+	ctx := agent.WithStageTools(context.Background(), &agent.StageTools{
+		Profile: string(builtin.ToolProfileAnalysis), Allow: &allow,
+	})
+	cs := stageConstraints(ctx, agent.NodeExecHints{}, "research", "planning-architect")
+
+	if got := cs.ToolProfile(); got != string(builtin.ToolProfileAnalysis) {
+		t.Fatalf("阶段显式声明的档位必须胜出, got %q", got)
+	}
+	if got := cs.ToolProfileSource(); got != agent.ProfileSourceExplicit {
+		t.Fatalf("显式声明不得被标成角色名推断, got %q", got)
+	}
+	if allow := cs.CompiledToolAllow(); allow == nil || !allow["WebSearch"] || !allow["WebFetch"] {
+		t.Fatalf("联网工具必须留在白名单里, got %v", allow)
+	}
+}

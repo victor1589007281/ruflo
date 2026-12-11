@@ -26,6 +26,7 @@ package engine
 import (
 	"strings"
 
+	"github.com/anthropic/claude-go/pkg/api"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -52,6 +53,10 @@ type RunUsage struct {
 	// StopReasons 是 stop_reason → 次数 (空值不计)。上游换模型/换协议
 	// (Anthropic 是 max_tokens, OpenAI 兼容层是 length) 时口径一目了然。
 	StopReasons map[string]int `json:"stop_reasons,omitempty"`
+	// Requests 仅在 IsolatedRunOptions.RequestMetrics 显式开启时采集。
+	// json:"-" 防止包含 BaseURL/ErrorMessage 的内部记录被直接序列化；CLI 信封
+	// 由 attachRunUsage 逐字段挑选无密钥的观测字段。
+	Requests []api.LLMCallRecord `json:"-"`
 }
 
 // noteRunUsage 把一次 LLM 调用的用量并入 run 级聚合。writeLLMCallSpan 专用,
@@ -97,6 +102,21 @@ func (e *QueryEngine) noteRunStopReason(stop string) {
 	}
 }
 
+// noteRunRequest 保留显式 opt-in 的请求级观测；200 条上限与 webapp 消费端一致。
+// 指标 hook 可能由流式读取 goroutine 调用，必须与用量累加共用同一把锁。
+func (e *QueryEngine) noteRunRequest(rec api.LLMCallRecord) {
+	if e == nil {
+		return
+	}
+	e.runUsageMu.Lock()
+	defer e.runUsageMu.Unlock()
+	if len(e.runUsage.Requests) >= 200 {
+		copy(e.runUsage.Requests, e.runUsage.Requests[1:])
+		e.runUsage.Requests = e.runUsage.Requests[:199]
+	}
+	e.runUsage.Requests = append(e.runUsage.Requests, rec)
+}
+
 // RunUsageSnapshot 返回 run 级用量聚合的拷贝。ok=false 表示一次调用都没记到
 // (此时调用方应整段省略 usage 字段, 而不是发一个全零段冒充"没花钱")。
 func (e *QueryEngine) RunUsageSnapshot() (u RunUsage, ok bool) {
@@ -111,6 +131,9 @@ func (e *QueryEngine) RunUsageSnapshot() (u RunUsage, ok bool) {
 		for k, v := range e.runUsage.StopReasons {
 			out.StopReasons[k] = v
 		}
+	}
+	if len(e.runUsage.Requests) > 0 {
+		out.Requests = append([]api.LLMCallRecord(nil), e.runUsage.Requests...)
 	}
 	return out, e.runUsage.Calls > 0
 }

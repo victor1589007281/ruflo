@@ -24,6 +24,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
 	"github.com/anthropic/claude-go/pkg/logging"
 	"github.com/anthropic/claude-go/pkg/tool"
+	"github.com/anthropic/claude-go/pkg/tool/builtin"
 	"github.com/anthropic/claude-go/pkg/trace"
 	"github.com/anthropic/claude-go/pkg/types"
 )
@@ -74,6 +75,10 @@ type IsolatedRunOptions struct {
 	// FinalResponse 可选的窄面 agent 交付契约。首次结构/证据引用不达标时
 	// 撤销工具并完整重写一次；仍不达标则返回错误，不静默交付草稿。
 	FinalResponse *FinalResponseContract
+	// RequireWebSearch 为 true 时, 第一次无 tool_use 收口而本 run 尚无任何
+	// WebSearch/WebFetch 真实调用, 引擎挡回去一次并要求实际联网取证。
+	// 与 Config.RequireWebSearch 同一语义; 隔离运行 (CLI 团队/单次 run) 走这条。
+	RequireWebSearch bool
 	// CitationGate 为 true 时, 模型第一次想结束 (没有 tool_use) 会做一次引用核验:
 	// 若最终文本里过半的 URL 只在搜索结果中出现、从未成功抓取, 就注入一条修订
 	// 指令并让循环再跑一轮 (只给一次机会)。
@@ -89,6 +94,17 @@ type IsolatedRunOptions struct {
 	NormalizeEvidence bool
 	// Client 可选, 覆盖 engine 默认的 api.Client (用于按 role/plan 切换 provider).
 	Client *api.Client
+	// Stream 让隔离运行经 SSE 传输后在进程内聚合成普通响应。默认 false 保持
+	// 既有 SendMessage 行为；只有显式 opt-in 的调用方才改变传输方式。
+	Stream bool
+	// RequestTimeout 是**每次 HTTP 尝试**的硬超时；MaxAttempts 是每次模型调用
+	// 含重试/回退的总 HTTP 尝试上限。零值保留原客户端配置。限制按 turn 新建，
+	// 不会把 research 的多轮调用错误地共享成一整轮 run 的总预算。
+	RequestTimeout time.Duration
+	MaxAttempts    int
+	// RequestMetrics 把本次隔离运行的 sanitized 请求记录并入 RunUsageSnapshot。
+	// 默认关闭，避免给其他调用方的结果信封新增高基数字段。
+	RequestMetrics bool
 	// DisableTools 为 true 时:
 	//   - 不向模型暴露任何工具 (apiTools=nil)
 	//   - 即使模型在文本里塞了 <minimax:tool_call> 或 [TOOL_CALL] 也只清洗文本,
@@ -322,6 +338,11 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 	// 执行面, 越权风险更高。
 	ov, _ := RunOverridesFromContext(ctx)
 	runAllow := e.Config.ToolAllowlist(ov)
+	// 隔离 run 与主循环共用同一套 plan_next 协议: 判据也共用 planNextExposed，
+	// 避免"工具在表里但没有使用说明"的第二次失配。
+	if !opts.DisableTools && e.planNextExposed(&ov) {
+		systemPrompts = append(systemPrompts, edgProtocolPrompt())
+	}
 	var apiTools []types.APITool
 	if !opts.DisableTools && e.Tools != nil {
 		all := e.Tools.APITools()
@@ -369,6 +390,11 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 	const searchSoftBudget = 18
 	webSearchCalls := 0
 	searchBudgetWarned := false
+	// 强制联网闸的计数与一次性标记 (见 opts.RequireWebSearch):
+	// 数与上面 searchSoftBudget 的口径**分开** —— 那道预算只数 WebSearch,
+	// 而"是否真的联网"两者都算 (打开一个已知 URL 也是取证)。
+	webToolCalls := 0
+	webSearchGateUsed := false
 	// 引用账本: 运行中收集工具实际返回/请求过的 URL, 收口时交给模型,
 	// 结束后审计最终文本 (见 citation.go)。用户 prompt 里的 URL 也算已见 ——
 	// 那是调用方给的来源, 引用它不算编造。
@@ -544,7 +570,41 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		}
 
 		callStart := time.Now()
-		resp, err := turnClient.SendMessage(ctx, apiMessages, systemPrompts, turnTools, opts.MaxTokens)
+		callClient := turnClient
+		if opts.RequestTimeout > 0 || opts.MaxAttempts > 0 || opts.RequestMetrics {
+			// The attempt ceiling belongs to this model call, not to the whole
+			// multi-turn isolated run, so the controlled clone is deliberately
+			// constructed inside the loop.
+			callClient = turnClient.WithRequestControls(opts.RequestTimeout, opts.MaxAttempts)
+		}
+		var requestMetricDone chan struct{}
+		if opts.RequestMetrics {
+			requestMetricDone = make(chan struct{}, 1)
+			previousHook := callClient.OnLLMMetrics
+			callClient.OnLLMMetrics = func(rec api.LLMCallRecord) {
+				e.noteRunRequest(rec)
+				select {
+				case requestMetricDone <- struct{}{}:
+				default:
+				}
+				if previousHook != nil {
+					previousHook(rec)
+				}
+			}
+		}
+		var resp *types.APIResponse
+		var err error
+		if opts.Stream {
+			resp, err = callClient.SendMessageStream(ctx, apiMessages, systemPrompts, turnTools, opts.MaxTokens)
+			if opts.RequestMetrics {
+				// StreamMessage closes its event channel immediately before the
+				// deferred metrics emission. Wait for that one record so the CLI
+				// envelope cannot race ahead and omit the just-completed request.
+				<-requestMetricDone
+			}
+		} else {
+			resp, err = callClient.SendMessage(ctx, apiMessages, systemPrompts, turnTools, opts.MaxTokens)
+		}
 
 		// 收集 assistant 的 content blocks, 区分 text / tool_use
 		var (
@@ -760,6 +820,16 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 					continue
 				}
 			}
+			// 强制联网闸: 与主循环同一条判据 (见 Config.RequireWebSearch)。
+			// 隔离运行没有 HookChain, 收口点就是这里; 只挡一次, 且必须还有
+			// 下一轮可用 (否则挡回去也没地方改)。
+			if opts.RequireWebSearch && webToolCalls == 0 && !webSearchGateUsed && opts.MaxTurns-turn > 1 {
+				webSearchGateUsed = true
+				messages = append(messages, requireWebSearchNotice())
+				logging.For("engine").Warn("阶段要求联网取证但本 run 尚无 WebSearch/WebFetch 调用, 已注入一次强制检索提示",
+					"workflow", e.Config.Workflow, "role", e.Config.Role, "turn", turn)
+				continue
+			}
 			return lastAssistantText, nil
 		}
 
@@ -777,6 +847,10 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		for _, b := range toolUseBlocks {
 			if b.Name == "WebSearch" {
 				webSearchCalls++
+			}
+			switch b.Name {
+			case builtin.WebSearchToolName, builtin.WebFetchToolName:
+				webToolCalls++
 			}
 		}
 		if len(toolUseBlocks) == 0 {
@@ -1042,6 +1116,25 @@ func citationGateNotice(unfetched []string, cited int) types.Message {
 		Type:      types.MessageTypeUser,
 		UUID:      internal_hook.GenerateUUID(),
 		Content:   []types.ContentBlock{{Type: types.ContentBlockText, Text: b.String()}},
+		CreatedAt: time.Now(),
+	}
+}
+
+// requireWebSearchNotice 构造"强制联网取证"续跑指令 (只注入一次)。
+//
+// 文案的关键是**区分没试与试了失败**: 首轮深度调研实测零调用收口, 却在产出里
+// 声称"本次运行无 WebSearch 可用", 来源全退化成离线记忆。所以这里要求真实调用
+// 并把工具返回的原始错误写进 warnings —— 只写"请搜索"挡不住同一句话再次出现。
+func requireWebSearchNotice() types.Message {
+	text := "【强制联网取证】本阶段要求联网调研，但本次运行还没有实际调用过 WebSearch/WebFetch。" +
+		"请立即调用 WebSearch（或用 WebFetch 打开已知 URL）至少一次核实关键事实，再交付最终结果。" +
+		"如果工具报错或确实不可用，必须把工具返回的真实错误原文写入 warnings；" +
+		"不得在未尝试调用的情况下声称联网能力不可用。"
+	return types.Message{
+		Type:      types.MessageTypeUser,
+		UUID:      internal_hook.GenerateUUID(),
+		Content:   []types.ContentBlock{{Type: types.ContentBlockText, Text: text}},
+		IsMeta:    true,
 		CreatedAt: time.Now(),
 	}
 }

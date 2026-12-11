@@ -41,6 +41,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/api"
 	"github.com/anthropic/claude-go/pkg/engine"
 )
 
@@ -241,7 +242,42 @@ func attachRunUsage(data map[string]any, eng *engine.QueryEngine) map[string]any
 		data["usage"].(map[string]any)["stop_reasons"] = u.StopReasons
 		data["usage"].(map[string]any)["truncated_calls"] = u.TruncatedCalls
 	}
+	if len(u.Requests) > 0 {
+		data["usage"].(map[string]any)["llm_calls"] = requestMetricDTOs(u.Requests)
+	}
 	return data
+}
+
+func requestMetricDTOs(records []api.LLMCallRecord) []map[string]any {
+	// 只导出白名单字段。内部 LLMCallRecord 还带 BaseURL/ErrorMessage，
+	// 不能整份序列化到结果信封：错误正文可能复述上游请求片段。
+	requests := make([]map[string]any, 0, len(records))
+	for _, r := range records {
+		item := map[string]any{
+			"call_id":       r.CallID,
+			"run_id":        r.RunID,
+			"node_id":       r.NodeID,
+			"turn_id":       r.TurnID,
+			"model":         r.Model,
+			"stream":        r.Stream,
+			"duration_ms":   int64(r.DurationSec * 1000),
+			"http_status":   r.HTTPStatus,
+			"retries":       r.Retries,
+			"input_tokens":  r.InputTokens,
+			"output_tokens": r.OutputTokens,
+		}
+		if r.TTFTMs > 0 {
+			item["ttft_ms"] = r.TTFTMs
+		}
+		if r.StopReason != "" {
+			item["stop_reason"] = r.StopReason
+		}
+		if r.ErrorKind != "" {
+			item["error_kind"] = r.ErrorKind
+		}
+		requests = append(requests, item)
+	}
+	return requests
 }
 
 // hookTraceBridge 把引擎内置 hook 链的执行 trace (engine.HookTraceObserver)

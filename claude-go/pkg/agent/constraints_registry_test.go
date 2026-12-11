@@ -164,3 +164,62 @@ func TestProfileCaps_档位名与builtin常量逐字一致(t *testing.T) {
 		}
 	}
 }
+
+// TestPlanningForge_声明工具必须在档位注册表里 锁住"声明了却调不到"这个静默失效。
+//
+// 白名单只与注册表取交集: 名单里写了、档位里没有, 那个工具就无声消失。真实事故是
+// 调研阶段声明 WebSearch/WebFetch, 但没写 Profile ⇒ 角色名把 planning-architect
+// 判成 coding 档 ⇒ coding 档不注册联网工具 ⇒ 阶段一次也调不到, 产出却声称
+// "本次运行无 WebSearch 可用"。静态可查的东西不该只在运行时才发现, 所以这里把
+// "每个声明的工具都必须在该档位真实注册表里"钉死。
+func TestPlanningForge_声明工具必须在档位注册表里(t *testing.T) {
+	def := agent.WorkflowDefFromBuiltin("planning-forge")
+	if def == nil {
+		t.Fatal("内置 planning-forge 工作流未注册")
+	}
+	researchHasWeb := false
+	researchHasCodeIntel := false
+	designHasCodeIntel := false
+	for _, st := range def.Stages {
+		if st.Tools == nil {
+			continue
+		}
+		if st.Tools.Allow == nil {
+			if st.Tools.Profile != "" {
+				t.Fatalf("阶段 %s 只声明了档位没有白名单, 本用例预期两者成对出现", st.Name)
+			}
+			continue
+		}
+		if st.Tools.Profile == "" {
+			t.Fatalf("阶段 %s 有工具白名单却没声明 Profile: 档位会退回角色名推断, "+
+				"白名单可能与注册表错配", st.Name)
+		}
+		registered := map[string]bool{}
+		for _, name := range realProfileTools(t, builtin.ToolProfile(st.Tools.Profile)) {
+			registered[name] = true
+		}
+		for _, name := range *st.Tools.Allow {
+			if !registered[name] {
+				t.Errorf("阶段 %s 声明了 %s, 但档位 %s 的真实注册表里没有它 —— 交集会静默丢掉",
+					st.Name, name, st.Tools.Profile)
+			}
+			if st.Name == "research" && (name == "WebSearch" || name == "WebFetch") {
+				researchHasWeb = true
+			}
+			if name == "code_intel_query" || name == "code_intel_status" {
+				if st.Name == "research" {
+					researchHasCodeIntel = true
+				}
+				if st.Name == "design" {
+					designHasCodeIntel = true
+				}
+			}
+		}
+	}
+	if !researchHasWeb {
+		t.Fatal("调研阶段必须声明并能取到 WebSearch/WebFetch, 否则强制联网闸无工具可调")
+	}
+	if !researchHasCodeIntel || !designHasCodeIntel {
+		t.Fatal("调研与设计阶段必须声明 code_intel_query/status: 基于分支做规划时需要图谱定位代码")
+	}
+}

@@ -471,7 +471,7 @@ func validateBlockSupport(messages []types.APIMessage, protocol, alias string) e
 //	设计权衡：未声明的模型名不直接报错, 而是按会话回退到上次成功用过的别名 —— 子 agent 派发时
 //	      常填它"以为"该用的名字, 兜底到父会话的模型比 404 更贴近事实, 且回退日志同时记下原名
 //	      与新名, 事后能数出拦截次数而不是只看到"没报错"。
-func (g *gateway) handleMessages(w http.ResponseWriter, r *http.Request) {
+func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -486,6 +486,7 @@ func (g *gateway) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_request_error", "解析请求体失败: "+err.Error())
 		return
 	}
+	gatewayRequestTraceFrom(r).setModel(req.Model, "", req.Stream)
 
 	rc, err := g.resolveModel(req.Model)
 	if err != nil {
@@ -503,12 +504,13 @@ func (g *gateway) handleMessages(w http.ResponseWriter, r *http.Request) {
 	} else {
 		g.rememberGood(sessionKey(r), rc.Alias)
 	}
+	gatewayRequestTraceFrom(r).setModel(req.Model, rc.ProviderName, req.Stream)
 	// app= 是本网关**唯一**可事后核对的 APP 归因证据: 翻译层不做鉴权, 自报头在这里
 	// 落成 claimed:<id> 后只写进 ctx 再转给上游 —— 不印出来的话, "这个 APP 的请求到底
 	// 带没带标签"在日志里完全不可见 (上游 opencode 会把未知头丢掉)。纯 id 表示身份
 	// 由 ctx 背书 (claude-go 内部转发), claimed: 表示仅自报头, unknown 表示没带。
-	log.Printf("[anthropic-gateway] app=%s model=%s resolved=%s protocol=%s proxy=%s stream=%v messages=%d tools=%d",
-		gatewayAppLabel(r), req.Model, rc.ProviderName, protoName(rc.Protocol), rc.Proxy, req.Stream, len(req.Messages), len(req.Tools))
+	log.Printf("[anthropic-gateway] request_id=%s app=%s model=%s resolved=%s protocol=%s proxy=%s stream=%v messages=%d tools=%d",
+		gatewayRequestTraceFrom(r).id, gatewayAppLabel(r), req.Model, rc.ProviderName, protoName(rc.Protocol), rc.Proxy, req.Stream, len(req.Messages), len(req.Tools))
 
 	// 向量/决策模型不在对话面上: 按翻译路径发出去只会换来一个与原因无关的上游错误。
 	if rejectNonChatProtocol(w, rc) {
@@ -556,6 +558,22 @@ func (g *gateway) handleMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 协议翻译路径的 attempts/status 以 api 层真实调用记录为准，不从下游状态反推。
+	// StreamMessage 的指标 deferred 在 channel close 之后执行，所以正常流结束时
+	// 还要等这次 record，避免最终日志偶发 attempts=0。
+	metricDone := make(chan struct{}, 1)
+	previousMetricsHook := client.OnLLMMetrics
+	client.OnLLMMetrics = func(rec api.LLMCallRecord) {
+		gatewayRequestTraceFrom(r).observeAPI(rec)
+		select {
+		case metricDone <- struct{}{}:
+		default:
+		}
+		if previousMetricsHook != nil {
+			previousMetricsHook(rec)
+		}
+	}
+
 	systemPrompt := extractSystem(req.System)
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
@@ -570,7 +588,9 @@ func (g *gateway) handleMessages(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if req.Stream {
-		g.streamMessages(ctx, w, client, req.Messages, systemPrompt, req.Tools, maxTokens)
+		if g.streamMessages(ctx, w, client, req.Messages, systemPrompt, req.Tools, maxTokens) {
+			<-metricDone
+		}
 		return
 	}
 	resp, err := client.SendMessage(ctx, req.Messages, systemPrompt, req.Tools, maxTokens)
@@ -584,7 +604,8 @@ func (g *gateway) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 // streamMessages 把 api.Client.StreamMessage 返回的 Anthropic StreamDelta 事件
 // 以 SSE 原样转发给 claude CLI, 并补发 message_stop (翻译器只发到 message_delta)。
-func (g *gateway) streamMessages(ctx context.Context, w http.ResponseWriter, client *api.Client, messages []types.APIMessage, systemPrompt []string, tools []types.APITool, maxTokens int) {
+// 返回值只表示上游事件流已正常走到关闭；此时调用方才等待最终请求指标。
+func (g *gateway) streamMessages(ctx context.Context, w http.ResponseWriter, client *api.Client, messages []types.APIMessage, systemPrompt []string, tools []types.APITool, maxTokens int) bool {
 	eventCh, errCh := client.StreamMessage(ctx, messages, systemPrompt, tools, maxTokens)
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -593,7 +614,7 @@ func (g *gateway) streamMessages(ctx context.Context, w http.ResponseWriter, cli
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-		return
+		return false
 	}
 
 	bw := bufio.NewWriter(w)
@@ -639,11 +660,11 @@ func (g *gateway) streamMessages(ctx context.Context, w http.ResponseWriter, cli
 				fmt.Fprintf(bw, "data: [DONE]\n\n")
 				bw.Flush()
 				flusher.Flush()
-				return
+				return true
 			}
 			if err := writeEvent(delta); err != nil {
 				log.Printf("[anthropic-gateway] SSE 写入失败: %v", err)
-				return
+				return false
 			}
 		}
 	}
@@ -742,6 +763,9 @@ func (g *gateway) proxyPassthrough(w http.ResponseWriter, r *http.Request, body 
 		req.Header.Set("x-api-key", rc.APIKey)
 		req.Header.Set("Authorization", "Bearer "+rc.APIKey)
 		req.Header.Set("User-Agent", "anthropic-gateway/"+gatewayVersion)
+		if tr := gatewayRequestTraceFrom(r); tr != nil {
+			req.Header.Set("X-Request-ID", tr.id)
+		}
 		if v := r.Header.Get("anthropic-version"); v != "" {
 			req.Header.Set("anthropic-version", v)
 		}
@@ -762,6 +786,11 @@ func (g *gateway) proxyPassthrough(w http.ResponseWriter, r *http.Request, body 
 	}
 
 	resp, attempts, err := api.DoWithRetry(ctx, client, policy, build)
+	requestTrace := gatewayRequestTraceFrom(r)
+	requestTrace.observeUpstream(attempts, 0)
+	if resp != nil {
+		requestTrace.observeUpstream(attempts, resp.StatusCode)
+	}
 	fbExpired := false
 	if fbTimer != nil && !fbTimer.Stop() {
 		// 定时器已触发 (或正在触发): 头还没到就已超预算, 视为首字节超时。

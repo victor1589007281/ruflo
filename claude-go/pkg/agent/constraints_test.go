@@ -9,6 +9,7 @@ package agent
 //     注册表反查本包的特权位表, 任何人往某档位加工具而忘了同步这里, 测试就红。
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -455,6 +456,25 @@ func TestConstraintSet_nil接收者安全(t *testing.T) {
 	}
 	if p, src := cs.ResolveToolProfile(ProfileSourceRoleNameFallback, func() string { return ProfileChat }); p != ProfileChat || src != ProfileSourceRoleNameFallback {
 		t.Errorf("nil 约束仍应能走回退: %q %q", p, src)
+	}
+}
+
+// TestStageDecl_RequireWebSearch 锁住"只声明联网取证"这一形态。
+//
+// 它没有 Model/Hooks/Skills/预算, 早期 Declares() 只看那四项, 于是整条通道
+// 在 WithStageDecl 里被当成"无声明"直接丢弃 —— 声明在 workflow 里写着, 执行器
+// 读到的永远零值, 闸门静默不生效。这类"字段加了但没进判据"的漏接只有测试能盯住。
+func TestStageDecl_RequireWebSearch(t *testing.T) {
+	d := StageDecl{RequireWebSearch: true}
+	if !d.Declares() {
+		t.Fatal("仅声明 RequireWebSearch 也必须被视为有声明")
+	}
+	ctx := WithStageDecl(context.Background(), d)
+	if !StageDeclFromContext(ctx).RequireWebSearch {
+		t.Fatal("声明未通过 ctx 送达执行器")
+	}
+	if got := StageDeclFromContext(WithStageDecl(context.Background(), StageDecl{})); got.Declares() {
+		t.Fatalf("零值声明不应注入 ctx: %+v", got)
 	}
 }
 

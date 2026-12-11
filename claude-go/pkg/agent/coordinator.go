@@ -390,6 +390,8 @@ func (c *Coordinator) runPipelineWithRecovery(
 	//   600s 被 "agent execution timeout after 6m43s" 砍掉, 而模型在 system 里
 	//   看到的是 22 分钟, 两边口径相反。
 	wf = applyPlanningAuditRuntimeControls(ctx, wf, objective)
+	// 方案规划同理：团队默认路径不经过 WorkflowExecutor.Execute。
+	wf = applyPlanningForgeRuntimeControls(ctx, wf, objective)
 	completed := make(map[string]bool)
 	results := make(map[string]string)
 	var allResults []StageResult

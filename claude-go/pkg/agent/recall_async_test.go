@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -170,5 +171,28 @@ func TestQualityObserverDoesNotBlock(t *testing.T) {
 	waitSignal(t, done, "quality decision response")
 	if n := atomic.LoadInt32(attempts); n != 1 {
 		t.Fatalf("quality decision attempts = %d, want 1 (retries disabled)", n)
+	}
+}
+
+// TestSevereObjectiveTruncationSkipsDecision: objective 太大时喂给 snap:2b 的只剩
+// 头尾 5k，判断质量不如 BM25 基线。丢掉 ≥80% 时应在调用前回退，且不产生决策请求。
+func TestSevereObjectiveTruncationSkipsDecision(t *testing.T) {
+	ts, attempts, _, _ := slowDecisionServer(t, 10*time.Millisecond)
+	t.Setenv("CLAUDE_GO_DECISION_RECALL", "1")
+	t.Setenv("CLAUDE_GO_AGENTDB_URL", "")
+	t.Setenv("CLAUDE_GO_DECISION_URL", ts.URL)
+
+	ee := NewEvolutionEngine(t.TempDir(), nil)
+	seedRecallExperiences(ee)
+
+	// 3 万 runes：保留 5000 后丢掉 83%，超过 80% 阈值。
+	objective := "MySQL redo crash recovery " + strings.Repeat("背景细节 ", 5000)
+	got := ee.RetrieveFor("coder", objective, 2)
+	if len(got) == 0 || got[0].ID != "exp-redo" {
+		t.Fatalf("severe truncation must return BM25 topK: %+v", got)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := atomic.LoadInt32(attempts); n != 0 {
+		t.Fatalf("decision attempts = %d, want 0 (objective over budget)", n)
 	}
 }
