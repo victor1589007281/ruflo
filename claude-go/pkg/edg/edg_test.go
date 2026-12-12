@@ -164,6 +164,7 @@ func TestValidateRejectsRuntimeDeadShapes(t *testing.T) {
 	cases := []struct{ name, nodes, want string }{
 		{"多根", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"ls"}},{"id":"b","action":"Bash","literal_args":{"command":"pwd"}}]}`, "恰好有一个根"},
 		{"不可证明互斥", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"ls"}},{"id":"b","action":"Bash","literal_args":{"command":"pwd"},"predecessors":["a"]},{"id":"c","action":"Bash","literal_args":{"command":"pwd"},"predecessors":["a"]}]}`, "无法证明分支互斥"},
+		{"同一退出码分支", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"ls"}},{"id":"b","action":"Bash","literal_args":{"command":"pwd"},"predecessors":["a"],"guards":[{"type":"return_code","node":"a","equals":0}]},{"id":"c","action":"Bash","literal_args":{"command":"pwd"},"predecessors":["a"],"guards":[{"type":"return_code","node":"a","equals":0}]}]}`, "相同 return_code=0"},
 		{"汇合", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"ls"}},{"id":"b","action":"Bash","literal_args":{"command":"pwd"},"predecessors":["a"],"guards":[{"type":"return_code","node":"a","equals":0}]},{"id":"c","action":"Bash","literal_args":{"command":"pwd"},"predecessors":["a"],"guards":[{"type":"return_code","node":"a","equals":1}]},{"id":"d","action":"Bash","literal_args":{"command":"pwd"},"predecessors":["b","c"]}]}`, "多个前驱"},
 	}
 	for _, tc := range cases {

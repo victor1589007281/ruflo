@@ -133,3 +133,42 @@ func TestPipelineRecovery_AppliesPlanningForgeBudgets(t *testing.T) {
 		t.Fatalf("声明的 15 分钟被外层超时截断, 剩余仅 %s", remaining.Round(time.Second))
 	}
 }
+
+// TestPlanningForge_ResearchStageRegistersWebTools 锁住 2026-12-11 生产事故的根因:
+// 阶段没写 Profile 时按角色名推断成 coding 档, 而 coding 档不注册 WebSearch/
+// WebFetch; 白名单与已注册工具取交集后静默丢失, 模型交图被 EDG 判"未知工具"。
+func TestPlanningForge_ResearchStageRegistersWebTools(t *testing.T) {
+	def := WorkflowDefFromBuiltin(planningForgeWorkflowName)
+	if def == nil {
+		t.Fatal("内置 planning-forge 工作流未注册")
+	}
+	var research *StageDef
+	for i := range def.Stages {
+		if def.Stages[i].Name == "research" {
+			research = &def.Stages[i]
+			break
+		}
+	}
+	if research == nil || research.Tools == nil {
+		t.Fatal("调研阶段缺少 StageTools")
+	}
+	if research.Tools.Profile != ProfileAnalysis {
+		t.Fatalf("调研阶段必须显式使用 analysis 档 (当前 %q): coding 档不注册联网工具", research.Tools.Profile)
+	}
+	if research.Tools.Allow == nil {
+		t.Fatal("调研阶段缺少工具白名单")
+	}
+	has := func(name string) bool {
+		for _, a := range *research.Tools.Allow {
+			if a == name {
+				return true
+			}
+		}
+		return false
+	}
+	for _, name := range []string{"WebSearch", "WebFetch", "code_intel_query", "code_intel_status"} {
+		if !has(name) {
+			t.Fatalf("调研阶段白名单缺少 %s", name)
+		}
+	}
+}

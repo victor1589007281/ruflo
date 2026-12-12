@@ -189,7 +189,9 @@ const planningForgeOutputContract = `
     "questions":[{"id":"RQ1","question":"调研问题","answer":"结论","confidence":"high|medium|low","sources":[{"title":"来源","url":"https://...","note":"支持哪一句"}]}],
     "landscape":[{"name":"产品/云厂商/开源项目","kind":"cloud|oss|product","strengths":"可取之处","gaps":"局限","relevance":"与本次需求的关系"}],
     "best_practices":[{"practice":"实践","rationale":"为什么","source":"来源标题或 URL","applies_to":"适用条目"}],
-    "open_questions":["仍未回答的问题"]
+    "open_questions":["仍未回答的问题"],
+    "code_evidence":[{"repo":"参考仓库别名（target 可省略）","path":"相对仓库根目录的路径","line":12,"symbol":"符号","excerpt":"该行短原文","claim":"证明什么"}],
+    "scope":[{"system":"需求点名的系统","status":"verified|partial|not_found|not_searched","repos":["参考仓库别名"],"evidence_count":3,"notes":"检索范围与结论"}]
   },
   "documents":[{
     "path":"design/product-design.md",
@@ -216,10 +218,16 @@ const planningForgeOutputContract = `
 
 const planningForgeRepoRules = `
 代码检索（objective 给出 repo_path 时）：
-- 先用 code_intel_status(repo_path=...) 确认该分支工作区已建索引；再用 code_intel_query 的 navigate / find_refs / impact / path / explain 定位符号、引用链与影响面，避免对大仓库做地毯式 Read/Grep。
+- 先用 code_intel_status(repo_path=...) 确认该分支工作区已建索引；再用 code_intel_query 的 navigate / find_refs / impact / path / explain / semantic 定位符号、引用链与影响面，避免对大仓库做地毯式 Read/Grep。
 - code_intel_query 的 repo_path 必须逐字使用 objective 给出的绝对路径；分支由该路径对应的 worktree 决定，不要自己拼仓库根路径。
-- 图谱结果是定位线索而不是证据：写入方案的 file:line、接口与约束仍须回读工作区 files/ 的对应内容核实。
+- 图谱结果是定位线索而不是证据：写入方案的 file:line、接口与约束仍须回读工作区 files/ 或 repos/<alias>/ 的对应内容核实。
 - 索引缺失、未覆盖或查询报错时退回 Read/Grep/Glob，并把"未用 codeintel 覆盖的范围"写进 warnings；不得因为一次查询为空就断言代码不存在。
+
+多仓库（objective 列出 target 与参考仓库时）：
+- target 是方案落地仓库，工作区 files/ 是它的快照；参考仓库是只读证据源，工作区 repos/<alias>/ 是证据切片，manifest.repos 给出 alias → 绝对路径、分支、HEAD 与切片规模。
+- 需求点名的系统不在 target 时，必须去对应参考仓库检索；code_evidence 带 repo（alias），target 可省略。
+- 参考仓库切片不是全仓：没有副本不代表不存在，需用 code_intel_query 对参考仓库绝对路径继续检索。
+- 必须输出 research.scope，逐系统声明 verified / partial / not_found / not_searched。not_searched = 本次没检索，绝不能据此写"不存在""未实现""零证据"。
 `
 
 const planningForgeRevisionRules = `

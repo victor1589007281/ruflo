@@ -1589,6 +1589,11 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 	webSearchGateUsed := false
 	// edgState 是本次 run 的决策图状态; nil = 没有活跃的图。图只活在一次 run 内。
 	var edgState *edg.RunState
+	// 收尾归因 accepted→armed 的缺口: 图通过了校验, 但模型在 run 结束前没有
+	// 发出匹配的首节点调用。没有这条记录时, 面板只能看到一条 accepted,
+	// 误以为图已生效 (实际那次规划是纯开销)。native_fallback 管"调错了工具",
+	// 这里管"没交首节点就结束"。
+	defer func() { e.edgAuditOpenGraphOnEnd(ctx, edgState) }()
 	planSubmissions := 0
 	// 本轮覆盖（Moqi R-H17 / R-H10）：角色路由与单轮上限由 ctx 传入，不写 Config。
 	// 零值覆盖时下面每一个读取点都退回 Config，与改造前逐字节相同。

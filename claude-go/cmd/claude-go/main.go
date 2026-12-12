@@ -5816,6 +5816,15 @@ func (r *cliAgentRunner) Execute(ctx context.Context, userPrompt string) (string
 		}
 	}
 
+	// EDG 探针标记: CLAUDE_GO_EDG_FIXTURE 是进程级变量, 在**入口**把它转成本 run
+	// 的覆盖 —— 凭据打标的作用域从"整个进程"收窄到"这一次运行", 探针进程里的
+	// 其它 run 不会被连坐。已有覆盖 (白名单/预算等) 原样保留, 只补 Fixture。
+	if tag := strings.TrimSpace(os.Getenv("CLAUDE_GO_EDG_FIXTURE")); tag != "" {
+		ov, _ := engine.RunOverridesFromContext(ctx)
+		ov.Fixture = tag
+		ctx = engine.WithRunOverrides(ctx, ov)
+	}
+
 	out, err := r.eng.RunIsolated(ctx, userPrompt, engine.IsolatedRunOptions{
 		SystemPrompt:         systemPrompt,
 		DisableDefaultPrompt: r.systemPromptOnly,

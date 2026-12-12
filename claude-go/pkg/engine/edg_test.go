@@ -16,6 +16,12 @@ import (
 
 func edgTestEngine(t *testing.T, cwd string) *QueryEngine {
 	t.Helper()
+	// 审计默认落到 t.TempDir(): 任何走 edgPlanResult/edgRunChain 的测试都不该
+	// 污染宿主机 ~/.claude-go/edg/audit.jsonl。调用方若显式设置了自己的路径,
+	// 保留它的设置 (测试要读那份文件)。
+	if os.Getenv("CLAUDE_GO_EDG_AUDIT") == "" {
+		t.Setenv("CLAUDE_GO_EDG_AUDIT", filepath.Join(t.TempDir(), "audit.jsonl"))
+	}
 	reg := tool.NewRegistry()
 	reg.Register(builtin.NewBashTool())
 	reg.Register(builtin.NewFileWriteTool())
@@ -231,5 +237,95 @@ func TestEDGPlanAndFirstNodeSameBatch(t *testing.T) {
 	st.Armed = true
 	if !st.Active() || st.Substitutions != 0 {
 		t.Fatalf("同批首节点应由原生回合执行一次，不应先被快速链替代: active=%v substitutions=%d", st.Active(), st.Substitutions)
+	}
+}
+
+func TestEDGRejectUnknownToolHintPointsAtProfile(t *testing.T) {
+	cwd := t.TempDir()
+	audit := filepath.Join(t.TempDir(), "audit.jsonl")
+	t.Setenv("CLAUDE_GO_EDG_AUDIT", audit)
+	e := edgTestEngine(t, cwd)
+
+	blk := types.ContentBlock{
+		Type: types.ContentBlockToolUse, ID: "plan-web", Name: builtin.PlanNextToolName,
+		Input: json.RawMessage(`{"nodes":[{"id":"web","action":"WebSearch","literal_args":{"query":"x"}}]}`),
+	}
+	st, msg := e.edgPlanResult(context.Background(), blk, cwd, nil)
+	if st != nil {
+		t.Fatal("未注册的 WebSearch 不应通过校验")
+	}
+	text := ""
+	for _, b := range msg.Content {
+		text += b.Content
+	}
+	if !strings.Contains(text, "tool-profile") || !strings.Contains(text, "WebSearch") {
+		t.Fatalf("拒绝提示应指向 tool-profile 而不是让模型换工具重试: %q", text)
+	}
+
+	raw, err := os.ReadFile(audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"reason":"validation_failed"`) || !strings.Contains(string(raw), "tool-profile") {
+		t.Fatalf("审计 detail 也应带档位提示: %s", raw)
+	}
+}
+
+func TestEDGRejectToolNotAllowedHint(t *testing.T) {
+	cwd := t.TempDir()
+	t.Setenv("CLAUDE_GO_EDG_AUDIT", filepath.Join(t.TempDir(), "audit.jsonl"))
+	e := edgTestEngine(t, cwd)
+
+	blk := types.ContentBlock{
+		Type: types.ContentBlockToolUse, ID: "plan-bash", Name: builtin.PlanNextToolName,
+		Input: json.RawMessage(`{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"ls"}}]}`),
+	}
+	runAllow := map[string]bool{"Read": true}
+	st, msg := e.edgPlanResult(context.Background(), blk, cwd, runAllow)
+	if st != nil {
+		t.Fatal("白名单外的 Bash 不应通过校验")
+	}
+	text := ""
+	for _, b := range msg.Content {
+		text += b.Content
+	}
+	if !strings.Contains(text, "白名单") {
+		t.Fatalf("白名单拒绝应明确指向白名单: %q", text)
+	}
+}
+
+func TestEDGAuditOpenGraphOnEnd(t *testing.T) {
+	cwd := t.TempDir()
+	audit := filepath.Join(t.TempDir(), "audit.jsonl")
+	t.Setenv("CLAUDE_GO_EDG_AUDIT", audit)
+	e := edgTestEngine(t, cwd)
+	st := edgPlan(t, e, cwd, `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"ls"}}]}`)
+
+	e.edgAuditOpenGraphOnEnd(context.Background(), st)
+	raw, err := os.ReadFile(audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"event":"abstained"`) ||
+		!strings.Contains(string(raw), `"reason":"run_ended_without_match"`) {
+		t.Fatalf("接受但未 armed 的图在 run 结束时应写 abstained: %s", raw)
+	}
+
+	// 已 armed 的图不属于 accepted→armed 缺口, 不得重复记 abstained。
+	before := strings.Count(string(raw), `"event":"abstained"`)
+	st.Armed = true
+	e.edgAuditOpenGraphOnEnd(context.Background(), st)
+	raw2, _ := os.ReadFile(audit)
+	if strings.Count(string(raw2), `"event":"abstained"`) != before {
+		t.Fatal("已 armed 的图不应写 abstained")
+	}
+}
+
+func TestEDGLifecycleCarriesFixtureTag(t *testing.T) {
+	t.Setenv("CLAUDE_GO_EDG_FIXTURE", "selftest")
+	e := edgTestEngine(t, t.TempDir())
+	cert := e.edgLifecycle(context.Background(), nil, "submitted", "", "")
+	if cert.Fixture != "selftest" {
+		t.Fatalf("fixture 标签应来自 CLAUDE_GO_EDG_FIXTURE, got %q", cert.Fixture)
 	}
 }

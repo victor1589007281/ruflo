@@ -57,6 +57,13 @@ type RunOverrides struct {
 	// 同样按 run 隔离：去重缓存的生命周期必须与"一轮"对齐，跨 run 复用会把上一轮
 	// 的结果返回给参数相同但世界已经变了的下一轮。
 	Idempotency *tool.IdempotencyGate
+	// Fixture 是本 run 的探针标记（写进 EDG 审计凭据的 fixture 字段）。
+	//
+	// 存在理由是**作用域**：EDG 的 fixture 标签此前只能从进程级环境变量
+	// CLAUDE_GO_EDG_FIXTURE 取，一旦该变量残留在真实部署里，本进程所有真实
+	// run 的凭据都会被面板当作探针过滤掉。run 级覆盖让探针可以把标签收窄到
+	// 自己那一次运行；环境变量仅作兼容的兜底（见 engine.edgFixtureTag）。
+	Fixture string
 }
 
 // IsZero 报告没有覆盖项。
@@ -71,7 +78,7 @@ type RunOverrides struct {
 // "建成未通电"反复出现的那一类缺陷，所以判据必须与字段同步增长。
 func (o RunOverrides) IsZero() bool {
 	return o.Model == "" && o.MaxTurns <= 0 && o.MaxTokens <= 0 && o.MaxToolCalls <= 0 &&
-		o.AllowedTools == nil && o.Confirmation == nil && o.Idempotency == nil
+		o.AllowedTools == nil && o.Confirmation == nil && o.Idempotency == nil && o.Fixture == ""
 }
 
 // runOverridesKey 是未导出的 ctx 键类型：只有本包能写，别的包无法伪造。

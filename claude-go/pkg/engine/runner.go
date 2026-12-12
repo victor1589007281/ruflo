@@ -17,9 +17,11 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/api"
+	"github.com/anthropic/claude-go/pkg/edg"
 	"github.com/anthropic/claude-go/pkg/engine/internal_hook"
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
 	"github.com/anthropic/claude-go/pkg/logging"
@@ -340,13 +342,27 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 	runAllow := e.Config.ToolAllowlist(ov)
 	// 隔离 run 与主循环共用同一套 plan_next 协议: 判据也共用 planNextExposed，
 	// 避免"工具在表里但没有使用说明"的第二次失配。
-	if !opts.DisableTools && e.planNextExposed(&ov) {
+	planNextOK := !opts.DisableTools && e.planNextExposed(&ov)
+	if planNextOK {
 		systemPrompts = append(systemPrompts, edgProtocolPrompt())
 	}
 	var apiTools []types.APITool
 	if !opts.DisableTools && e.Tools != nil {
 		all := e.Tools.APITools()
 		for _, t := range all {
+			// plan_next 与主循环 exposedAPITools 同口径: 它是引擎控制面入口,
+			// 不参与能力白名单收窄 —— 图里每个节点在提交时逐项过 runAllow。
+			//
+			// 此前这里只有 toolExposedWith, 于是 agent/stage 声明了工具白名单
+			// (几乎所有资产都声明) 时, 协议提示还在、工具却被过滤掉: 模型看得见
+			// 使用说明却看不见入口, 每次 run 都零 submitted。这是"EDG 使用率低"
+			// 的结构性原因, 不是模型不选。
+			if t.Name == builtin.PlanNextToolName {
+				if planNextOK {
+					apiTools = append(apiTools, t)
+				}
+				continue
+			}
 			if !e.Config.toolExposedWith(runAllow, t.Name) {
 				continue
 			}
@@ -458,6 +474,63 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 	// 引用核验闸只触发一次: 第二次仍不达标就交付 (审计日志已记下未抓取清单),
 	// 反复要求修订会把一个"证据不足"的报告变成无限循环。
 	citationGateUsed := false
+	// EDG 图状态与主循环同生命周期: 图只活在一次 run 内, nil = 没有活跃图。
+	var edgState *edg.RunState
+	planSubmissions := 0
+	// 工具调用计数: 原生批次与 EDG 快速链共用 (见 ov.MaxToolCalls 那道闸)。
+	toolCallsUsed := 0
+	// 链消息出口分两路:
+	//   - 链内产出的 (assistant/tool_result) 经 rt.emit 直接 append 到 edgPending,
+	//     不经过通道 —— 隔离 run 在链返回前没有排空方, 通道容量只能是"猜每条
+	//     路径产出几条消息", 猜错就永久阻塞;
+	//   - 引擎侧合成的一条消息 (plan_next 受理/拒绝、pre-image 失败、链中止提示)
+	//     仍走 edgCh, 每次 send 后立刻 consumeEDG, 所以容量 1 就是精确值。
+	edgCh := make(chan types.Message, 1)
+	var edgPending []types.Message
+	drainEDG := func() []types.Message {
+		out := edgPending
+		edgPending = nil
+		for {
+			select {
+			case m := <-edgCh:
+				out = append(out, m)
+			default:
+				return out
+			}
+		}
+	}
+	// 把排空到的链消息落 transcript, 并补上 Web 检索计数 —— 链执行的 WebSearch/
+	// WebFetch 不经过下面的原生批次计数, 漏记会让强制联网闸误判"本 run 没联网"。
+	consumeEDG := func() {
+		msgs := drainEDG()
+		for _, m := range msgs {
+			if opts.Transcript != nil {
+				if m.Type == types.MessageTypeAssistant {
+					opts.Transcript.AppendAssistantMessage(m)
+				} else {
+					opts.Transcript.AppendUserMessage(m, e.Config.Cwd, client.Model)
+				}
+			}
+			for _, b := range m.Content {
+				if b.Type != types.ContentBlockToolUse {
+					continue
+				}
+				if b.Name == builtin.WebSearchToolName {
+					webSearchCalls++
+				}
+				switch b.Name {
+				case builtin.WebSearchToolName, builtin.WebFetchToolName:
+					webToolCalls++
+				}
+			}
+		}
+		// 引用账本也要吃这份消息: 链上执行的 WebFetch / Bash curl 若不入账,
+		// CitationGate 的 ledger.unfetched 会把**刚刚抓取过**的 URL 判成未抓取,
+		// 白烧一轮修订; 审计也会把这些有据可查的引用记成"从未返回过"。
+		feedEDGLedger(ledger, msgs)
+	}
+	// 已接受但整 run 未匹配首节点的图, 收尾补 abstained (与主循环同一个 defer)。
+	defer func() { e.edgAuditOpenGraphOnEnd(ctx, edgState) }()
 	responseRepairUsed := false
 	responseRepairPending := false
 	// 运行中入站通道 (21.8.12 P5): 标记"这次 run 能接注入"。
@@ -506,6 +579,35 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			if folded, ok := e.compactIsolated(ctx, messages, client.Model); ok {
 				messages = folded
 				runState.Folds++
+			}
+		}
+
+		// ============ EDG 快速链: 在模型请求之前确定性推进 ============
+		// 位置与主循环一致: 上一轮工具结果已入 messages, 本轮请求尚未组装。
+		// 链上每个节点替代一次本应发生的模型请求; 走不动时自然落到下面的
+		// 正常模型调用, 不需要额外分支。
+		if e.edgActive() && edgState != nil {
+			rt := &edgChainRuntime{
+				runAllow: runAllow, model: client.Model, turnCount: turn, overrides: ov,
+				// 预算计数与原生批次共用: 链上每执行一个节点就占一次工具配额,
+				// 否则带 MaxToolCalls 的隔离 run 会被链多跑 MaxFastSteps 次而不计数。
+				toolCallsUsed: &toolCallsUsed,
+				emit:          func(m types.Message) { edgPending = append(edgPending, m) },
+				decorate: func(tctx *tool.ToolContext) {
+					// 隔离 run 的写入边界/并发写占用/合并闸挂在 ToolContext 上,
+					// 快速链必须与原生批次同源, 否则链里的 Write 是唯一不受限的写。
+					tctx.WriteRoot = writeRoot
+					tctx.BashMerge = bashMerge
+					tctx.WriteClaim = claim
+				},
+			}
+			e.edgRunChainWithRuntime(ctx, edgState, &messages, edgCh, rt)
+			consumeEDG()
+			if rt.terminal != nil {
+				if rt.terminal.Error != nil {
+					return lastAssistantText, rt.terminal.Error
+				}
+				return lastAssistantText, fmt.Errorf("EDG chain terminated: %s", rt.terminal.Reason)
 			}
 		}
 
@@ -838,6 +940,52 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			return lastAssistantText, fmt.Errorf("tool registry not configured, cannot execute %d tool_use blocks", len(toolUseBlocks))
 		}
 
+		// ============ EDG: 拦截 plan_next ============
+		// plan_next 不是真实工具调用, 由引擎就地消费: 校验图、替换 run 级状态、
+		// 回一条受理/拒绝的 tool_result。必须排在 gateToolUsesWith **之前** ——
+		// 它是控制面入口, 不在 runAllow 里 (能力白名单不适用于它), 交给闸门
+		// 只会得到一条"工具不在清单内"的假拒绝。
+		if planNextOK && len(toolUseBlocks) > 0 {
+			kept := make([]types.ContentBlock, 0, len(toolUseBlocks))
+			handled := 0
+			for _, blk := range toolUseBlocks {
+				if blk.Name != builtin.PlanNextToolName {
+					kept = append(kept, blk)
+					continue
+				}
+				// 上限判定必须在**清图之前**: 超限的提交被拒时, 上一张已接受的图
+				// 可能还在推进; 先清再拒会让 run 同时失去旧图与新图 —— 模型只收到
+				// "提交次数超限", 手里却一张计划都不剩, 只能从零重来。
+				planSubmissions++
+				if planSubmissions > edg.MaxPlanSubmissionsPerRun {
+					e.edgAudit(e.edgLifecycle(ctx, nil, "submitted", "", ""))
+					resultMsg := edgToolResult(blk.ID, fmt.Sprintf("plan_next 被拒绝: 本 run 交图次数已超过 %d，请直接使用当前可用工具，不要重复规划。", edg.MaxPlanSubmissionsPerRun), true)
+					messages = append(messages, resultMsg)
+					edgCh <- resultMsg
+					consumeEDG()
+					e.edgAudit(e.edgLifecycle(ctx, nil, "rejected", "plan_submission_limit", ""))
+					handled++
+					continue
+				}
+				// 受理范围内的提交才是"替换": 旧图记一条 aborted 再作废。
+				if edgState != nil {
+					e.edgAudit(e.edgLifecycle(ctx, edgState, "aborted", "replaced_by_new_plan", ""))
+					edgState.Clear()
+				}
+				st, resultMsg := e.edgPlanResult(ctx, blk, e.edgCwd(), runAllow)
+				edgState = st
+				messages = append(messages, resultMsg)
+				edgCh <- resultMsg
+				consumeEDG()
+				handled++
+			}
+			toolUseBlocks = kept
+			if handled > 0 && len(toolUseBlocks) == 0 {
+				// 本次模型回复只交了图: 计一轮, 回模型拿第一个动作。
+				continue
+			}
+		}
+
 		// 8a. 黑/白名单闸: RunIsolated 不经 HookChain, 在这里应用与主循环
 		// ToolGateHook 相同的 toolExposed 语义 — 未获准的 tool_use (含 XML 回退
 		// 提取的凭空调用) 替换为错误 tool_result, 绝不执行.
@@ -855,6 +1003,80 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		}
 		if len(toolUseBlocks) == 0 {
 			continue // 全部被拒: 错误结果已入上下文, 让模型重新选择
+		}
+
+		// 工具调用数预算 (Moqi R-H10): 与主循环同一判据, **执行前**判。
+		// 隔离 run 此前完全没有这道闸 —— 带 MaxToolCalls 的 stage 在 RunIsolated
+		// 里可以无限调工具, 配置看着生效、实际从未通电。快速链的节点也计入
+		// 同一个计数器 (见上面 rt.toolCallsUsed), 两条执行路径共用一份预算。
+		//
+		// 超限时不执行工具, 但必须给每个 tool_use 补一条 error tool_result:
+		// 留下没有结果的 tool_use 会让这段历史再也发不出去。
+		if ov.MaxToolCalls > 0 && toolCallsUsed+len(toolUseBlocks) > ov.MaxToolCalls {
+			for _, blk := range toolUseBlocks {
+				msg := types.Message{
+					Type: types.MessageTypeUser,
+					UUID: internal_hook.GenerateUUID(),
+					Content: []types.ContentBlock{{
+						Type:      types.ContentBlockToolResult,
+						ToolUseID: blk.ID,
+						Content: fmt.Sprintf("⛔ 本 run 的工具调用预算已耗尽 (上限 %d), 该工具未执行。",
+							ov.MaxToolCalls),
+						IsError: true,
+					}},
+					CreatedAt: time.Now(),
+				}
+				messages = append(messages, msg)
+				edgCh <- msg
+				consumeEDG()
+			}
+			logging.For("engine").Warn("工具调用预算耗尽, 终止隔离循环",
+				"limit", ov.MaxToolCalls, "used", toolCallsUsed,
+				"pending", len(toolUseBlocks), "turn", turn)
+			return lastAssistantText, fmt.Errorf("tool call budget exhausted: limit=%d used=%d pending=%d",
+				ov.MaxToolCalls, toolCallsUsed, len(toolUseBlocks))
+		}
+		toolCallsUsed += len(toolUseBlocks)
+
+		// ============ EDG: 把原生批次与图节点对齐 ============
+		// 与主循环同口径: 恰好一个可执行节点、且这个批次 (action + 字面参数)
+		// 与它一致时, 这次调用就是图的首步; 否则整图 abstain —— 模型没按计划
+		// 走, 引擎不替它猜。终止写的 pre-image 必须在执行前拿到, 拿不到就不写。
+		var edgNode *edg.Node
+		var edgPre *edg.PreImage
+		if e.edgActive() && edgState != nil && edgState.Graph != nil && len(toolUseBlocks) > 0 {
+			n, ok := edgMatchBatch(edgState, toolUseBlocks, e.edgCwd())
+			if !ok {
+				e.edgAudit(e.edgLifecycle(ctx, edgState, "native_fallback", "batch_mismatch", "模型批次未匹配唯一可执行节点"))
+				edgState.Clear()
+				edgState = nil
+			} else if edg.IsWriteAction(n.Action) {
+				p, werr := edg.WritePathFromArgs(toolUseBlocks[0].Input, e.edgCwd())
+				if werr == nil {
+					var pi *edg.PreImage
+					pi, werr = edg.CapturePreImage(p)
+					if werr == nil {
+						edgPre = pi
+						edgNode = n
+						edgState.Armed = true
+						e.edgAudit(e.edgLifecycle(ctx, edgState, "armed", "first_node_matched", n.ID))
+					}
+				}
+				if werr != nil {
+					e.edgAudit(e.edgLifecycle(ctx, edgState, "aborted", "preimage_failed", werr.Error()))
+					msg := edgToolResult(toolUseBlocks[0].ID, fmt.Sprintf("终止写未执行: pre-image 失败: %v", werr), true)
+					messages = append(messages, msg)
+					edgCh <- msg
+					consumeEDG()
+					edgState.Clear()
+					edgState = nil
+					continue
+				}
+			} else {
+				edgNode = n
+				edgState.Armed = true
+				e.edgAudit(e.edgLifecycle(ctx, edgState, "armed", "first_node_matched", n.ID))
+			}
 		}
 
 		effectivePerm := e.Config.PermissionMode
@@ -894,32 +1116,21 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		// 但每轮拼一次意味着"这次运行挂了哪些 hook"在循环内部没有一个稳定读数,
 		// 而排错时要问的恰恰是"它到底带了没带"。opts.Hooks 为空时 hookRunner 就是
 		// e.HookRunner 本身 (逐字节等于改造前, 不多构造对象)。
-		var toolObservations chan tool.ToolCallObservation
+		// 观测用互斥切片收集 (不是通道): 通道容量只能猜"每个工具发几条观测",
+		// 猜小了在 RunTools 尚未返回时没有接收方, 直接永久阻塞。
+		var obsMu sync.Mutex
+		var toolObservations []tool.ToolCallObservation
 		if e.TraceStore != nil {
-			toolObservations = make(chan tool.ToolCallObservation, len(toolUseBlocks))
-			tctx.ObserveToolCall = func(obs tool.ToolCallObservation) { toolObservations <- obs }
-		}
-		toolResults := tool.RunTools(ctx, toolUseBlocks, e.Tools, tctx, hookRunner)
-		if toolObservations != nil {
-			close(toolObservations)
-			ids := trace.From(ctx)
-			for obs := range toolObservations {
-				status := "completed"
-				if obs.IsError {
-					status = "error"
-				}
-				e.TraceStore.Write(tracestore.Span{
-					TraceID: ids.RunID, SpanID: internal_hook.GenerateUUID(), ParentID: ids.TurnID,
-					Kind: tracestore.KindToolCall, Name: obs.ToolName, NodeID: ids.NodeID, TurnID: ids.TurnID,
-					InputRef: e.TraceStore.MakeRef(string(obs.Input)), OutputRef: e.TraceStore.MakeRef(obs.Output),
-					Attrs: map[string]any{
-						"status": status, "is_error": obs.IsError, "isolated": true,
-						"permission_mode": string(tctx.PermissionMode), "tool_use_id": obs.ToolUseID,
-					},
-					TS: obs.StartedAt.UnixMilli(), DurMS: obs.Duration.Milliseconds(),
-				})
+			tctx.ObserveToolCall = func(obs tool.ToolCallObservation) {
+				obsMu.Lock()
+				toolObservations = append(toolObservations, obs)
+				obsMu.Unlock()
 			}
 		}
+		toolExecStart := time.Now()
+		toolResults := tool.RunTools(ctx, toolUseBlocks, e.Tools, tctx, hookRunner)
+		toolExecLatency := time.Since(toolExecStart)
+		e.writeToolCallSpans(ctx, takeObservations(&obsMu, &toolObservations), string(tctx.PermissionMode), false)
 		ledger.observeMessages(toolResults)
 		// 入参+结果配对, 只把成功返回的 WebFetch / curl 记为"已抓取"。
 		ledger.observeFetches(toolUseBlocks, toolResults)
@@ -934,6 +1145,13 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			if sink, ok := opts.Transcript.(transcriptMetaSink); ok {
 				e.recordToolResults(sink, toolUseBlocks, toolResults)
 			}
+		}
+
+		// EDG: 首节点回执/审计/失败中止。位置与主循环一致: tool_result 入上下文
+		// 之后, 这样 abort 消息与协议配对完整。
+		if edgNode != nil && edgState != nil {
+			e.edgNodeExecuted(ctx, edgState, edgNode, toolUseBlocks[0].ID, toolResults, toolExecLatency, edgPre, e.edgCwd(), &messages, edgCh)
+			consumeEDG()
 		}
 
 		// H3-2 中间态落盘。位置在**工具结果全部落进 messages 之后** ——
@@ -1170,6 +1388,96 @@ func gateToolUsesWith(cfg *Config, allow map[string]bool, blocks []types.Content
 		})
 	}
 	return allowed, denied
+}
+
+// takeObservations 取走已收集的工具观测并清空收集器 (工具可能在并发 goroutine
+// 里回调, 读取必须持锁)。
+func takeObservations(mu *sync.Mutex, dst *[]tool.ToolCallObservation) []tool.ToolCallObservation {
+	mu.Lock()
+	defer mu.Unlock()
+	out := *dst
+	*dst = nil
+	return out
+}
+
+// feedEDGLedger 把快速链产出的 assistant(tool_use) / user(tool_result) 成对喂给
+// 引用账本。
+//
+// 为什么需要单独一条: 链执行走 edgRunChainWithRuntime, 不经过原生批次的
+// ledger.observeMessages + observeFetches (那两行在 RunTools 返回后才有机会执行)。
+// 漏掉这一步的后果不是"少一条日志" —— CitationGate 会把链上刚抓过的 URL 判成
+// 未抓取并要求模型修订, 而模型无从改起 (它引用的正是自己刚取回的页面)。
+func feedEDGLedger(l *citationLedger, msgs []types.Message) {
+	if l == nil || len(msgs) == 0 {
+		return
+	}
+	var uses []types.ContentBlock
+	useIDs := map[string]struct{}{}
+	for _, m := range msgs {
+		for _, b := range m.Content {
+			if b.Type == types.ContentBlockToolUse && b.ID != "" {
+				uses = append(uses, b)
+				useIDs[b.ID] = struct{}{}
+			}
+		}
+	}
+	if len(useIDs) == 0 {
+		return
+	}
+	// 只收**与本批 tool_use 配对**的 tool_result。引擎自己合成的结果消息
+	// (plan_next 的受理/拒绝、pre-image 失败) 同样带 tool_result 形状, 但内容是
+	// 模型自己写的计划文本 —— 把其中的 URL 记成"见过"会让编造 URL 的审计放过它。
+	var results []types.Message
+	for _, m := range msgs {
+		for _, b := range m.Content {
+			if b.Type != types.ContentBlockToolResult {
+				continue
+			}
+			if _, ok := useIDs[b.ToolUseID]; ok {
+				results = append(results, m)
+				break
+			}
+		}
+	}
+	l.observeMessages(results)
+	l.observeFetches(uses, results)
+}
+
+// writeToolCallSpans 把一批工具调用观测写成 tool_call span 并关闭观测通道。
+//
+// 原生批次与 EDG 快速链共用这一处: 链执行**不产生** toolObservations —— 它走的是
+// edgRunChainWithRuntime, 不经过下面那段原生装配 —— 若只在这里写 span, 链上
+// 执行的工具在 trace 里整段缺失, 事后只能看到"模型少调了一次", 看不到那一步
+// 到底跑了什么。chain=true 时额外打 edg_chain 标签, 便于把确定性执行与模型
+// 批次区分开。
+//
+// 观测由工具执行侧回调写入通道, 汇总统一在调用方 goroutine 里落库: 与原生批次
+// 保持同一口径 (并发安全由通道保证, 不依赖 TraceStore 自身可并发写)。
+func (e *QueryEngine) writeToolCallSpans(ctx context.Context, observations []tool.ToolCallObservation, permissionMode string, chain bool) {
+	if e.TraceStore == nil || len(observations) == 0 {
+		return
+	}
+	ids := trace.From(ctx)
+	for _, obs := range observations {
+		status := "completed"
+		if obs.IsError {
+			status = "error"
+		}
+		attrs := map[string]any{
+			"status": status, "is_error": obs.IsError, "isolated": true,
+			"permission_mode": permissionMode, "tool_use_id": obs.ToolUseID,
+		}
+		if chain {
+			attrs["edg_chain"] = true
+		}
+		e.TraceStore.Write(tracestore.Span{
+			TraceID: ids.RunID, SpanID: internal_hook.GenerateUUID(), ParentID: ids.TurnID,
+			Kind: tracestore.KindToolCall, Name: obs.ToolName, NodeID: ids.NodeID, TurnID: ids.TurnID,
+			InputRef: e.TraceStore.MakeRef(string(obs.Input)), OutputRef: e.TraceStore.MakeRef(obs.Output),
+			Attrs: attrs,
+			TS:    obs.StartedAt.UnixMilli(), DurMS: obs.Duration.Milliseconds(),
+		})
+	}
 }
 
 // MessagesToAPI 把内部 types.Message 列表转换成 API 协议的 APIMessage 列表

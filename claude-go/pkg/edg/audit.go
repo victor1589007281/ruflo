@@ -17,7 +17,7 @@ import (
 type Certificate struct {
 	Time string `json:"ts"`
 	// Event 为空表示旧版节点凭据；新事件包括 submitted/rejected/accepted/armed/
-	// node_executed/completed/aborted/native_fallback。
+	// node_executed/completed/aborted/native_fallback/abstained。
 	Event     string `json:"event,omitempty"`
 	RunID     string `json:"run_id,omitempty"`
 	SessionID string `json:"session_id,omitempty"`
@@ -42,10 +42,19 @@ type Certificate struct {
 	Terminal            bool      `json:"terminal,omitempty"`
 	Reason              string    `json:"reason,omitempty"`
 	Detail              string    `json:"detail,omitempty"`
-	NodesTotal          int       `json:"nodes_total,omitempty"`
-	NodesSucceeded      int       `json:"nodes_succeeded,omitempty"`
-	NodesFailed         int       `json:"nodes_failed,omitempty"`
-	PendingNodes        []string  `json:"pending_nodes,omitempty"`
+	// Fixture 标记这条凭据来自自测/验证探针而不是生产 run。空值 = 生产。
+	//
+	// 为什么必须由执行侧打标: 负样本（故意提交坏图）与真实拒绝在事件字段上
+	// 完全同形, 面板只看得见 "validation_failed"。审计文件本身知道这次 run 是
+	// 探针, 就该把标签写进去; 事后靠 detail 文本猜属于最后手段。
+	// 来源: CLAUDE_GO_EDG_FIXTURE (探针脚本设置), 由 engine.edgFixtureTag 读取,
+	// 首次打标时会记一条 Warn —— 该变量是进程级的, 泄漏到真实部署会让整批凭据
+	// 被面板按"只看生产"过滤掉, 必须在日志里留痕。
+	Fixture        string   `json:"fixture,omitempty"`
+	NodesTotal     int      `json:"nodes_total,omitempty"`
+	NodesSucceeded int      `json:"nodes_succeeded,omitempty"`
+	NodesFailed    int      `json:"nodes_failed,omitempty"`
+	PendingNodes   []string `json:"pending_nodes,omitempty"`
 }
 
 // Digest 返回图的稳定摘要, 用于把同一张图的多条凭据串起来。

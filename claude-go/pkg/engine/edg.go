@@ -12,9 +12,11 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/edg"
@@ -222,6 +224,31 @@ func (e *QueryEngine) auditTeam() string {
 	return e.Config.Team
 }
 
+// edgFixtureOnce 保证进程级 fixture 标记只在第一次打标时告警一次。
+var edgFixtureOnce sync.Once
+
+// edgFixtureTag 返回本 run 的探针标记 (EDG 审计凭据的 fixture 字段)。
+//
+// 优先级: run 级覆盖 (RunOverrides.Fixture) > 进程级环境变量
+// CLAUDE_GO_EDG_FIXTURE。run 级是收口手段: 探针把标签收窄到自己那一次运行,
+// 不让同进程的真实 run 被连坐。环境变量保留作兼容 —— 它是**进程级**作用域,
+// 变量一旦残留在真实部署里 (探针脚本 export 后忘了清、Deployment 残留), 本进程
+// 写出的**每一条**凭据都会被打标, 面板按"只看生产"过滤时整批静默消失。所以
+// 走兜底路径时第一次打标记一条 Warn, 出问题时能在日志里立刻对上。
+func edgFixtureTag(ctx context.Context) string {
+	// RunOverridesFromContext 自己处理 nil ctx。
+	if ov, ok := RunOverridesFromContext(ctx); ok && strings.TrimSpace(ov.Fixture) != "" {
+		return strings.TrimSpace(ov.Fixture)
+	}
+	tag := strings.TrimSpace(os.Getenv("CLAUDE_GO_EDG_FIXTURE"))
+	if tag != "" {
+		edgFixtureOnce.Do(func() {
+			logging.For("engine").Warn("EDG 审计凭据被打上 fixture 标签, 本进程的真实 run 也会被面板当作探针过滤 (来源: CLAUDE_GO_EDG_FIXTURE; 建议改用 RunOverrides.Fixture 收窄到单次 run)", "fixture", tag)
+		})
+	}
+	return tag
+}
+
 func (e *QueryEngine) edgLifecycle(ctx context.Context, st *edg.RunState, event, reason, detail string) edg.Certificate {
 	ids := trace.From(ctx)
 	cert := edg.Certificate{
@@ -229,6 +256,8 @@ func (e *QueryEngine) edgLifecycle(ctx context.Context, st *edg.RunState, event,
 		Role: e.auditRole(), Team: e.auditTeam(), Workflow: e.Config.Workflow,
 		TraceNodeID: ids.NodeID, TurnID: ids.TurnID, CallID: ids.CallID,
 		Reason: reason, Detail: detail,
+		// 自测/探针由 run 级覆盖或 CLAUDE_GO_EDG_FIXTURE 显式打标; 都没有 = 生产。
+		Fixture: edgFixtureTag(ctx),
 	}
 	if st != nil {
 		cert.GraphHash = st.GraphHash
@@ -265,13 +294,25 @@ func (e *QueryEngine) edgPlanResult(ctx context.Context, blk types.ContentBlock,
 		})
 	}
 	if err != nil {
-		cert := e.edgLifecycle(ctx, nil, "rejected", "validation_failed", err.Error())
+		hint := e.edgValidationHint(err, runAllow)
+		detail := err.Error()
+		if hint != "" {
+			detail += "（" + hint + "）"
+		}
+		cert := e.edgLifecycle(ctx, nil, "rejected", "validation_failed", detail)
 		if g != nil {
 			cert.GraphHash = edg.Digest(g)
 			cert.NodesTotal = len(g.Nodes)
 		}
 		e.edgAudit(cert)
-		return nil, edgToolResult(blk.ID, fmt.Sprintf("plan_next 被拒绝: %v", err), true)
+		// 给模型的 tool_result 也带上提示: 只报"未知工具"会让它换一个同样
+		// 未注册的工具重试 (2026-12-11 planning-forge 实测: WebSearch 被拒后
+		// 6 秒内换成 WebFetch 再交一次, 两轮规划全部浪费)。
+		msg := fmt.Sprintf("plan_next 被拒绝: %v", err)
+		if hint != "" {
+			msg += "\n提示: " + hint
+		}
+		return nil, edgToolResult(blk.ID, msg, true)
 	}
 	st := edg.NewRunState(g)
 	st.GraphHash = edg.Digest(g)
@@ -280,6 +321,58 @@ func (e *QueryEngine) edgPlanResult(ctx context.Context, blk types.ContentBlock,
 	logging.For("engine").Info("EDG 图已接受", "nodes", len(g.Nodes), "hash", st.GraphHash)
 	return st, edgToolResult(blk.ID,
 		fmt.Sprintf("图已接受 (%d 个节点)。若本回合已同时调用首节点，引擎会直接核对并执行；否则请按计划调用第一个动作。前驱成功且守卫为真时，后续节点由引擎确定性推进。", len(g.Nodes)), false)
+}
+
+// edgValidationHint 把拒收分类翻译成可执行的修复提示。
+//
+// 只说"未知工具"会把两种完全不同的故障混在一起: 工具名写错 (改图即可) 与
+// 档位/注册表没装这个工具 (改图也没用, 必须改阶段 tool-profile)。提示必须
+// 指向后者时明确点出, 否则模型会不断换一个同样不存在的工具重试。
+func (e *QueryEngine) edgValidationHint(err error, runAllow map[string]bool) string {
+	var ve *edg.ValidationError
+	if !errors.As(err, &ve) {
+		return ""
+	}
+	switch ve.Kind {
+	case edg.ValidationToolNotAllowed:
+		return fmt.Sprintf("工具 %q 已注册, 但被本 run 的工具白名单排除; 请改用白名单内的工具, 或逐步直接调用该步骤", ve.Action)
+	case edg.ValidationUnknownTool:
+		if e == nil || e.Tools == nil {
+			return "工具注册表未就绪"
+		}
+		missingWeb := 0
+		for _, name := range []string{builtin.WebSearchToolName, builtin.WebFetchToolName} {
+			if _, ok := e.Tools.Get(name); !ok {
+				missingWeb++
+			}
+		}
+		if missingWeb == 2 {
+			return fmt.Sprintf("当前工具表未注册 WebSearch/WebFetch (共 %d 个工具, 典型为 coding 档)。"+
+				"若本阶段确实需要联网, 请检查角色的 tool-profile 是否应为 analysis/research; 改图里换工具名不会生效", e.Tools.Count())
+		}
+		return fmt.Sprintf("工具 %q 未注册到本会话工具表 (共 %d 个工具); 请只使用已注册的工具, 或让装配方把该工具加入当前 tool-profile", ve.Action, e.Tools.Count())
+	case edg.ValidationToolNotReadOnly:
+		// 校验文案本身已经点名"哪些命令算只读、写盘命令该逐步直接调用", 这里
+		// 不再叠加 —— 但必须显式列出: 新增分类若只靠 default 走空, 看起来像
+		// "提示已覆盖", 实际什么也没说。
+		return ""
+	default:
+		return ""
+	}
+}
+
+// edgAuditOpenGraphOnEnd 在 run 结束收尾时补一条 abstained。
+//
+// 语义: 图已 accepted, 但整个 run 没有出现与唯一可执行节点完全匹配的工具
+// 调用。此前这种情形只有 accepted 一条记录, 面板无法把它与"执行到一半"或
+// "正在等首步"区分开 —— accepted 看起来是健康状态, 实际那轮规划是纯开销。
+// native_fallback 覆盖的是"模型调了别的工具"; 本函数覆盖"模型没交首节点就结束"。
+func (e *QueryEngine) edgAuditOpenGraphOnEnd(ctx context.Context, st *edg.RunState) {
+	if st == nil || st.Graph == nil || st.Armed {
+		return
+	}
+	e.edgAudit(e.edgLifecycle(ctx, st, "abstained", "run_ended_without_match",
+		"图已接受, 但本次 run 结束前没有出现与唯一可执行节点完全匹配的工具调用"))
 }
 
 // edgMatchBatch 判断模型的这一批工具调用是否恰好等于当前唯一可执行节点。
@@ -331,6 +424,29 @@ type edgChainRuntime struct {
 	toolCallsUsed  *int
 	turnToolSigs   *[]internal_hook.ToolSig
 	terminal       *types.Terminal
+	// decorate 在 newToolContext 之后补齐调用路径的 run 级约束。
+	//
+	// 主循环不需要: 它的写入边界/并发写占用由 PermChecker 与引擎字段承担。
+	// 隔离 run (RunIsolated) 把这些约束放在 ToolContext 上 (WriteRoot/BashMerge/
+	// WriteClaim), 快速链若只走 newToolContext 就会绕过它们 —— 那会让"EDG 链里
+	// 的一次 Write"成为唯一不受工作区限制的写路径。
+	decorate func(*tool.ToolContext)
+	// emit 是链消息出口。非空时**直接交给调用方**, 不再走有界通道。
+	//
+	// 隔离 run 在链返回前没有并发排空方: 任何容量上限都等于"多产出一条消息就
+	// 永久阻塞", 而容量界依赖"每步 RunTools 恰好返回 1 条消息"这种外部假设。
+	// 交给一个同步收集器 (切片 append) 后, 这个假设连同容量推导一起消失。
+	// 主循环保持 ch (它本来就有并发消费方)。
+	emit func(types.Message)
+}
+
+// out 把链内产生的一条消息送出口。
+func (rt *edgChainRuntime) out(ch chan<- types.Message, m types.Message) {
+	if rt != nil && rt.emit != nil {
+		rt.emit(m)
+		return
+	}
+	ch <- m
 }
 
 // edgRunChain 保留既有测试入口；生产路径使用 edgRunChainWithRuntime。
@@ -363,21 +479,21 @@ func (e *QueryEngine) edgRunChainWithRuntime(ctx context.Context, st *edg.RunSta
 				e.edgAudit(e.edgLifecycle(ctx, st, "completed", "", ""))
 				st.Graph = nil // 保留回执供本 run 调试，图本身不再复用。
 			} else {
-				e.edgAbort(ctx, st, messages, ch, "no_unique_candidate", fmt.Sprintf("可执行候选数=%d", len(cands)))
+				e.edgAbort(ctx, st, messages, ch, rt, "no_unique_candidate", fmt.Sprintf("可执行候选数=%d", len(cands)))
 			}
 			return
 		}
 		n := cands[0]
 		if !e.Config.toolExposedWith(rt.runAllow, n.Action) {
-			e.edgAbort(ctx, st, messages, ch, "tool_not_allowed", n.Action)
+			e.edgAbort(ctx, st, messages, ch, rt, "tool_not_allowed", n.Action)
 			return
 		}
 		if st.Substitutions >= edg.MaxSubstitutionsPerRun {
-			e.edgAbort(ctx, st, messages, ch, "substitution_limit", fmt.Sprintf("上限=%d", edg.MaxSubstitutionsPerRun))
+			e.edgAbort(ctx, st, messages, ch, rt, "substitution_limit", fmt.Sprintf("上限=%d", edg.MaxSubstitutionsPerRun))
 			return
 		}
 		if rt.overrides.MaxToolCalls > 0 && rt.toolCallsUsed != nil && *rt.toolCallsUsed+1 > rt.overrides.MaxToolCalls {
-			e.edgAbort(ctx, st, messages, ch, "tool_budget_exhausted", fmt.Sprintf("上限=%d", rt.overrides.MaxToolCalls))
+			e.edgAbort(ctx, st, messages, ch, rt, "tool_budget_exhausted", fmt.Sprintf("上限=%d", rt.overrides.MaxToolCalls))
 			rt.terminal = &types.Terminal{Reason: internal_hook.RunBudgetExhaustedReason,
 				Error: fmt.Errorf("tool call budget exhausted during EDG chain: limit=%d used=%d", rt.overrides.MaxToolCalls, *rt.toolCallsUsed)}
 			return
@@ -387,12 +503,12 @@ func (e *QueryEngine) edgRunChainWithRuntime(ctx context.Context, st *edg.RunSta
 		if edg.IsWriteAction(n.Action) {
 			p, err := edg.WritePathFromArgs(n.LiteralArgs, cwd)
 			if err != nil {
-				e.edgAbort(ctx, st, messages, ch, "write_path_rejected", err.Error())
+				e.edgAbort(ctx, st, messages, ch, rt, "write_path_rejected", err.Error())
 				return
 			}
 			pi, err := edg.CapturePreImage(p)
 			if err != nil {
-				e.edgAbort(ctx, st, messages, ch, "preimage_failed", err.Error())
+				e.edgAbort(ctx, st, messages, ch, rt, "preimage_failed", err.Error())
 				return
 			}
 			pre = pi
@@ -410,7 +526,24 @@ func (e *QueryEngine) edgRunChainWithRuntime(ctx context.Context, st *edg.RunSta
 		}
 		start := time.Now()
 		tctx := e.newToolContext(ctx, *messages, rt.model, rt.overrides, e.edgPermissionMode(rt.runAllow))
+		if rt.decorate != nil {
+			rt.decorate(tctx)
+		}
+		// 链执行的工具调用也要落 trace span: 与原生批次同一口径, 否则"确定性执行"
+		// 这一步在轨迹里完全不可见。用互斥切片而不是通道收集 —— 通道容量只能猜
+		// "一次调用发几条观测", 猜小了会在 RunTools 未返回时永久阻塞 (没有接收方),
+		// 猜大了也没消除"工具在返回后异步回调"时 close 后 send 的 panic。
+		var obsMu sync.Mutex
+		var observations []tool.ToolCallObservation
+		if e.TraceStore != nil {
+			tctx.ObserveToolCall = func(obs tool.ToolCallObservation) {
+				obsMu.Lock()
+				observations = append(observations, obs)
+				obsMu.Unlock()
+			}
+		}
 		results := tool.RunTools(ctx, []types.ContentBlock{block}, e.Tools, tctx, e.HookRunner)
+		e.writeToolCallSpans(ctx, takeObservations(&obsMu, &observations), string(tctx.PermissionMode), true)
 		dur := time.Since(start)
 		if rt.toolCallsUsed != nil {
 			*rt.toolCallsUsed++
@@ -421,7 +554,7 @@ func (e *QueryEngine) edgRunChainWithRuntime(ctx context.Context, st *edg.RunSta
 		asst := types.Message{Type: types.MessageTypeAssistant, UUID: internal_hook.GenerateUUID(),
 			Content: []types.ContentBlock{block}, CreatedAt: time.Now()}
 		*messages = append(*messages, asst)
-		ch <- asst
+		rt.out(ch, asst)
 		if e.SessionStore != nil {
 			e.SessionStore.AppendAssistantMessage(asst)
 		}
@@ -472,17 +605,17 @@ func (e *QueryEngine) edgRunChainWithRuntime(ctx context.Context, st *edg.RunSta
 
 		for _, m := range results {
 			*messages = append(*messages, m)
-			ch <- m
+			rt.out(ch, m)
 		}
 		emitToolDoneEvents(rt.streamCh, []types.ContentBlock{block}, results)
 		e.recordToolResults(rt.transcriptSink, []types.ContentBlock{block}, results)
 
 		if rt.terminal != nil {
-			e.edgAbort(ctx, st, messages, ch, "post_tool_hook_terminal", rt.terminal.Reason)
+			e.edgAbort(ctx, st, messages, ch, rt, "post_tool_hook_terminal", rt.terminal.Reason)
 			return
 		}
 		if !success {
-			e.edgAbort(ctx, st, messages, ch, failReason, fmt.Sprintf("节点=%s action=%s", n.ID, n.Action))
+			e.edgAbort(ctx, st, messages, ch, rt, failReason, fmt.Sprintf("节点=%s action=%s", n.ID, n.Action))
 			return
 		}
 		if edg.IsWriteAction(n.Action) {
@@ -497,7 +630,7 @@ func (e *QueryEngine) edgRunChainWithRuntime(ctx context.Context, st *edg.RunSta
 
 // edgAbort 把中止变成模型可见事实，并在清图前落审计。返回模型后它可以直接
 // 看到哪些步骤已做、哪些没做，不需要从缺失的 tool_result 反推世界状态。
-func (e *QueryEngine) edgAbort(ctx context.Context, st *edg.RunState, messages *[]types.Message, ch chan<- types.Message, reason, detail string) {
+func (e *QueryEngine) edgAbort(ctx context.Context, st *edg.RunState, messages *[]types.Message, ch chan<- types.Message, rt *edgChainRuntime, reason, detail string) {
 	if st == nil || st.Graph == nil {
 		return
 	}
@@ -518,7 +651,10 @@ func (e *QueryEngine) edgAbort(ctx context.Context, st *edg.RunState, messages *
 	msg := types.Message{Type: types.MessageTypeUser, UUID: internal_hook.GenerateUUID(),
 		Content: []types.ContentBlock{{Type: types.ContentBlockText, Text: text}}, IsMeta: true, CreatedAt: time.Now()}
 	*messages = append(*messages, msg)
-	ch <- msg
+	// 走 rt.out 而不是裸 ch: 隔离 run 的链在返回前没有排空方, 容量 1 的通道
+	// 只够容纳"一次中止"这一条; 交给 emit 后, 中止消息与链内其它消息同一出口,
+	// 通道容量不再是隐含约定。
+	rt.out(ch, msg)
 	st.Clear()
 }
 
@@ -544,7 +680,9 @@ func (e *QueryEngine) edgNodeExecuted(ctx context.Context, st *edg.RunState, n *
 	}
 	e.edgAudit(cert)
 	if !success {
-		e.edgAbort(ctx, st, messages, ch, failReason, fmt.Sprintf("节点=%s action=%s", n.ID, n.Action))
+		// 原生批次路径: 没有链 runtime, ch 由主循环/隔离 run 的调用点传进来
+		// (隔离 run 在本函数返回后立刻 consumeEDG), 直写即可。
+		e.edgAbort(ctx, st, messages, ch, nil, failReason, fmt.Sprintf("节点=%s action=%s", n.ID, n.Action))
 		return
 	}
 	if edg.IsWriteAction(n.Action) {

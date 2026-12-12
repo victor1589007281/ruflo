@@ -13,6 +13,33 @@ import (
 // 不了创作成本。
 const MaxNodes = 8
 
+// ValidationErrorKind 是拒收原因的可判别分类。
+//
+// 为什么需要分类而不是只拼字符串: 提交侧要把"工具没注册 (档位/白名单装错)"
+// 与"参数不是只读"分开给出修复提示 —— 两者对模型和装配方是完全不同的动作。
+// 错误文案保持不变, 只是给调用方一个 errors.As 的抓手。
+type ValidationErrorKind string
+
+const (
+	ValidationUnknownTool     ValidationErrorKind = "unknown_tool"
+	ValidationToolNotAllowed  ValidationErrorKind = "tool_not_allowed"
+	ValidationToolNotReadOnly ValidationErrorKind = "tool_not_read_only"
+)
+
+// ValidationError 携带拒收分类与触发节点/动作, Error() 与原文案逐字一致。
+type ValidationError struct {
+	Kind   ValidationErrorKind
+	NodeID string
+	Action string
+	msg    string
+}
+
+func (e *ValidationError) Error() string { return e.msg }
+
+func validationError(kind ValidationErrorKind, nodeID, action, format string, args ...any) *ValidationError {
+	return &ValidationError{Kind: kind, NodeID: nodeID, Action: action, msg: fmt.Sprintf(format, args...)}
+}
+
 // 结构化写工具名。只有这两个能作为终止写; Bash 永远不是写通道。
 const (
 	WriteToolName      = "Write"
@@ -119,11 +146,13 @@ func ValidateWithPolicy(g *Graph, reg *tool.Registry, cwd string, allowed func(s
 	for i := range g.Nodes {
 		n := &g.Nodes[i]
 		if allowed != nil && !allowed(n.Action) {
-			return fmt.Errorf("节点 %s 的工具 %q 不在本会话可用范围内", n.ID, n.Action)
+			return validationError(ValidationToolNotAllowed, n.ID, n.Action,
+				"节点 %s 的工具 %q 不在本会话可用范围内", n.ID, n.Action)
 		}
 		t, ok := reg.Get(n.Action)
 		if !ok {
-			return fmt.Errorf("节点 %s 引用了未知工具 %q", n.ID, n.Action)
+			return validationError(ValidationUnknownTool, n.ID, n.Action,
+				"节点 %s 引用了未知工具 %q", n.ID, n.Action)
 		}
 		if IsWriteAction(n.Action) {
 			writeNodes++
@@ -136,9 +165,10 @@ func ValidateWithPolicy(g *Graph, reg *tool.Registry, cwd string, allowed func(s
 			continue
 		}
 		if !t.IsReadOnly(n.LiteralArgs) {
-			return fmt.Errorf("节点 %s 的工具 %q 在当前参数下不是只读的, 不能进入决策图。"+
-				"图内中间节点只能用只读命令 (ls/cat/grep/find/head/tail/wc/stat/git status|log|diff|show 等, 可用管道); "+
-				"构建/测试/安装这类会写盘的命令请逐步直接调用, 不要放进图里", n.ID, n.Action)
+			return validationError(ValidationToolNotReadOnly, n.ID, n.Action,
+				"节点 %s 的工具 %q 在当前参数下不是只读的, 不能进入决策图。"+
+					"图内中间节点只能用只读命令 (ls/cat/grep/find/head/tail/wc/stat/git status|log|diff|show 等, 可用管道); "+
+					"构建/测试/安装这类会写盘的命令请逐步直接调用, 不要放进图里", n.ID, n.Action)
 		}
 	}
 
