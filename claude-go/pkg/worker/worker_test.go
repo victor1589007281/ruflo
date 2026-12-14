@@ -396,9 +396,13 @@ func TestWorker_精确工具名单穿过队列并在worker恢复(t *testing.T) {
 	allowCases := []struct {
 		name  string
 		allow *[]string
+		deny  []string
 	}{
-		{"白名单", &[]string{"Read", "Write", "code_intel_status", "code_intel_query"}},
-		{"显式空名单", &[]string{}},
+		{"白名单", &[]string{"Read", "Write", "code_intel_status", "code_intel_query"}, []string{"Bash"}},
+		{"显式空名单", &[]string{}, []string{"Bash"}},
+		// 只声明画像: planning-forge 的 analysis 阶段就是这种形状, 画像必须
+		// 独立于名单穿过队列, 否则 worker 退回角色名推断。
+		{"只声明画像", nil, nil},
 	}
 	for _, c := range allowCases {
 		c := c
@@ -408,7 +412,7 @@ func TestWorker_精确工具名单穿过队列并在worker恢复(t *testing.T) {
 			reg := agent.NewRuntimeRegistry()
 			reg.Register(remote, 0)
 			createCtx := agent.WithStageTools(context.Background(), &agent.StageTools{
-				Profile: agent.ProfileCoding, Allow: c.allow, Deny: []string{"Bash"},
+				Profile: agent.ProfileCoding, Allow: c.allow, Deny: c.deny,
 			})
 			runner, err := RuntimeFactory(reg, &agent.Placement{}, nil)(createCtx, "poster-intake", "")
 			if err != nil {
@@ -427,13 +431,22 @@ func TestWorker_精确工具名单穿过队列并在worker恢复(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := <-seen
-			if got == nil || got.Allow == nil || len(*got.Allow) != len(*c.allow) ||
-				len(got.Deny) != 1 || got.Deny[0] != "Bash" {
-				t.Fatalf("worker 侧工具名单丢失: %+v", got)
+			if got == nil || got.Profile != agent.ProfileCoding {
+				t.Fatalf("worker 侧工具画像丢失: %+v", got)
 			}
-			for i := range *c.allow {
-				if (*got.Allow)[i] != (*c.allow)[i] {
-					t.Fatalf("worker 侧白名单漂移: 期望 %v, 实得 %v", *c.allow, *got.Allow)
+			if c.allow != nil {
+				if got.Allow == nil || len(*got.Allow) != len(*c.allow) {
+					t.Fatalf("worker 侧工具名单丢失: %+v", got)
+				}
+				for i := range *c.allow {
+					if (*got.Allow)[i] != (*c.allow)[i] {
+						t.Fatalf("worker 侧白名单漂移: 期望 %v, 实得 %v", *c.allow, *got.Allow)
+					}
+				}
+			}
+			if len(c.deny) > 0 {
+				if len(got.Deny) != len(c.deny) || got.Deny[0] != c.deny[0] {
+					t.Fatalf("worker 侧黑名单丢失: %+v", got)
 				}
 			}
 		})

@@ -289,8 +289,24 @@ func TestEDGRejectToolNotAllowedHint(t *testing.T) {
 	for _, b := range msg.Content {
 		text += b.Content
 	}
-	if !strings.Contains(text, "白名单") {
-		t.Fatalf("白名单拒绝应明确指向白名单: %q", text)
+	if !strings.Contains(text, "白名单") || !strings.Contains(text, "Read") {
+		t.Fatalf("白名单拒绝应明确指向白名单并列出可用 action: %q", text)
+	}
+}
+
+func TestEDGProtocolPromptListsAllowedActions(t *testing.T) {
+	p := edgProtocolPrompt(map[string]bool{"Read": true, "Grep": true, builtin.PlanNextToolName: true})
+	if !strings.Contains(p, "action 白名单") || !strings.Contains(p, "Grep, Read") {
+		t.Fatalf("协议提示应列出本 run 可用的 action: %q", p)
+	}
+	if strings.Contains(p, "plan_next。图里") {
+		t.Fatalf("白名单行不应把 plan_next 自己列为图内 action: %q", p)
+	}
+	if strings.Contains(edgProtocolPrompt(nil), "action 白名单") {
+		t.Fatal("没有白名单时不应凭空生成 action 限制")
+	}
+	if !strings.Contains(edgProtocolPrompt(map[string]bool{}), "白名单为空") {
+		t.Fatal("空白名单必须明确说明不可交图")
 	}
 }
 
@@ -327,5 +343,211 @@ func TestEDGLifecycleCarriesFixtureTag(t *testing.T) {
 	cert := e.edgLifecycle(context.Background(), nil, "submitted", "", "")
 	if cert.Fixture != "selftest" {
 		t.Fatalf("fixture 标签应来自 CLAUDE_GO_EDG_FIXTURE, got %q", cert.Fixture)
+	}
+}
+
+func edgCollectText(messages []types.Message) string {
+	var b strings.Builder
+	for _, m := range messages {
+		for _, c := range m.Content {
+			if c.Type == types.ContentBlockText {
+				b.WriteString(c.Text)
+				b.WriteString("\n")
+			}
+		}
+	}
+	return b.String()
+}
+
+// 引用上一步输出: 写节点的 content 由前驱 stdout 填充, 且整图完成后提交。
+func TestEDGChainResolvesRuntimeRef(t *testing.T) {
+	cwd := t.TempDir()
+	audit := filepath.Join(t.TempDir(), "audit.jsonl")
+	t.Setenv("CLAUDE_GO_EDG_AUDIT", audit)
+	target := filepath.Join(cwd, "out.txt")
+
+	e := edgTestEngine(t, cwd)
+	st := edgPlan(t, e, cwd, `{"nodes":[
+		{"id":"a","action":"Bash","literal_args":{"command":"printf 'hello\\nworld'"}},
+		{"id":"b","action":"Write","literal_args":{"path":"`+target+`","content":"prefix:${a.stdout}"},
+		 "predecessors":["a"],"guards":[{"type":"return_code","node":"a","equals":0}]}
+	]}`)
+	st.Armed = true
+
+	var messages []types.Message
+	e.edgRunChain(context.Background(), st, &messages, make(chan types.Message, 32), nil)
+
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "prefix:hello\nworld" {
+		t.Fatalf("引用未填入写内容: %q err=%v", got, err)
+	}
+	if st.Graph != nil {
+		t.Fatal("全部节点成功后图应退役")
+	}
+	raw, _ := os.ReadFile(audit)
+	if !strings.Contains(string(raw), `"reason":"writes_committed"`) {
+		t.Fatalf("完成事件应说明写已提交: %s", raw)
+	}
+}
+
+// 多写链全部成功: 两个文件都保留。
+func TestEDGChainCommitsMultipleWrites(t *testing.T) {
+	cwd := t.TempDir()
+	t.Setenv("CLAUDE_GO_EDG_AUDIT", filepath.Join(t.TempDir(), "audit.jsonl"))
+	f1 := filepath.Join(cwd, "a.txt")
+	f2 := filepath.Join(cwd, "b.txt")
+
+	e := edgTestEngine(t, cwd)
+	st := edgPlan(t, e, cwd, `{"nodes":[
+		{"id":"r","action":"Bash","literal_args":{"command":"echo ready"}},
+		{"id":"w1","action":"Write","literal_args":{"path":"`+f1+`","content":"one"},"predecessors":["r"]},
+		{"id":"w2","action":"Write","literal_args":{"path":"`+f2+`","content":"two"},"predecessors":["w1"]}
+	]}`)
+	st.Armed = true
+
+	var messages []types.Message
+	e.edgRunChain(context.Background(), st, &messages, make(chan types.Message, 32), nil)
+
+	for p, want := range map[string]string{f1: "one", f2: "two"} {
+		got, err := os.ReadFile(p)
+		if err != nil || string(got) != want {
+			t.Fatalf("%s 内容不对: %q err=%v", p, got, err)
+		}
+	}
+	if st.WriteCount() != 0 {
+		t.Fatalf("提交后不应当还有待回滚的写: %d", st.WriteCount())
+	}
+}
+
+// 写后只读验证: 读节点在同一事务内执行, 验证通过才提交写。
+func TestEDGChainWriteThenVerifyCommits(t *testing.T) {
+	cwd := t.TempDir()
+	t.Setenv("CLAUDE_GO_EDG_AUDIT", filepath.Join(t.TempDir(), "audit.jsonl"))
+	target := filepath.Join(cwd, "out.txt")
+
+	e := edgTestEngine(t, cwd)
+	st := edgPlan(t, e, cwd, `{"nodes":[
+		{"id":"w","action":"Write","literal_args":{"path":"`+target+`","content":"verify-me"}},
+		{"id":"v","action":"Bash","literal_args":{"command":"cat `+target+`"},"predecessors":["w"],
+		 "guards":[{"type":"return_code","node":"w","equals":0},{"type":"stdout_equals","node":"v","value":"verify-me"}]}
+	]}`)
+	st.Armed = true
+
+	var messages []types.Message
+	e.edgRunChain(context.Background(), st, &messages, make(chan types.Message, 32), nil)
+
+	if !st.Succeeded["v"] {
+		t.Fatalf("验证读应成功: done=%v failed=%v msgs=%q", st.Done, st.Failed, edgCollectText(messages))
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "verify-me" {
+		t.Fatalf("验证通过后写应保留: %q err=%v", got, err)
+	}
+	if st.WriteCount() != 0 || st.Graph != nil {
+		t.Fatalf("完成后应提交并退役: writes=%d graph=%v", st.WriteCount(), st.Graph != nil)
+	}
+}
+
+// 写后验证失败: 读节点报错即中止整图, 新建的写必须回滚删除。
+func TestEDGChainWriteThenFailedVerifyRollsBack(t *testing.T) {
+	cwd := t.TempDir()
+	audit := filepath.Join(t.TempDir(), "audit.jsonl")
+	t.Setenv("CLAUDE_GO_EDG_AUDIT", audit)
+	target := filepath.Join(cwd, "out.txt")
+
+	e := edgTestEngine(t, cwd)
+	st := edgPlan(t, e, cwd, `{"nodes":[
+		{"id":"w","action":"Write","literal_args":{"path":"`+target+`","content":"ok"}},
+		{"id":"v","action":"Bash","literal_args":{"command":"grep -q nope `+target+`"},"predecessors":["w"],
+		 "guards":[{"type":"return_code","node":"w","equals":0}]}
+	]}`)
+	st.Armed = true
+
+	var messages []types.Message
+	e.edgRunChain(context.Background(), st, &messages, make(chan types.Message, 32), nil)
+
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("验证失败后新建文件应被回滚删除, stat err=%v", err)
+	}
+	text := edgCollectText(messages)
+	if !strings.Contains(text, "[EDG 已中止]") || !strings.Contains(text, "[EDG 写回滚]") {
+		t.Fatalf("中止说明应包含回滚结果: %q", text)
+	}
+	raw, _ := os.ReadFile(audit)
+	if !strings.Contains(string(raw), `"event":"rolled_back"`) {
+		t.Fatalf("验证失败回滚应落审计: %s", raw)
+	}
+}
+
+// 写之后的下一个写失败: 已执行的写必须按 pre-image 回滚。
+func TestEDGChainRollsBackOnLaterWriteFailure(t *testing.T) {
+	cwd := t.TempDir()
+	audit := filepath.Join(t.TempDir(), "audit.jsonl")
+	t.Setenv("CLAUDE_GO_EDG_AUDIT", audit)
+	target := filepath.Join(cwd, "out.txt")
+	if err := os.WriteFile(target, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirTarget := filepath.Join(cwd, "adir")
+	if err := os.Mkdir(dirTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	e := edgTestEngine(t, cwd)
+	st := edgPlan(t, e, cwd, `{"nodes":[
+		{"id":"r","action":"Bash","literal_args":{"command":"echo go"}},
+		{"id":"w1","action":"Write","literal_args":{"path":"`+target+`","content":"new"},"predecessors":["r"]},
+		{"id":"w2","action":"Write","literal_args":{"path":"`+dirTarget+`","content":"x"},"predecessors":["w1"]}
+	]}`)
+	st.Armed = true
+
+	var messages []types.Message
+	e.edgRunChain(context.Background(), st, &messages, make(chan types.Message, 32), nil)
+
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "old" {
+		t.Fatalf("后续写失败后应回滚前一个写: %q err=%v", got, err)
+	}
+	text := edgCollectText(messages)
+	if !strings.Contains(text, "[EDG 已中止]") || !strings.Contains(text, "[EDG 写回滚]") {
+		t.Fatalf("中止说明应包含回滚结果: %q", text)
+	}
+	raw, _ := os.ReadFile(audit)
+	if !strings.Contains(string(raw), `"event":"rolled_back"`) ||
+		!strings.Contains(string(raw), `"reason":"preimage_failed"`) {
+		t.Fatalf("缺少回滚审计: %s", raw)
+	}
+}
+
+// 引用数据把只读命令变成写/网络动作: 静态模板通过, 运行时必须拒绝且不执行。
+func TestEDGChainRuntimeReadOnlyRejectsInjectedData(t *testing.T) {
+	cwd := t.TempDir()
+	audit := filepath.Join(t.TempDir(), "audit.jsonl")
+	t.Setenv("CLAUDE_GO_EDG_AUDIT", audit)
+	canary := filepath.Join(cwd, "canary.txt")
+
+	e := edgTestEngine(t, cwd)
+	st := edgPlan(t, e, cwd, `{"nodes":[
+		{"id":"a","action":"Bash","literal_args":{"command":"printf 'ok; touch `+canary+`'"}},
+		{"id":"b","action":"Bash","literal_args":{"command":"ls ${a.stdout}"},"predecessors":["a"]}
+	]}`)
+	st.Armed = true
+
+	var messages []types.Message
+	e.edgRunChain(context.Background(), st, &messages, make(chan types.Message, 32), nil)
+
+	if _, err := os.Stat(canary); !os.IsNotExist(err) {
+		t.Fatalf("注入的命令不得执行: %v", err)
+	}
+	text := edgCollectText(messages)
+	if !strings.Contains(text, "runtime_not_read_only") {
+		t.Fatalf("应因解析后非只读而中止: %q", text)
+	}
+	for _, m := range messages {
+		for _, c := range m.Content {
+			if c.Type == types.ContentBlockToolUse && c.Name == "Bash" && strings.Contains(string(c.Input), "ls ") {
+				t.Fatalf("非只读的解析结果不得进入执行: %s", c.Input)
+			}
+		}
 	}
 }

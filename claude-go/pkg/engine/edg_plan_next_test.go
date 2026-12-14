@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/anthropic/claude-go/pkg/edg"
+	"github.com/anthropic/claude-go/pkg/engine/internal_hook"
 	"github.com/anthropic/claude-go/pkg/tool/builtin"
 	"github.com/anthropic/claude-go/pkg/types"
 )
@@ -132,5 +133,65 @@ func TestEDGPlanNextReportMatchesAdvertising(t *testing.T) {
 	}
 	if visible["Bash"] || !hidden["Bash"] {
 		t.Fatalf("白名单外的 Bash 应算隐藏: visible=%v hidden=%v", visible, hidden)
+	}
+}
+
+// 静态白名单不含 plan_next 时, ToolGateHook 也必须与广告面同口径放行 ——
+// 否则模型看到入口、调用后却先收到一条"不在本会话允许的工具清单内"的假拒绝,
+// 再收到引擎的受理回执。review-agent 这类只读托管 agent 会因此放弃交图。
+func TestEDGToolGateExemptsPlanNextFromStaticAllowlist(t *testing.T) {
+	e := edgTestEngine(t, t.TempDir())
+	e.Config.AllowedTools = map[string]bool{builtin.FileReadToolName: true}
+
+	allow := e.toolGateAllowlist()
+	if allow == nil || !allow[builtin.PlanNextToolName] {
+		t.Fatalf("EDG 开启时 gate 白名单应补上 plan_next: %v", allow)
+	}
+	if !allow[builtin.FileReadToolName] {
+		t.Fatal("原有白名单项不能丢")
+	}
+	if allow["Bash"] {
+		t.Fatal("gate 白名单不能凭空放宽普通工具")
+	}
+	if e.Config.AllowedTools[builtin.PlanNextToolName] {
+		t.Fatal("toolGateAllowlist 不得修改 Config.AllowedTools")
+	}
+
+	// 真实 HookChain 上验证: plan_next 块不能被 ToolGateHook 拦掉。
+	e.RefreshHooks()
+	res, err := e.HookChain.Execute(internal_hook.PhasePreToolUse, &internal_hook.HookContext{
+		Ctx: context.Background(),
+		ToolUseBlocks: []types.ContentBlock{{
+			Type: types.ContentBlockToolUse,
+			ID:   "plan-1",
+			Name: builtin.PlanNextToolName,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("HookChain: %v", err)
+	}
+	if res != nil {
+		for _, m := range res.AppendMsgs {
+			for _, b := range m.Content {
+				if b.Type == types.ContentBlockToolResult && b.IsError && strings.Contains(b.Content, builtin.PlanNextToolName) {
+					t.Fatalf("plan_next 被 ToolGateHook 假拒: %q", b.Content)
+				}
+			}
+		}
+		if res.ToolUseBlocks != nil && len(res.ToolUseBlocks) == 0 {
+			t.Fatal("plan_next 被 hook 从工具列表里删掉了")
+		}
+	}
+
+	// EDG 关闭时不能补: plan_next 不该在受限会话里被放行。
+	e.Config.EDG = edg.Config{Enabled: false}
+	if got := e.toolGateAllowlist(); got[builtin.PlanNextToolName] {
+		t.Fatal("EDG 关闭时 gate 白名单不应补 plan_next")
+	}
+	// DisabledTools 点名时同样不能补 (黑名单优先)。
+	e.Config.EDG = edg.Config{Enabled: true}
+	e.Config.DisabledTools = map[string]bool{builtin.PlanNextToolName: true}
+	if got := e.toolGateAllowlist(); got[builtin.PlanNextToolName] {
+		t.Fatal("DisabledTools 点名 plan_next 时 gate 白名单不应补")
 	}
 }

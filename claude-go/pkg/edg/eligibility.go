@@ -76,8 +76,15 @@ func SelfGuardsPassed(n *Node, r *types.ToolReceipt, cwd string) bool {
 func guardHolds(g Guard, r *types.ToolReceipt, cwd string) bool {
 	switch g.Type {
 	case GuardReturnCode:
-		if g.Equals == nil || r == nil || r.ExitCode == nil {
+		if g.Equals == nil || r == nil {
 			return false
+		}
+		// Write/Read/Grep 这类结构化工具没有进程退出码。它们的成功由 IsError
+		// 表达, 因此 return_code=0 等价于"调用成功"; 其它取值不可能成立。
+		// 不这样处理, 模型给写节点补一个 return_code 守卫就会让后继永远不可执行,
+		// 表现为难以理解的 no_unique_candidate。
+		if r.ExitCode == nil {
+			return !r.IsError && *g.Equals == 0
 		}
 		return *r.ExitCode == *g.Equals
 	case GuardStdoutContains:

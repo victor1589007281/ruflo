@@ -344,7 +344,7 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 	// 避免"工具在表里但没有使用说明"的第二次失配。
 	planNextOK := !opts.DisableTools && e.planNextExposed(&ov)
 	if planNextOK {
-		systemPrompts = append(systemPrompts, edgProtocolPrompt())
+		systemPrompts = append(systemPrompts, edgProtocolPrompt(runAllow))
 	}
 	var apiTools []types.APITool
 	if !opts.DisableTools && e.Tools != nil {
@@ -713,13 +713,37 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			assistantBlocks []types.ContentBlock
 			toolUseBlocks   []types.ContentBlock
 		)
+		duplicateToolUseBlocks := 0
 		if resp != nil {
 			for _, blk := range resp.Content {
 				b := blk
 				if b.Type == types.ContentBlockToolUse {
-					toolUseBlocks = append(toolUseBlocks, b)
+					// 同 id 重复块归并（见 tool_use_dedup.go）。团队/stage 路径走
+					// 这里而不是 queryLoop 的流式累加，两处都必须归并：重复块进
+					// 历史会生成多条同 tool_use_id 的 tool_result，下一轮直接失败。
+					var merged, replaced bool
+					toolUseBlocks, merged, replaced = appendOrMergeToolUse(toolUseBlocks, b)
+					if !merged {
+						duplicateToolUseBlocks++
+						if replaced {
+							replaceToolUseBlock(assistantBlocks, b)
+						}
+						continue
+					}
 				}
 				assistantBlocks = append(assistantBlocks, b)
+			}
+		}
+		if duplicateToolUseBlocks > 0 {
+			logging.For("engine").Warn("已归并上游重复下发的同 id tool_use 块",
+				"count", duplicateToolUseBlocks,
+				"kept", len(toolUseBlocks),
+				"model", turnClient.Model,
+				"role", e.Config.Role,
+				"turn", turn,
+				"path", "isolated")
+			if e.Metrics != nil {
+				e.Metrics.DuplicateToolUseBlocks.Add(int64(duplicateToolUseBlocks))
 			}
 		}
 
@@ -968,9 +992,19 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 					continue
 				}
 				// 受理范围内的提交才是"替换": 旧图记一条 aborted 再作废。
-				if edgState != nil {
+				if edgState != nil && edgState.Graph != nil {
 					e.edgAudit(e.edgLifecycle(ctx, edgState, "aborted", "replaced_by_new_plan", ""))
-					edgState.Clear()
+					if note := e.edgDiscardGraph(ctx, edgState, "replaced_by_new_plan"); note != "" {
+						noteMsg := types.Message{
+							Type: types.MessageTypeUser, UUID: internal_hook.GenerateUUID(),
+							Content:   []types.ContentBlock{{Type: types.ContentBlockText, Text: note}},
+							IsMeta:    true,
+							CreatedAt: time.Now(),
+						}
+						messages = append(messages, noteMsg)
+						edgCh <- noteMsg
+						consumeEDG()
+					}
 				}
 				st, resultMsg := e.edgPlanResult(ctx, blk, e.edgCwd(), runAllow)
 				edgState = st
@@ -1041,38 +1075,49 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		// ============ EDG: 把原生批次与图节点对齐 ============
 		// 与主循环同口径: 恰好一个可执行节点、且这个批次 (action + 字面参数)
 		// 与它一致时, 这次调用就是图的首步; 否则整图 abstain —— 模型没按计划
-		// 走, 引擎不替它猜。终止写的 pre-image 必须在执行前拿到, 拿不到就不写。
+		// 走, 引擎不替它猜。写节点的 pre-image 必须在执行前拿到, 拿不到就不写。
 		var edgNode *edg.Node
 		var edgPre *edg.PreImage
 		if e.edgActive() && edgState != nil && edgState.Graph != nil && len(toolUseBlocks) > 0 {
 			n, ok := edgMatchBatch(edgState, toolUseBlocks, e.edgCwd())
 			if !ok {
 				e.edgAudit(e.edgLifecycle(ctx, edgState, "native_fallback", "batch_mismatch", "模型批次未匹配唯一可执行节点"))
-				edgState.Clear()
-				edgState = nil
-			} else if edg.IsWriteAction(n.Action) {
-				p, werr := edg.WritePathFromArgs(toolUseBlocks[0].Input, e.edgCwd())
-				if werr == nil {
-					var pi *edg.PreImage
-					pi, werr = edg.CapturePreImage(p)
-					if werr == nil {
-						edgPre = pi
-						edgNode = n
-						edgState.Armed = true
-						e.edgAudit(e.edgLifecycle(ctx, edgState, "armed", "first_node_matched", n.ID))
+				if note := e.edgDiscardGraph(ctx, edgState, "native_fallback"); note != "" {
+					noteMsg := types.Message{
+						Type: types.MessageTypeUser, UUID: internal_hook.GenerateUUID(),
+						Content:   []types.ContentBlock{{Type: types.ContentBlockText, Text: note}},
+						IsMeta:    true,
+						CreatedAt: time.Now(),
 					}
+					messages = append(messages, noteMsg)
+					edgCh <- noteMsg
+					consumeEDG()
 				}
+				edgState = nil
+			} else {
+				args, pi, reason, werr := e.edgArmNative(edgState, n)
 				if werr != nil {
-					e.edgAudit(e.edgLifecycle(ctx, edgState, "aborted", "preimage_failed", werr.Error()))
-					msg := edgToolResult(toolUseBlocks[0].ID, fmt.Sprintf("终止写未执行: pre-image 失败: %v", werr), true)
+					e.edgAudit(e.edgLifecycle(ctx, edgState, "aborted", reason, werr.Error()))
+					msg := edgToolResult(toolUseBlocks[0].ID, fmt.Sprintf("节点 %s 未执行: %v", n.ID, werr), true)
 					messages = append(messages, msg)
 					edgCh <- msg
 					consumeEDG()
-					edgState.Clear()
+					if note := e.edgDiscardGraph(ctx, edgState, reason); note != "" {
+						noteMsg := types.Message{
+							Type: types.MessageTypeUser, UUID: internal_hook.GenerateUUID(),
+							Content:   []types.ContentBlock{{Type: types.ContentBlockText, Text: note}},
+							IsMeta:    true,
+							CreatedAt: time.Now(),
+						}
+						messages = append(messages, noteMsg)
+						edgCh <- noteMsg
+						consumeEDG()
+					}
 					edgState = nil
 					continue
 				}
-			} else {
+				toolUseBlocks[0].Input = args
+				edgPre = pi
 				edgNode = n
 				edgState.Armed = true
 				e.edgAudit(e.edgLifecycle(ctx, edgState, "armed", "first_node_matched", n.ID))

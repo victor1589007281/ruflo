@@ -106,7 +106,9 @@ func (h *LoopDetectorInputHook) Execute(ctx *HookContext) (*HookResult, error) {
 		return nil, nil
 	}
 
-	var allowed []types.ContentBlock
+	// 同 ToolGateHook: 全部被拦时也必须返回非 nil 空切片, 否则下面的
+	// InjectContinue 无法让引擎真正丢掉这些块 (nil = "未改动")。
+	allowed := make([]types.ContentBlock, 0, len(ctx.ToolUseBlocks))
 	var appendMsgs []types.Message
 	var looped bool
 
@@ -310,7 +312,11 @@ func (h *ToolGateHook) Execute(ctx *HookContext) (*HookResult, error) {
 		return nil, nil
 	}
 
-	var allowed []types.ContentBlock
+	// 必须是非 nil 空切片: HookChain 用 nil 表示"本 hook 没有改动 tool_use 列表"。
+	// 若这里留 nil, 整批都被拦时引擎会误以为没有改动而继续执行原块 —— 拦截
+	// 结果只剩一条错误回执, 工具却照跑 (plan_next 曾因此出现"假拒绝 + 真受理"
+	// 两条矛盾回执)。非 nil 空切片才能把"全部拦掉"这个决定传出去。
+	allowed := make([]types.ContentBlock, 0, len(ctx.ToolUseBlocks))
 	var appendMsgs []types.Message
 
 	for _, block := range ctx.ToolUseBlocks {

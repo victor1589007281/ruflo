@@ -547,6 +547,7 @@ func (r *remoteRuntime) Execute(ctx context.Context, task agent.RuntimeNodeTask)
 		Workspace: task.Workspace, ToolProfile: task.ToolProfile,
 		ToolAllow: cloneStringsPtr(task.ToolAllow), ToolDeny: append([]string(nil), task.ToolDeny...),
 		MaxTurns: task.MaxTurns, ModelAlias: strings.TrimSpace(task.ModelAlias), Require: require,
+		RecallDone: task.RecallDone,
 	}
 	wsReq.apply(&st)
 

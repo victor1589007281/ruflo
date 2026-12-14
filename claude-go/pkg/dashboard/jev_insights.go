@@ -78,10 +78,12 @@ type JevDailyPoint struct {
 
 	// 每日趋势图只画 recall（recall_dual 只在成功后写、质量门低频，混在一起
 	// 会重复计数）。成功数 = RecallTotal - 各类回退；空候选单列，不算故障。
-	RecallTotal        int            `json:"recall_total"`
-	RecallFellBackReal int            `json:"recall_fell_back_real"`
-	RecallNoCandidates int            `json:"recall_no_candidates"`
-	RecallTaxonomy     map[string]int `json:"recall_taxonomy,omitempty"`
+	RecallTotal        int `json:"recall_total"`
+	RecallFellBackReal int `json:"recall_fell_back_real"`
+	RecallNoCandidates int `json:"recall_no_candidates"`
+	// RecallSkippedBudget 是按设计跳过的条数（objective 超预算），不属于故障。
+	RecallSkippedBudget int            `json:"recall_skipped_budget"`
+	RecallTaxonomy      map[string]int `json:"recall_taxonomy,omitempty"`
 }
 
 // JevFreshness 是某个 kind 的数据新鲜度。
@@ -254,7 +256,7 @@ func summarizeWindow(key string, recs []jevRecord, since, now time.Time, withDai
 			if t.After(taxLast[reason]) {
 				taxLast[reason] = t
 			}
-			if !trivialFallback(reason) {
+			if !skippedFallback(reason) {
 				w.FellBackReal[r.Kind]++
 			}
 		}
@@ -279,7 +281,7 @@ func summarizeWindow(key string, recs []jevRecord, since, now time.Time, withDai
 		if r.FellBack {
 			ra.fb++
 			ra.tax[reason]++
-			if !trivialFallback(reason) {
+			if !skippedFallback(reason) {
 				ra.fbReal++
 			}
 		}
@@ -296,17 +298,20 @@ func summarizeWindow(key string, recs []jevRecord, since, now time.Time, withDai
 			}
 			d.Total++
 			d.ByKind[r.Kind]++
-			if r.FellBack && !trivialFallback(reason) {
+			if r.FellBack && !skippedFallback(reason) {
 				d.FellBackReal++
 				d.Taxonomy[reason]++
 			}
 			if r.Kind == "recall" {
 				d.RecallTotal++
 				if r.FellBack {
-					// 两种「没活可判」都不算真实失败：0 个候选、只有 1 个候选
-					// （Choice 至少 2 项）。它们单独计，成功数才不会把它们算进去。
+					// 两类「不算故障」的回退单独计，成功数才不会把它们算进去：
+					//   1. 没活可判：0 个候选、只有 1 个候选（Choice 至少 2 项）；
+					//   2. 按设计跳过：objective 超出提示词预算，直接走 BM25。
 					if trivialFallback(reason) {
 						d.RecallNoCandidates++
+					} else if deliberateSkip(reason) {
+						d.RecallSkippedBudget++
 					} else {
 						d.RecallFellBackReal++
 						if d.RecallTaxonomy == nil {
@@ -481,6 +486,18 @@ func summarizeWindow(key string, recs []jevRecord, since, now time.Time, withDai
 // BM25），但不计入真实回退率，否则会把经验库为空/候选不足误报成模型故障。
 func trivialFallback(reason string) bool {
 	return reason == "no_candidates" || reason == "too_few_candidates"
+}
+
+// deliberateSkip 是「按设计跳过 Jev 精判」，不是调用失败：objective 超出提示词
+// 预算时直接走 BM25。这类记录耗时为毫秒级（根本没发请求），计入真实失败率只会
+// 把面板染红、掩盖真正的模型故障。2026-12-13 实测近 24h 50/113 条全是这一类。
+func deliberateSkip(reason string) bool {
+	return reason == "objective_over_budget" || reason == "objective_constraints_over_budget"
+}
+
+// skippedFallback 汇总所有「没活可判/按设计不判」的回退，都不计入真实失败。
+func skippedFallback(reason string) bool {
+	return trivialFallback(reason) || deliberateSkip(reason)
 }
 
 // classifyFailure 把一次回退归到稳定类别。顺序很重要：
@@ -715,7 +732,7 @@ func diagnoseJev(out *JevStatsResponse, now time.Time) []JevFinding {
 	realFails := func(tax map[string]int) int {
 		n := 0
 		for k, v := range tax {
-			if !trivialFallback(k) {
+			if !skippedFallback(k) {
 				n += v
 			}
 		}
@@ -759,14 +776,14 @@ func diagnoseJev(out *JevStatsResponse, now time.Time) []JevFinding {
 	}
 	if n := w7.Taxonomy["objective_over_budget"]; n > 0 {
 		add("info", "objective_over_budget", "长目标主动跳过 Jev 精判",
-			fmt.Sprintf("近 7 天 %d 条 recall 的 objective 在压缩后仍丢掉八成以上内容，已直接走 BM25。", n),
+			fmt.Sprintf("近 7 天 %d 条 recall 的 objective 在压缩后仍丢掉八成以上内容，已直接走 BM25（不计入真实失败率）。", n),
 			"这是有意的 fail-open：snap:2b 只有 8192 上下文，压缩到 5k 后判断质量不如 BM25。长目标现在按「头部 + 约束行 + 尾部」抽取；仍触发说明没有可抽取的约束行。",
 			&JevFilter{Reason: "objective_over_budget", OnlyFailures: true})
 	}
 	if n := w7.Taxonomy["objective_constraints_over_budget"]; n > 0 {
 		add("info", "objective_constraints_over_budget", "约束行装不下，跳过 Jev 精判",
-			fmt.Sprintf("近 7 天 %d 条 recall 的硬性约束行在 5k 预算内放不下，已直接走 BM25。", n),
-			"缺约束的判断比 BM25 更差，所以不硬判。若这类占比升高，说明任务描述里的约束清单本身超过了决策模型预算，应换更大上下文的决策模型。",
+			fmt.Sprintf("近 7 天 %d 条 recall 的硬性约束行在 5k 预算内放不下，已直接走 BM25（不计入真实失败率）。", n),
+			"缺约束的判断比 BM25 更差，所以不硬判。若这类占比升高，先看是不是同一任务被检索了两次（工作流已按紧凑 objective 判过，session 层不该再用整段 prompt 重跑）；确实是任务描述本身超预算时，应换更大上下文的决策模型。",
 			&JevFilter{Reason: "objective_constraints_over_budget", OnlyFailures: true})
 	}
 	if n := w7.Taxonomy["context_overflow"]; n > 0 {

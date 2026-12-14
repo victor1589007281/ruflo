@@ -240,3 +240,33 @@ func TestDailySkipsTrivialCandidates(t *testing.T) {
 		t.Errorf("taxonomy=%v, want timeout=1 only", d.RecallTaxonomy)
 	}
 }
+
+// TestBudgetSkipsAreNotRealFailures: objective 超预算是「按设计跳过精判」，
+// 没有调用模型（毫秒级），不能计入真实失败率；每日趋势单独计一栏。
+func TestBudgetSkipsAreNotRealFailures(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) string { return now.Add(-d).Format(time.RFC3339Nano) }
+	recs := []jevRecord{
+		mkRecAt("recall", "planning-architect", at(time.Hour), 12, true, map[string]interface{}{
+			"reason": "objective_constraints_over_budget",
+		}),
+		mkRecAt("recall", "planning-architect", at(2*time.Hour), 9, true, map[string]interface{}{
+			"reason": "objective_over_budget",
+		}),
+		mkRecAt("recall", "qa", at(3*time.Hour), 2000, false, nil),
+	}
+	out := aggregateJevStats(recs, 10)
+	enrichJevStats(out, recs, now)
+
+	if got := out.Windows["all"].FellBackReal["recall"]; got != 0 {
+		t.Errorf("fell_back_real=%d, want 0 (budget skips excluded)", got)
+	}
+	// taxonomy 保留原始原因，方便下钻与筛选。
+	if got := out.Windows["all"].Taxonomy["objective_constraints_over_budget"]; got != 1 {
+		t.Errorf("taxonomy=%v, want objective_constraints_over_budget=1", out.Windows["all"].Taxonomy)
+	}
+	d := out.Windows["all"].Daily[0]
+	if d.RecallSkippedBudget != 2 || d.RecallFellBackReal != 0 || d.RecallNoCandidates != 0 {
+		t.Errorf("daily=%+v, want skipped_budget=2 real=0 no_candidates=0", d)
+	}
+}

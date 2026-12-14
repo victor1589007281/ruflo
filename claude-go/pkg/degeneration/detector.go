@@ -15,6 +15,7 @@
 package degeneration
 
 import (
+	"fmt"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -31,7 +32,9 @@ const (
 	minFeeds     = 24
 	checkEvery   = 8
 	checkRunes   = 1024
-	lineWindow   = 20
+	// lineWindow 要容纳 maxPeriod 行周期的 4 个完整周期 (12*4=48)，否则
+	// 最长周期的循环在窗口里凑不出判据。
+	lineWindow   = 48
 	maxLineRunes = 64
 
 	// maxPeriod has to cover the 7-phrase loop observed in the field
@@ -51,6 +54,8 @@ type Detector struct {
 	totalRunes int
 	triggered  bool
 	reason     string
+	// detail 补充触发细节 (如词循环的周期), 只用于观测/排障, 不参与判定。
+	detail string
 }
 
 // New returns an empty detector.
@@ -91,10 +96,13 @@ func (d *Detector) Feed(s string) bool {
 		d.reason = "lines"
 	case repeatedChars(d.tail):
 		d.reason = "chars"
-	case repeatedWords(d.tail):
-		d.reason = "words"
 	default:
-		return false
+		if ok, period := repeatedWords(d.tail); ok {
+			d.reason = "words"
+			d.detail = fmt.Sprintf("period=%d", period)
+		} else {
+			return false
+		}
 	}
 	d.triggered = true
 	return true
@@ -113,12 +121,34 @@ func (d *Detector) Reason() string {
 	return d.reason
 }
 
+// Detail returns extra trigger detail (e.g. "period=7"), or "".
+func (d *Detector) Detail() string {
+	if d == nil {
+		return ""
+	}
+	return d.detail
+}
+
 // TriggeredAtRunes returns how many runes had been fed when the detector fired.
 func (d *Detector) TriggeredAtRunes() int {
 	if d == nil {
 		return 0
 	}
 	return d.totalRunes
+}
+
+// Sample returns the last n runes of text seen so far, for diagnostics.
+//
+// 触发时正文已被丢弃, 没有它就只能看到"重复 words"却不知道重复的是什么 ——
+// 无法区分真循环与结构化长文档 (表格行/验收条目) 的假阳性。
+func (d *Detector) Sample(n int) string {
+	if d == nil || n <= 0 || len(d.tail) == 0 {
+		return ""
+	}
+	if n > len(d.tail) {
+		n = len(d.tail)
+	}
+	return string(d.tail[len(d.tail)-n:])
 }
 
 // repeatedLines detects a short cycle of non-empty lines, or a window with
@@ -167,18 +197,24 @@ func repeatedLines(tail []rune) bool {
 		return hasAlphaNumeric(lines)
 	}
 
+	// 真循环的尾部必然由**完全相同**的 p 行单元连续重复组成。旧判据用
+	// "窗口内 75% 的行与前 p 行相同"，会被结构化 JSON 条目误伤: scope 里六个
+	// 系统各 7 行、只有 system 行不同 (6/7 ≈ 86%) 就足以触发 —— 实测
+	// "repeated lines after 12596 characters" 掐掉的正是这种合法输出。
+	// 这里与 repeatedWords 对齐: 只检查最后 4 个周期是否逐行相等。
 	for period := 2; period <= maxPeriod; period++ {
-		if len(lines) <= period+4 {
+		span := 4 * period
+		if len(lines) < span {
 			continue
 		}
-		matches, total := 0, 0
-		for i := period; i < len(lines); i++ {
-			total++
-			if lines[i] == lines[i-period] {
-				matches++
+		ok := true
+		for i := len(lines) - span + period; i < len(lines); i++ {
+			if lines[i] != lines[i-period] {
+				ok = false
+				break
 			}
 		}
-		if total >= 8 && float64(matches)/float64(total) >= 0.75 {
+		if ok {
 			return true
 		}
 	}
@@ -238,34 +274,50 @@ func repeatedChars(tail []rune) bool {
 	return false
 }
 
-// repeatedWords detects a single word repeated 24+ times, or a 5-word suffix
-// repeated 4+ times. The latter catches phrase cycles whose period is longer
-// than maxPeriod, and is what caught the field failure.
-func repeatedWords(tail []rune) bool {
+// repeatedWords detects degeneration, not structural similarity:
+//
+//   - one word repeated 24+ times; or
+//   - the same p-word unit (p = 1..maxPeriod) repeated **three times in a row**
+//     at the tail.
+//
+// 旧判据是"5 词后缀在 160 词窗口里出现 4 次", 它把"结构化长文档"误判成循环:
+// 方案 JSON 里大量条目的键名与固定字段完全相同 (`"op": "upsert", "risk":`,
+// `"requirement_ids": [`), 这些片段在窗口里出现四次并不代表模型在自重复。
+// 真退化 (如字段实测的 ". Emit. Ok. Done. Go. Now. Write." 7 周期) 是**连续**
+// 重复的 —— 中间不插入任何新内容。所以这里改成在尾部按周期 p 检查"同一单元
+// 连续出现 3 次": 循环必然满足, 而表格/JSON 条目的相同字段被各不相同的取值
+// 隔开, 不会满足。
+func repeatedWords(tail []rune) (bool, int) {
 	words := strings.Fields(string(tail))
 	if len(words) < 120 {
-		return false
+		return false, 0
 	}
-	if len(words) > 160 {
-		words = words[len(words)-160:]
+	if len(words) > 200 {
+		words = words[len(words)-200:]
 	}
 	if sameWord(words, 24) {
-		return true
+		return true, 1
 	}
-	if len(words) < 25 {
-		return false
-	}
-	suffix := strings.Join(words[len(words)-5:], " ")
-	count := 0
-	for i := 0; i+5 <= len(words); i++ {
-		if strings.Join(words[i:i+5], " ") == suffix {
-			count++
-			if count >= 4 {
-				return true
+	for p := 1; p <= maxPeriod; p++ {
+		// 尾部必须是完整周期: 检查最后 4 个周期逐词相等。用"逐词对比
+		// words[i] 与 words[i-p]"而不是按切片对齐, 是因为流式文本的尾部
+		// 起点任意, 循环单元很少正好从窗口边界开始。
+		span := 4 * p
+		if len(words) < span {
+			continue
+		}
+		ok := true
+		for i := len(words) - span + p; i < len(words); i++ {
+			if words[i] != words[i-p] {
+				ok = false
+				break
 			}
 		}
+		if ok {
+			return true, p
+		}
 	}
-	return false
+	return false, 0
 }
 
 func hasAlphaNumeric(lines []string) bool {

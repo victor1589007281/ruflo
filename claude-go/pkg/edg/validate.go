@@ -40,7 +40,7 @@ func validationError(kind ValidationErrorKind, nodeID, action, format string, ar
 	return &ValidationError{Kind: kind, NodeID: nodeID, Action: action, msg: fmt.Sprintf(format, args...)}
 }
 
-// 结构化写工具名。只有这两个能作为终止写; Bash 永远不是写通道。
+// 结构化写工具名。只有这两个能进入写阶段; Bash 永远不是写通道。
 const (
 	WriteToolName      = "Write"
 	StrReplaceToolName = "StrReplace"
@@ -89,7 +89,7 @@ func ValidateWithPolicy(g *Graph, reg *tool.Registry, cwd string, allowed func(s
 		byID[n.ID] = n
 	}
 
-	// 1) 基本形状: 参数必须是 JSON 对象且字面闭合。
+	// 1) 基本形状: 参数必须是 JSON 对象; 引用只能是 ${节点id.stdout|stderr|exit_code}。
 	for i := range g.Nodes {
 		n := &g.Nodes[i]
 		if strings.TrimSpace(n.Action) == "" {
@@ -100,7 +100,7 @@ func ValidateWithPolicy(g *Graph, reg *tool.Registry, cwd string, allowed func(s
 			return fmt.Errorf("节点 %s: %w", n.ID, err)
 		}
 		n.LiteralArgs = args
-		if err := checkLiteralClosure(n.LiteralArgs); err != nil {
+		if _, err := checkRefSyntax(n.LiteralArgs); err != nil {
 			return fmt.Errorf("节点 %s: %w", n.ID, err)
 		}
 	}
@@ -123,6 +123,27 @@ func ValidateWithPolicy(g *Graph, reg *tool.Registry, cwd string, allowed func(s
 		}
 	}
 
+	// 2b) 运行时引用只能读直接前驱 —— 与守卫同一口径。读更远或读自己会让
+	// "前驱成功 + 守卫为真"的推进条件不再足以证明回执存在。
+	for i := range g.Nodes {
+		n := &g.Nodes[i]
+		refs, err := CollectRefs(n.LiteralArgs)
+		if err != nil {
+			return fmt.Errorf("节点 %s: %w", n.ID, err)
+		}
+		for _, r := range refs {
+			if r.NodeID == n.ID {
+				return fmt.Errorf("节点 %s 不能引用自己的输出", n.ID)
+			}
+			if _, ok := byID[r.NodeID]; !ok {
+				return fmt.Errorf("节点 %s 的运行时引用指向不存在的节点 %q", n.ID, r.NodeID)
+			}
+			if !isPredecessor(n, r.NodeID) {
+				return fmt.Errorf("节点 %s 的运行时引用只能读直接前驱, 不能读 %q", n.ID, r.NodeID)
+			}
+		}
+	}
+
 	// 3) 无环 (Kahn)。图必须有界, 复用逻辑不能自己转圈。
 	if err := checkAcyclic(g, byID); err != nil {
 		return err
@@ -141,8 +162,11 @@ func ValidateWithPolicy(g *Graph, reg *tool.Registry, cwd string, allowed func(s
 		}
 	}
 
-	// 5) 工具能力: 只读工具必须真的只读; 写工具只能是终止写。
-	writeNodes := 0
+	// 5) 工具能力: 只读工具必须真的只读; 写工具可以出现在写阶段。
+	//
+	// 带运行时引用的节点用占位符做静态判定 (形状是否只读), 真实值在每次执行前
+	// 由引擎用**解析后的参数**再判一次 —— 数据里可能带 shell 元字符, 提交时的
+	// 模板只代表形状。
 	for i := range g.Nodes {
 		n := &g.Nodes[i]
 		if allowed != nil && !allowed(n.Action) {
@@ -154,38 +178,34 @@ func ValidateWithPolicy(g *Graph, reg *tool.Registry, cwd string, allowed func(s
 			return validationError(ValidationUnknownTool, n.ID, n.Action,
 				"节点 %s 引用了未知工具 %q", n.ID, n.Action)
 		}
+		staticArgs := SanitizeRefs(n.LiteralArgs)
 		if IsWriteAction(n.Action) {
-			writeNodes++
-			if writeNodes > 1 {
-				return fmt.Errorf("一张图最多允许一个终止写, 出现了多个写节点")
-			}
-			if err := validateTerminalWrite(n, cwd); err != nil {
+			if err := validateWriteNode(n, staticArgs, cwd); err != nil {
 				return err
 			}
 			continue
 		}
-		if !t.IsReadOnly(n.LiteralArgs) {
+		if !t.IsReadOnly(staticArgs) {
 			return validationError(ValidationToolNotReadOnly, n.ID, n.Action,
 				"节点 %s 的工具 %q 在当前参数下不是只读的, 不能进入决策图。"+
-					"图内中间节点只能用只读命令 (ls/cat/grep/find/head/tail/wc/stat/git status|log|diff|show 等, 可用管道); "+
-					"构建/测试/安装这类会写盘的命令请逐步直接调用, 不要放进图里", n.ID, n.Action)
+					"图内中间节点只能用只读命令 (ls/cat/grep/find/head/tail/wc/stat/git status|log|diff|show, "+
+					"以及 sort/uniq/cut/tr/awk/sed/jq 等数据处理命令与 python3 -c / node -e 的只读内联脚本; "+
+					"可用管道和 > /dev/null); 写盘、子进程、网络请求或输出重定向会判非只读。"+
+					"构建/测试/安装这类命令请逐步直接调用, 不要放进图里", n.ID, n.Action)
 		}
 	}
 
-	// 6) 终止写必须没有后继 —— 写完世界就变了, 后面的前提全部作废。
-	for i := range g.Nodes {
-		n := &g.Nodes[i]
-		if !IsWriteAction(n.Action) {
-			continue
-		}
-		for j := range g.Nodes {
-			for _, p := range g.Nodes[j].Predecessors {
-				if p == n.ID {
-					return fmt.Errorf("终止写 %s 必须是最后一个节点, 但 %s 依赖它", n.ID, g.Nodes[j].ID)
-				}
-			}
-		}
-	}
+	// 6) 写之后的读取是允许的（写后验证）。
+	//
+	// 曾经的约束是"写之后只能是写"，理由是写改变了世界、读取前提不再成立。
+	// 但整张图现在是事务：写之后的本节点读取仍在**同一事务内**，读失败/守卫
+	// 不成立会中止整图并回滚已执行的写。因此写后读取不是"基于旧世界的猜测"，
+	// 而是"提交前对新世界的校验"（Write → cat/jq/grep → 可选再写）。
+	// 读节点仍必须通过只读判定：静态用占位符判形状，执行前用解析后的真实参数
+	// 再判一次（见第 5 步与引擎的 edgResolveForExec）。
+	//
+	// 唯一保留的限制是写节点本身：它的后继可以是写或只读验证，路径仍由
+	// validateWriteNode / CheckWritePath 限制在工作区内。
 
 	// 7) 只接受执行器能确定性推进的形状：单根、无汇合；分叉必须是同一前驱
 	// return_code 的互斥判定树。否则运行时会出现 0/多个候选，提交即接受只会
@@ -209,48 +229,6 @@ func literalObject(raw json.RawMessage) (json.RawMessage, error) {
 		return nil, fmt.Errorf("literal_args 规范化失败: %w", err)
 	}
 	return b, nil
-}
-
-// runtimeRefMarkers 是运行时引用的显式形态。
-//
-// 刻意不做启发式 (不因为出现 "$" 或 "<" 就拒): 命令与代码里这些字符太常见,
-// 误杀会让合法图频繁被拒。只拦明确的模板/引用语法 —— 这已经覆盖模型最容易
-// 写出的两种"提前引用上一步输出"的方式。
-var runtimeRefMarkers = []string{"${", "{{", "$last", "$prev", "$from"}
-
-func checkLiteralClosure(raw json.RawMessage) error {
-	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return fmt.Errorf("参数不是合法 JSON: %w", err)
-	}
-	return walkLiteral(v)
-}
-
-func walkLiteral(v any) error {
-	switch x := v.(type) {
-	case string:
-		for _, m := range runtimeRefMarkers {
-			if strings.Contains(x, m) {
-				return fmt.Errorf("参数含运行时引用 %q, 不满足字面闭合", m)
-			}
-		}
-	case []any:
-		for _, e := range x {
-			if err := walkLiteral(e); err != nil {
-				return err
-			}
-		}
-	case map[string]any:
-		for k, e := range x {
-			if strings.HasPrefix(k, "$") {
-				return fmt.Errorf("参数含引用键 %q, 不满足字面闭合", k)
-			}
-			if err := walkLiteral(e); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 func checkAcyclic(g *Graph, byID map[string]*Node) error {
@@ -374,22 +352,23 @@ func isPredecessor(n *Node, id string) bool {
 	return false
 }
 
-// validateTerminalWrite 执行终止写的静态约束。执行前的 pre-image 等运行时
-// 条件不在这里检查 (见 write.go)。
-func validateTerminalWrite(n *Node, cwd string) error {
-	var args struct {
+// validateWriteNode 执行写节点的静态约束。执行前的 pre-image 等运行时条件
+// 不在这里检查 (见 write.go)。args 已经过 SanitizeRefs: 路径含引用时用占位符
+// 验证形状, 真实路径在执行前由 WritePathFromArgs 重新校验。
+func validateWriteNode(n *Node, args json.RawMessage, cwd string) error {
+	var spec struct {
 		Path     string `json:"path"`
 		FilePath string `json:"file_path"`
 	}
-	if err := json.Unmarshal(n.LiteralArgs, &args); err != nil {
-		return fmt.Errorf("终止写 %s: 参数解析失败: %w", n.ID, err)
+	if err := json.Unmarshal(args, &spec); err != nil {
+		return fmt.Errorf("写节点 %s: 参数解析失败: %w", n.ID, err)
 	}
-	p := strings.TrimSpace(args.Path)
+	p := strings.TrimSpace(spec.Path)
 	if p == "" {
-		p = strings.TrimSpace(args.FilePath)
+		p = strings.TrimSpace(spec.FilePath)
 	}
 	if p == "" {
-		return fmt.Errorf("终止写 %s 缺少 path", n.ID)
+		return fmt.Errorf("写节点 %s 缺少 path", n.ID)
 	}
 	abs := p
 	if !filepath.IsAbs(abs) {

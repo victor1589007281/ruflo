@@ -2562,7 +2562,12 @@ func (r *sessionAgentRunner) Execute(ctx context.Context, userPrompt string) (st
 	}
 
 	// Hook 注入: Evolution 经验检索 (SessionStart 时注入到 PostSampling)
-	if r.sm.evolution != nil {
+	//
+	// 工作流阶段已在 executeStage 里按紧凑 team objective 检索过并打了
+	// StageRecallDone 标记。这里若再用组装后的整段 prompt 检索一遍，除了重复
+	// 调用决策模型没有收益：那份 prompt 常有 5–11 万字符（历史 + 产物上下文），
+	// 几乎必然撞上 5k 约束预算被跳过，只会在决策面板上记成一次失败。
+	if r.sm.evolution != nil && !agent.StageRecallDone(ctx) {
 		exps := r.sm.evolution.RetrieveFor(r.role, userPrompt, 3)
 		if len(exps) > 0 {
 			expContext := agent.FormatExperiencesForPrompt(exps)

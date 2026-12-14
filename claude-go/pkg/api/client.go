@@ -2026,7 +2026,7 @@ func (c *Client) StreamMessage(
 				// 引擎读到的是 errCh 里的 DegenerateOutputError, 而不是一段
 				// 已经被截断却看起来正常的助手文本。
 				if text := streamDeltaText(delta); text != "" && guard.Feed(text) {
-					degenErr := &DegenerateOutputError{Reason: guard.Reason(), Runes: guard.TriggeredAtRunes()}
+					degenErr := newDegenerateOutputError(guard)
 					streamErrMsg = degenErr.Error()
 					streamRec.ErrorKind = "degenerate_output"
 					errCh <- degenErr
@@ -2117,7 +2117,7 @@ func (c *Client) StreamMessage(
 			for _, delta := range oaiTranslator.Flush() {
 				// 翻译器补发的正文同样是模型输出, 不能绕过守卫。
 				if text := streamDeltaText(delta); text != "" && guard.Feed(text) {
-					degenErr := &DegenerateOutputError{Reason: guard.Reason(), Runes: guard.TriggeredAtRunes()}
+					degenErr := newDegenerateOutputError(guard)
 					streamErrMsg = degenErr.Error()
 					streamRec.ErrorKind = "degenerate_output"
 					errCh <- degenErr
@@ -2445,7 +2445,7 @@ func (c *Client) sendMessageDirect(
 				return nil, fmt.Errorf("解析响应失败: %w", err)
 			}
 			if text := responseText(&result); text != "" && guard.Feed(text) {
-				degenErr := &DegenerateOutputError{Reason: guard.Reason(), Runes: guard.TriggeredAtRunes()}
+				degenErr := newDegenerateOutputError(guard)
 				rec := LLMCallRecord{
 					Status:       "error",
 					Request:      "messages",

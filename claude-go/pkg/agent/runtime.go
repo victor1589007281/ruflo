@@ -120,6 +120,12 @@ type RuntimeNodeTask struct {
 	// 跨进程不丢失, 又不把 ResolvedConfig 里的 API key 写进队列载荷。
 	ModelAlias string
 	Placement  *Placement
+	// RecallDone 表示本阶段的经验检索已由控制面完成（检索键是紧凑的 team
+	// objective）。它必须过线：远程 worker 重建 ctx 后, sessionAgentRunner 若
+	// 不知道这件事, 会拿组装后的整段 prompt 再检索一次 —— 那份 prompt 常含
+	// 5–11 万字符, 必然撞上 5k 约束预算被跳过, 只会在决策面板上记成失败。
+	// 与 SessionID 同一条理由: ctx 值不跨进程, 需要过线的语义就得进任务字段。
+	RecallDone bool
 }
 
 // AgentRuntime 一个可执行节点任务的运行时。
@@ -387,13 +393,26 @@ func cancelKey(runID, nodeID string) string { return runID + "/" + nodeID }
 //	设计权衡：panic 被 recover 成一条 NodeEventFailed 事件而不是向上抛 —— 单个节点的
 //	      runner panic 不该带走整个进程; 代价是 panic 现场被压成一行错误串。
 func (l *localRuntime) Execute(ctx context.Context, task RuntimeNodeTask) (<-chan NodeEvent, error) {
-	if task.ToolAllow != nil || len(task.ToolDeny) > 0 {
-		st := StageToolsFromContext(ctx)
-		if st == nil {
-			st = &StageTools{}
+	// 任务自带的工具声明以任务为准; 任务没带的字段沿用 ctx (本地直跑时工厂
+	// 已经把阶段声明回填进 ctx)。Profile 不能只认 ctx: 远程 worker 的 ctx 是
+	// 新造的, 阶段画像只存在于 RuntimeNodeTask.ToolProfile 里。
+	if task.ToolProfile != "" || task.ToolAllow != nil || len(task.ToolDeny) > 0 {
+		prof := task.ToolProfile
+		allow := task.ToolAllow
+		deny := task.ToolDeny
+		if st := StageToolsFromContext(ctx); st != nil {
+			if prof == "" {
+				prof = st.Profile
+			}
+			if allow == nil {
+				allow = st.Allow
+			}
+			if len(deny) == 0 {
+				deny = st.Deny
+			}
 		}
 		ctx = WithStageTools(ctx, &StageTools{
-			Profile: st.Profile, Allow: task.ToolAllow, Deny: task.ToolDeny,
+			Profile: prof, Allow: allow, Deny: deny,
 		})
 	}
 	if alias := strings.TrimSpace(task.ModelAlias); alias != "" {

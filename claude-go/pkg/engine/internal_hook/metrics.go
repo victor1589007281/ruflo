@@ -24,12 +24,15 @@ type EngineMetrics struct {
 	TurnsError   atomic.Int64
 
 	// 工具统计
-	ToolCallsTotal       atomic.Int64
-	ToolLoopsDetected    atomic.Int64
-	ToolLoopsSuppressed  atomic.Int64
+	ToolCallsTotal        atomic.Int64
+	ToolLoopsDetected     atomic.Int64
+	ToolLoopsSuppressed   atomic.Int64
 	ProgressLoopsDetected atomic.Int64
-	JSONRepairsApplied   atomic.Int64
-	JSONRepairsFailed    atomic.Int64
+	JSONRepairsApplied    atomic.Int64
+	JSONRepairsFailed     atomic.Int64
+	// DuplicateToolUseBlocks 上游流式重复下发的同 id tool_use 块数（已归并）。
+	// 非零说明网关在工具下标交错时重复了块，是模型/网关侧的观测信号。
+	DuplicateToolUseBlocks atomic.Int64
 
 	// Schema 校验修复环 (方案三 L2): Retried=回注重填次数, Blocked=触顶终止次数
 	SchemaValidationRetried atomic.Int64
@@ -254,6 +257,7 @@ func (m *EngineMetrics) Snapshot() map[string]any {
 		"progress_loops_detected":   m.ProgressLoopsDetected.Load(),
 		"json_repairs_applied":      m.JSONRepairsApplied.Load(),
 		"json_repairs_failed":       m.JSONRepairsFailed.Load(),
+		"duplicate_tool_use_blocks": m.DuplicateToolUseBlocks.Load(),
 		"schema_validation_retried": m.SchemaValidationRetried.Load(),
 		"schema_validation_blocked": m.SchemaValidationBlocked.Load(),
 		"cache_hits":                m.CacheHits.Load(),

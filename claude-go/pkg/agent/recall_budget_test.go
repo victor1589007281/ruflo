@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -105,5 +106,45 @@ func TestBudgetObjectiveShortUnchanged(t *testing.T) {
 	out, truncated, total, kept := budgetObjective(in, recallObjectiveRuneBudget)
 	if truncated || out != in || total != 0 || kept != 0 {
 		t.Fatalf("short objective changed: %q truncated=%v total=%d kept=%d", out, truncated, total, kept)
+	}
+}
+
+// TestBudgetObjectiveIgnoresGiantManifestLine: 一行几万字的 JSON/manifest 含
+// "required"/"constraint" 时不能被当成硬性约束行 —— 它永远放不进预算，只会
+// 虚增 constraintLines，把「约束装不下」触发成假跳过（2026-12-13 实测
+// planning-forge 的 team.json 有一行 27k 字符）。
+func TestBudgetObjectiveIgnoresGiantManifestLine(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("任务：根据 manifest 生成实施计划。\n")
+	for i := 0; i < 30; i++ {
+		fmt.Fprintf(&b, "背景第 %d 段：仓库结构与依赖说明。\n", i)
+	}
+	b.WriteString(`{"manifest":"` + strings.Repeat("x", 3000) + `","required":true,"constraint":"all"}` + "\n")
+	b.WriteString("约束：必须输出 markdown 表格。\n")
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&b, "补充第 %d 段：跨模块调用链说明。\n", i)
+	}
+	objective := b.String()
+
+	out, truncated, total, kept := budgetObjective(objective, recallObjectiveRuneBudget)
+	if !truncated {
+		t.Fatal("expected truncation")
+	}
+	if total != 1 || kept != 1 {
+		t.Fatalf("constraints total/kept = %d/%d, want 1/1 (giant manifest line must not count)", total, kept)
+	}
+	if !strings.Contains(out, "必须输出 markdown 表格") {
+		t.Fatal("real constraint dropped")
+	}
+}
+
+// TestStageRecallDoneContext: 工作流阶段检索后打标记，session 层据此跳过重复检索。
+func TestStageRecallDoneContext(t *testing.T) {
+	ctx := context.Background()
+	if StageRecallDone(ctx) {
+		t.Fatal("empty context must not report recall done")
+	}
+	if !StageRecallDone(WithStageRecallDone(ctx)) {
+		t.Fatal("WithStageRecallDone not visible")
 	}
 }

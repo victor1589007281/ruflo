@@ -104,3 +104,31 @@ func TestToolGateHook_AllDeniedInjectsContinue(t *testing.T) {
 		t.Fatalf("expected InjectContinue when all tools denied, got %+v", res)
 	}
 }
+
+// "All denied" must be carried as a non-nil empty slice through HookChain.
+// nil means "this hook did not touch the tool_use list" to the engine, so a nil
+// here would leave the denied blocks in place and execute them anyway — the
+// error tool_result would be the only sign of a block that never happened.
+func TestToolGateHook_AllDeniedSurvivesHookChainAsEmptySlice(t *testing.T) {
+	chain := NewHookChain()
+	chain.Register(NewToolGateHook(nil, map[string]bool{}))
+	res, err := chain.Execute(PhasePreToolUse, &HookContext{
+		Ctx:           context.Background(),
+		ToolUseBlocks: []types.ContentBlock{toolUse("1", "Bash")},
+	})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if res == nil {
+		t.Fatal("expected an interception result")
+	}
+	if res.ToolUseBlocks == nil {
+		t.Fatal("all-denied result must be a non-nil empty slice, not nil (nil = untouched)")
+	}
+	if len(res.ToolUseBlocks) != 0 || !res.InjectContinue {
+		t.Fatalf("expected zero surviving blocks with continue injection, got %+v", res)
+	}
+	if len(res.AppendMsgs) != 1 {
+		t.Fatalf("expected 1 error result, got %d", len(res.AppendMsgs))
+	}
+}

@@ -80,18 +80,13 @@ func TestValidateRejects(t *testing.T) {
 	}{
 		{"未知工具", `{"nodes":[{"id":"a","action":"Nope","literal_args":{}}]}`, "未知工具"},
 		{"非只读写命令", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"rm -rf /tmp/x"}}]}`, "不是只读"},
-		{"运行时引用", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"cat ${PREV}"}}]}`, "字面闭合"},
+		{"非法运行时引用", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"cat ${PREV}"}}]}`, "无法解析的运行时引用"},
+		{"模板语法", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"cat {{x}}"}}]}`, "字面闭合"},
 		{"引用键", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"ls","$from":"a"}}]}`, "字面闭合"},
 		{"环", `{"nodes":[
 			{"id":"a","action":"Bash","literal_args":{"command":"ls"},"predecessors":["b"]},
 			{"id":"b","action":"Bash","literal_args":{"command":"ls"},"predecessors":["a"]}]}`, "环"},
 		{"前驱不存在", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"ls"},"predecessors":["z"]}]}`, "不存在"},
-		{"两个写", `{"nodes":[
-			{"id":"a","action":"Write","literal_args":{"path":"` + cwd + `/a.txt","content":"x"}},
-			{"id":"b","action":"Write","literal_args":{"path":"` + cwd + `/b.txt","content":"y"}}]}`, "最多允许一个"},
-		{"写不是终点", `{"nodes":[
-			{"id":"a","action":"Write","literal_args":{"path":"` + cwd + `/a.txt","content":"x"}},
-			{"id":"b","action":"Bash","literal_args":{"command":"ls"},"predecessors":["a"]}]}`, "最后一个节点"},
 		{"写出工作区", `{"nodes":[{"id":"a","action":"Write","literal_args":{"path":"/tmp/outside.txt","content":"x"}}]}`, "不在工作区"},
 		{"写.git", `{"nodes":[{"id":"a","action":"Write","literal_args":{"path":"` + cwd + `/.git/config","content":"x"}}]}`, "受保护"},
 		{"守卫缺 equals", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"ls"},"guards":[{"type":"return_code"}]}]}`, "缺少 equals"},
@@ -295,6 +290,225 @@ func TestCapturePreImage(t *testing.T) {
 	}
 	if missing.Exists {
 		t.Fatal("不存在的文件应标记 Exists=false")
+	}
+}
+
+func TestValidateAcceptsWriteChain(t *testing.T) {
+	cwd := t.TempDir()
+	g := graph(t, `{"nodes":[
+		{"id":"a","action":"Bash","literal_args":{"command":"echo hi"}},
+		{"id":"b","action":"Write","literal_args":{"path":"`+cwd+`/a.txt","content":"${a.stdout}"},"predecessors":["a"],
+		 "guards":[{"type":"return_code","node":"a","equals":0}]},
+		{"id":"c","action":"Write","literal_args":{"path":"`+cwd+`/b.txt","content":"done"},"predecessors":["b"]}
+	]}`)
+	if err := edg.Validate(g, testRegistry(), cwd); err != nil {
+		t.Fatalf("读写写链应被接受: %v", err)
+	}
+}
+
+// 写后读取是事务内的校验: 读节点仍需通过只读判定, 但不再被"写后只能写"拒绝。
+func TestValidateAcceptsWriteThenRead(t *testing.T) {
+	cwd := t.TempDir()
+	g := graph(t, `{"nodes":[
+		{"id":"a","action":"Write","literal_args":{"path":"`+cwd+`/a.txt","content":"{\"ok\":true}"}},
+		{"id":"b","action":"Bash","literal_args":{"command":"cat `+cwd+`/a.txt"},"predecessors":["a"],
+		 "guards":[{"type":"return_code","node":"a","equals":0}]},
+		{"id":"c","action":"Write","literal_args":{"path":"`+cwd+`/b.txt","content":"${b.stdout}"},"predecessors":["b"]}
+	]}`)
+	if err := edg.Validate(g, testRegistry(), cwd); err != nil {
+		t.Fatalf("写→读验证→再写应被接受: %v", err)
+	}
+
+	// 写后仍然只能是只读命令: 读后再写盘会被 step 5 拒绝。
+	bad := graph(t, `{"nodes":[
+		{"id":"a","action":"Write","literal_args":{"path":"`+cwd+`/a.txt","content":"x"}},
+		{"id":"b","action":"Bash","literal_args":{"command":"rm -rf `+cwd+`/x"},"predecessors":["a"]}
+	]}`)
+	if err := edg.Validate(bad, testRegistry(), cwd); err == nil || !strings.Contains(err.Error(), "不是只读") {
+		t.Fatalf("写后的非只读命令仍应被拒, got %v", err)
+	}
+}
+
+func TestValidateRuntimeRefTargets(t *testing.T) {
+	cwd := t.TempDir()
+	ok := graph(t, `{"nodes":[
+		{"id":"a","action":"Bash","literal_args":{"command":"echo hi"}},
+		{"id":"b","action":"Bash","literal_args":{"command":"cat ${a.stdout}"},"predecessors":["a"]}
+	]}`)
+	if err := edg.Validate(ok, testRegistry(), cwd); err != nil {
+		t.Fatalf("引用直接前驱应被接受: %v", err)
+	}
+	cases := []struct{ name, nodes, want string }{
+		{"非前驱", `{"nodes":[
+			{"id":"a","action":"Bash","literal_args":{"command":"ls"}},
+			{"id":"b","action":"Bash","literal_args":{"command":"cat ${a.stdout}"}}]}`, "只能读直接前驱"},
+		{"自引用", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"cat ${a.stdout}"}}]}`, "不能引用自己"},
+		{"不存在的节点", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"ls"}},
+			{"id":"b","action":"Bash","literal_args":{"command":"cat ${z.stdout}"},"predecessors":["a"]}]}`, "不存在的节点"},
+		{"未闭合", `{"nodes":[{"id":"a","action":"Bash","literal_args":{"command":"cat ${a.stdout"}}]}`, "未闭合"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := edg.Validate(graph(t, tc.nodes), testRegistry(), cwd)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("应拒绝 (%s), got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestResolveArgs(t *testing.T) {
+	cwd := t.TempDir()
+	g := graph(t, `{"nodes":[
+		{"id":"a","action":"Bash","literal_args":{"command":"echo hi"}},
+		{"id":"b","action":"Write","literal_args":{"path":"`+cwd+`/o.txt","content":"${a.stdout}","mode":"${a.exit_code}"},"predecessors":["a"]}
+	]}`)
+	st := edg.NewRunState(g)
+	zero := 0
+	st.MarkDone("a", &types.ToolReceipt{Tool: "Bash", ExitCode: &zero, Stdout: "he said \"hi\"\nline2"})
+
+	raw, err := edg.ResolveArgs(st, st.Node("b"))
+	if err != nil {
+		t.Fatalf("ResolveArgs: %v", err)
+	}
+	var args struct {
+		Content string `json:"content"`
+		Mode    string `json:"mode"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		t.Fatalf("解析结果不是合法 JSON: %v", err)
+	}
+	if args.Content != "he said \"hi\"\nline2" {
+		t.Fatalf("引用值转义后不一致: %q", args.Content)
+	}
+	if args.Mode != "0" {
+		t.Fatalf("exit_code 引用应为 0, got %q", args.Mode)
+	}
+
+	// 前驱尚未成功: 没有"上一步输出"可引用。
+	fresh := edg.NewRunState(g)
+	if _, err := edg.ResolveArgs(fresh, fresh.Node("b")); err == nil || !strings.Contains(err.Error(), "尚未成功执行") {
+		t.Fatalf("未执行的前驱应拒绝引用, got %v", err)
+	}
+}
+
+func TestResolveArgsRejectsOversize(t *testing.T) {
+	g := graph(t, `{"nodes":[
+		{"id":"a","action":"Bash","literal_args":{"command":"echo hi"}},
+		{"id":"b","action":"Bash","literal_args":{"command":"wc -l ${a.stdout}"},"predecessors":["a"]}
+	]}`)
+	st := edg.NewRunState(g)
+	zero := 0
+	st.MarkDone("a", &types.ToolReceipt{Tool: "Bash", ExitCode: &zero, Stdout: "12345"})
+	t.Setenv("CLAUDE_GO_EDG_REF_MAX_BYTES", "4")
+	if _, err := edg.ResolveArgs(st, st.Node("b")); err == nil || !strings.Contains(err.Error(), "单值上限") {
+		t.Fatalf("超过单值上限应拒绝, got %v", err)
+	}
+}
+
+func TestRollbackWrites(t *testing.T) {
+	dir := t.TempDir()
+	g := &edg.Graph{Nodes: []edg.Node{{ID: "a"}, {ID: "b"}, {ID: "c"}}}
+
+	// 覆盖写: 恢复原内容与权限。
+	p := filepath.Join(dir, "f.txt")
+	if err := os.WriteFile(p, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := edg.NewRunState(g)
+	pi, err := edg.CapturePreImage(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.RecordWrite("a", p, pi)
+	if err := os.WriteFile(p, []byte("changed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 同一路径再写一次: 逆序回滚必须回到最初内容, 而不是第一次写后的内容。
+	pi2, err := edg.CapturePreImage(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.RecordWrite("b", p, pi2)
+	if err := os.WriteFile(p, []byte("changed-again"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	restored, problems := st.RollbackWrites()
+	if len(problems) != 0 {
+		t.Fatalf("回滚失败: %v", problems)
+	}
+	if len(restored) != 2 {
+		t.Fatalf("应恢复 2 个写, got %v", restored)
+	}
+	got, err := os.ReadFile(p)
+	if err != nil || string(got) != "original" {
+		t.Fatalf("逆序回滚后应回到最初内容: %q err=%v", got, err)
+	}
+	info, err := os.Stat(p)
+	if err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("恢复后权限应为 0644: %v err=%v", info.Mode(), err)
+	}
+
+	// 新建写: 回滚删除文件。
+	p2 := filepath.Join(dir, "new.txt")
+	pi3, err := edg.CapturePreImage(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.RecordWrite("c", p2, pi3)
+	if err := os.WriteFile(p2, []byte("created"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, problems := st.RollbackWrites(); len(problems) != 0 {
+		t.Fatalf("新建写回滚失败: %v", problems)
+	}
+	if _, err := os.Stat(p2); !os.IsNotExist(err) {
+		t.Fatalf("新建文件应被删除, got %v", err)
+	}
+}
+
+func TestCommitWritesKeepsFiles(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "f.txt")
+	if err := os.WriteFile(p, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := edg.NewRunState(&edg.Graph{Nodes: []edg.Node{{ID: "a"}}})
+	pi, err := edg.CapturePreImage(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup := pi.Backup
+	st.RecordWrite("a", p, pi)
+	if err := os.WriteFile(p, []byte("committed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st.CommitWrites()
+	got, err := os.ReadFile(p)
+	if err != nil || string(got) != "committed" {
+		t.Fatalf("提交后应保留新内容: %q err=%v", got, err)
+	}
+	if _, err := os.Stat(backup); !os.IsNotExist(err) {
+		t.Fatalf("提交后备份应被清理, got %v", err)
+	}
+}
+
+func TestRestorePreImageRejectsTamperedBackup(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "f.txt")
+	if err := os.WriteFile(p, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pi, err := edg.CapturePreImage(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pi.Backup, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := edg.RestorePreImage(pi); err == nil || !strings.Contains(err.Error(), "校验失败") {
+		t.Fatalf("被篡改的备份必须拒绝恢复, got %v", err)
 	}
 }
 

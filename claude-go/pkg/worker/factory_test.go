@@ -96,6 +96,14 @@ func TestRuntimeFactory_工具名单创建时捕获并回填ctx(t *testing.T) {
 		(*got.Allow)[0] != "Read" || len(got.Deny) != 1 || got.Deny[0] != "Bash" {
 		t.Fatalf("工具名单未回填 ctx: %+v", got)
 	}
+	// 画像必须与名单一起过边界。漏掉它的后果不是"少一个字段": 宿主会退回角色名
+	// 推断 (planning-architect→coding), WebSearch/WebFetch 从工具表消失。
+	if got := rec.tasks[0].ToolProfile; got != agent.ProfileCoding {
+		t.Fatalf("阶段画像未下传: %q", got)
+	}
+	if got := rec.tools[0]; got.Profile != agent.ProfileCoding {
+		t.Fatalf("阶段画像未回填 ctx: %+v", got)
+	}
 
 	// 修改创建时的切片不应串改 runner 已捕获的声明。
 	allow[0] = "Bash"
@@ -115,6 +123,49 @@ func TestRuntimeFactory_工具名单创建时捕获并回填ctx(t *testing.T) {
 	}
 	if got := rec.tools[1]; got == nil || got.Allow == nil || len(*got.Allow) != 0 {
 		t.Fatalf("显式空白名单被吞掉: %+v", got)
+	}
+
+	// 只声明画像、不声明名单的阶段也必须跨边界 (planning-forge 的 analysis 阶段
+	// 就是这种形状)。修复前这里被空 hints.ToolProfile 覆盖成 "", 名单为 nil,
+	// 宿主于是按角色名推断成 coding。
+	runner3, err := RuntimeFactory(reg, nil, nil)(
+		agent.WithStageTools(context.Background(), &agent.StageTools{Profile: agent.ProfileAnalysis}),
+		"planning-architect", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner3.Execute(context.Background(), "调研"); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.tasks[2].ToolProfile; got != agent.ProfileAnalysis {
+		t.Fatalf("只声明画像时未下传: %q", got)
+	}
+	if got := rec.tools[2]; got == nil || got.Profile != agent.ProfileAnalysis {
+		t.Fatalf("只声明画像时未回填 ctx: %+v", got)
+	}
+}
+
+// 节点级 tool_profile 压过阶段声明 (与宿主 stageConstraints 同序): 任务字段与
+// 回填 ctx 都只能是覆盖后的值, 否则本地/远程两条路会跑出不同的工具面。
+func TestRuntimeFactory_节点画像覆盖阶段画像(t *testing.T) {
+	rec := &recordRuntime{name: "w1", caps: agent.RuntimeCaps{Bash: true}, out: "ok"}
+	reg := agent.NewRuntimeRegistry()
+	reg.Register(rec, 0)
+
+	ctx := agent.WithStageTools(context.Background(), &agent.StageTools{Profile: agent.ProfileAnalysis})
+	ctx = agent.WithNodeExecHints(ctx, agent.NodeExecHints{Node: "impl", ToolProfile: agent.ProfileCoding})
+	runner, err := RuntimeFactory(reg, nil, nil)(ctx, "planning-architect", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Execute(context.Background(), "实现"); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.tasks[0].ToolProfile; got != agent.ProfileCoding {
+		t.Fatalf("节点画像应压过阶段画像, got %q", got)
+	}
+	if got := rec.tools[0]; got == nil || got.Profile != agent.ProfileCoding {
+		t.Fatalf("回填 ctx 应是覆盖后的画像: %+v", got)
 	}
 }
 

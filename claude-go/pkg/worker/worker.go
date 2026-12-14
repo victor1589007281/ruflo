@@ -385,6 +385,11 @@ func (w *Worker) execute(parent context.Context, task *cluster.Task) {
 	if st.RunID != "" || st.NodeID != "" || st.SessionID != "" {
 		ctx = trace.With(ctx, trace.IDs{RunID: st.RunID, NodeID: st.NodeID, SessionID: st.SessionID})
 	}
+	// 控制面已按紧凑 objective 检索过经验; 恢复标记, 让本机 sessionAgentRunner
+	// 不要再用整段 stage prompt 重复检索（否则每次都会超预算跳过并记成失败）。
+	if st.RecallDone {
+		ctx = agent.WithStageRecallDone(ctx)
+	}
 	// 阶段模型选择跨进程复原点。SessionManager.CreateAgentRunner 在**创建时**
 	// 读 ModelConfigKey, 所以必须在 Runtime.Execute 之前注入。严格解析失败就
 	// 回报任务失败, 不让它悄悄跑成 worker 的全局默认模型。

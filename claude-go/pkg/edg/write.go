@@ -15,8 +15,8 @@ import (
 
 // protectedSegments 是不允许作为终止写目标的路径片段。
 //
-// 终止写是**模型在没有任何实时输入的情况下**做出的唯一一次落盘, 一旦写错没有
-// 下一步可以纠正 (写完就强制回到模型)。所以宁可拒得宽一点: 版本库元数据、
+// 写节点的目标由模型在提交计划时决定, 执行前只做路径校验; 虽然有 pre-image
+// 回滚兜底, 但恢复失败仍可能留下半成品。所以宁可拒得宽一点: 版本库元数据、
 // 凭据目录、系统目录一律不碰。
 var protectedSegments = []string{
 	".git",
@@ -113,7 +113,28 @@ func WritePathFromArgs(raw []byte, cwd string) (string, error) {
 	if err := CheckWritePath(p, cwd); err != nil {
 		return "", err
 	}
-	return p, nil
+	// 返回解析 symlink 后的真实路径: pre-image 与回滚都必须作用在实际被写的
+	// 文件上。否则目标是 symlink 时, 备份记的是链接内容, 回滚却会把链接本身
+	// 替换成普通文件。
+	real, err := resolveRealPath(p)
+	if err != nil {
+		return "", fmt.Errorf("终止写真实路径解析失败: %w", err)
+	}
+	return real, nil
+}
+
+// resolveRealPath 解析文件的真实路径; 文件尚不存在时解析父目录再拼回文件名。
+func resolveRealPath(p string) (string, error) {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(p))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Base(p)), nil
 }
 
 // PreImage 是终止写执行前的现场快照。文件不存在时 Exists=false, 只有一个
@@ -221,6 +242,107 @@ func CapturePreImage(path string) (*PreImage, error) {
 	}
 	pi.Backup = backup
 	return pi, nil
+}
+
+// RestorePreImage 把目标恢复到写前状态。
+//
+// 覆盖写: 先校验备份完整性, 再写到同目录临时文件并 rename —— 半途失败不会留下
+// 被截断的目标文件。新建写: 删除目标 (文件本来就不存在)。
+func RestorePreImage(pi *PreImage) error {
+	if pi == nil {
+		return nil
+	}
+	if !pi.Exists {
+		if err := os.Remove(pi.Path); err != nil {
+			if os.IsNotExist(err) {
+				return nil // 写根本没有落盘, 无需恢复
+			}
+			return fmt.Errorf("删除新建文件失败: %w", err)
+		}
+		return nil
+	}
+	if pi.Backup == "" {
+		return fmt.Errorf("缺少写前备份, 无法恢复")
+	}
+	backupSum, err := fileSHA256(pi.Backup)
+	if err != nil {
+		return fmt.Errorf("读取写前备份失败: %w", err)
+	}
+	if pi.SHA256 != "" && backupSum != pi.SHA256 {
+		return fmt.Errorf("写前备份校验失败: sha256=%s, 期望=%s", backupSum, pi.SHA256)
+	}
+
+	dir := filepath.Dir(pi.Path)
+	tmp, err := os.CreateTemp(dir, ".edg-restore-*")
+	if err != nil {
+		return fmt.Errorf("恢复临时文件创建失败: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	in, err := os.Open(pi.Backup)
+	if err != nil {
+		cleanup()
+		return fmt.Errorf("打开写前备份失败: %w", err)
+	}
+	if _, err := io.Copy(tmp, in); err != nil {
+		in.Close()
+		cleanup()
+		return fmt.Errorf("写回备份内容失败: %w", err)
+	}
+	in.Close()
+	if err := tmp.Chmod(os.FileMode(pi.Mode)); err != nil {
+		cleanup()
+		return fmt.Errorf("恢复文件权限失败: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("恢复文件落盘失败: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("恢复文件关闭失败: %w", err)
+	}
+	if sum, err := fileSHA256(tmpName); err != nil || sum != backupSum {
+		_ = os.Remove(tmpName)
+		if err != nil {
+			return fmt.Errorf("恢复临时文件校验失败: %w", err)
+		}
+		return fmt.Errorf("恢复临时文件校验失败: sha256=%s, 期望=%s", sum, backupSum)
+	}
+	if err := os.Rename(tmpName, pi.Path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("恢复文件替换失败: %w", err)
+	}
+	return nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// cleanupPreImageBackup 在写入已提交或已恢复后释放临时备份。目录只在本功能
+// 专有前缀下删除, 且 os.Remove 只在目录为空时成功 —— 不会误删其它内容。
+func cleanupPreImageBackup(pi *PreImage) {
+	if pi == nil || pi.Backup == "" {
+		return
+	}
+	_ = os.Remove(pi.Backup)
+	dir := filepath.Dir(pi.Backup)
+	if strings.HasPrefix(filepath.Base(dir), "claude-go-edg-backup-") {
+		_ = os.Remove(dir)
+	}
 }
 
 func copyFile(src, dst string, perm os.FileMode) error {

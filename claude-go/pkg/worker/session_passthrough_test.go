@@ -166,3 +166,32 @@ func TestSessionPassthrough_缺省省略且退回老行为(t *testing.T) {
 		t.Fatal("空会话身份不该被凭空造出来")
 	}
 }
+
+// TestRecallDonePassthrough_检索标记穿过任务边界: 控制面在 executeStage 检索完
+// 经验后打标记; 若这个标记丢在队列里, 远程 worker 的 sessionAgentRunner 会拿
+// 组装后的整段 prompt 再检索一次 —— 那份 prompt 常有 5–11 万字符, 必然超预算
+// 跳过, 只会在决策面板上记成失败（2026-12-13 实测 24h 50/113 条）。
+func TestRecallDonePassthrough_检索标记穿过任务边界(t *testing.T) {
+	ctx := agent.WithStageRecallDone(context.Background())
+	if !agent.StageRecallDone(ctx) {
+		t.Fatal("ctx 标记没挂上")
+	}
+
+	payload, err := EncodeStageTask(StageTask{
+		RunID: "r", NodeID: "n", Role: "planning-architect", UserPrompt: "x",
+		RecallDone: agent.StageRecallDone(ctx),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := DecodeStageTask(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.RecallDone {
+		t.Fatal("检索标记在载荷往返中丢了")
+	}
+	if !st.ToRuntimeTask().RecallDone {
+		t.Fatal("检索标记在 ToRuntimeTask 中丢了")
+	}
+}

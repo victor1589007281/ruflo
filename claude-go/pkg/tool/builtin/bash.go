@@ -14,8 +14,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -111,117 +109,6 @@ func (t *BashTool) CheckPermissions(input json.RawMessage, tctx *tool.ToolContex
 		return &types.PermissionResult{Behavior: types.PermissionDeny, Reason: "Plan mode: 命令执行工具不可用"}
 	}
 	return nil
-}
-
-// readOnlyCommands 是可以按 basename 直接判定只读的检查类命令。
-//
-// 只收"无论参数都不会改盘"的命令；带输出参数就可能写文件的（sort -o、uniq 的
-// 输出位置参数）、能执行任意代码的（awk/sed/xargs/tee/解释器）一律不收 ——
-// 漏收一个只读命令的代价是多一次模型往返，错收一个写命令的代价是 EDG 图在
-// 中途改盘、后续节点前提失效。
-var readOnlyCommands = map[string]struct{}{
-	"ls": {}, "cat": {}, "echo": {}, "pwd": {}, "find": {},
-	"grep": {}, "head": {}, "tail": {}, "wc": {}, "which": {},
-	"env": {}, "printenv": {},
-	// 探针/元信息（EDG 决策图最常见的中间节点）
-	"stat": {}, "file": {}, "du": {}, "df": {}, "date": {},
-	"whoami": {}, "id": {}, "hostname": {}, "uname": {}, "tree": {},
-	"md5sum": {}, "sha256sum": {}, "realpath": {}, "readlink": {},
-	"basename": {}, "dirname": {}, "diff": {}, "comm": {}, "jq": {},
-}
-
-// isReadOnlyCommand 将命令归为只读（用于并发/只读分类与 EDG 图内节点资格）。
-//
-// 顺序组合（; && ||）一律非只读；管道要求每一段均为只读单命令。重定向与命令
-// 替换即使不改工具本身也会写盘/执行任意命令（`echo x > f`、`echo $(rm x)`），
-// 所以必须在进入白名单之前拒掉。
-func isReadOnlyCommand(cmd string) bool {
-	cmd = strings.TrimSpace(cmd)
-	if cmd == "" {
-		return false
-	}
-	if strings.Contains(cmd, "&&") || strings.Contains(cmd, "||") || strings.Contains(cmd, ";") {
-		return false
-	}
-	// 单 & 是后台执行，同样可能留下正在写盘的进程。
-	if strings.Contains(cmd, "&") {
-		return false
-	}
-	if strings.Contains(cmd, ">") || strings.Contains(cmd, "$(") || strings.Contains(cmd, "`") {
-		return false
-	}
-	if strings.Contains(cmd, "|") {
-		for _, part := range strings.Split(cmd, "|") {
-			if !isReadOnlySingleCommand(strings.TrimSpace(part)) {
-				return false
-			}
-		}
-		return true
-	}
-	return isReadOnlySingleCommand(cmd)
-}
-
-// isReadOnlySingleCommand 判断单条命令 (无管道、无连接符) 是否只读: 取 basename 比对
-// 白名单, 并额外放行 git status/log/diff 三个只读子命令。
-func isReadOnlySingleCommand(cmd string) bool {
-	cmd = strings.TrimSpace(cmd)
-	if cmd == "" {
-		return false
-	}
-	fields := strings.Fields(cmd)
-	if len(fields) == 0 {
-		return false
-	}
-	base := filepath.Base(fields[0])
-	// 少数命令的只读性取决于参数，白名单之外单独判。
-	switch base {
-	case "env":
-		// `env rm -rf x` 会执行命令；只放行纯 VAR=... 形式。
-		for _, f := range fields[1:] {
-			if !strings.Contains(f, "=") {
-				return false
-			}
-		}
-		return true
-	case "find":
-		for _, f := range fields[1:] {
-			switch f {
-			case "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls":
-				return false
-			}
-		}
-		return true
-	case "date":
-		for _, f := range fields[1:] {
-			if f == "-s" || strings.HasPrefix(f, "--set") {
-				return false
-			}
-		}
-		return true
-	case "git":
-		if len(fields) < 2 {
-			return false
-		}
-		switch fields[1] {
-		case "status", "log", "diff", "show", "rev-parse", "blame", "ls-files", "describe", "shortlog", "cat-file":
-			return true
-		case "branch":
-			// 只有列表形式只读；带名字会创建/删除分支。
-			for _, f := range fields[2:] {
-				switch f {
-				case "-l", "--list", "-a", "-r", "-v", "-vv", "--show-current":
-				default:
-					return false
-				}
-			}
-			return true
-		}
-		return false
-	}
-	if _, ok := readOnlyCommands[base]; ok {
-		return true
-	}
-	return false
 }
 
 // truncateToMaxRunes 按**字符**数 (非字节) 截断, 超限时追加截断提示; maxRunes<=0 表示不截断。

@@ -1329,6 +1329,13 @@ func (we *WorkflowExecutor) executeStage(ctx context.Context, stage StageDef, ob
 				injectedExpIDs = append(injectedExpIDs, e.ID)
 			}
 		}
+		// 本阶段的经验检索到此完成，检索键是紧凑的 team objective。打标记给
+		// sessionAgentRunner：不要再用组装后的整段 stage prompt 重跑一次 ——
+		// 那份 prompt 常含 5–11 万字符的历史/产物上下文，必然撞上 5k 约束预算
+		// 而被跳过，除了把面板失败率染红没有任何收益（2026-12-13 实测：
+		// 同一阶段 session 路径 55k 字符跳过、workflow 路径 1 秒后用 32k
+		// 紧凑 objective 判定成功）。
+		ctx = WithStageRecallDone(ctx)
 	}
 
 	// 1c. 策略决策留痕 (design/03 §4.4): 这一行必须紧跟在**全部注入之后、执行之前**。

@@ -1646,11 +1646,31 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 支持可选 JSON payload: {workflow, objective, lang, analysts, rounds, ...}
+	//
+	// 上限曾经是 64 KiB, 且读取时用 LimitReader 静默截断、Unmarshal 错误直接丢弃:
+	// 方案规划把带证据包的 objective (中文 UTF-8, 常超 64 KiB) 发进来时, JSON 被截成
+	// 半截 → payload 为 nil → 团队按空目标创建失败, 而调用方拿到的是 200。那条链
+	// 上"没检索仓库"的假象查了很久才定位到这里。现在上限抬到 1 MiB, 超限与非法
+	// JSON 都显式报错, 不再让"动作已受理"掩盖载荷丢失。
+	const maxActionBody = 1 << 20
 	var payload map[string]interface{}
 	if r.Body != nil {
 		defer r.Body.Close()
-		if body, err := io.ReadAll(io.LimitReader(r.Body, 64*1024)); err == nil && len(body) > 0 {
-			_ = json.Unmarshal(body, &payload)
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxActionBody+1))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("read action body: %w", err))
+			return
+		}
+		if len(body) > maxActionBody {
+			writeError(w, http.StatusRequestEntityTooLarge,
+				fmt.Errorf("action body exceeds %d bytes", maxActionBody))
+			return
+		}
+		if len(body) > 0 {
+			if err := json.Unmarshal(body, &payload); err != nil {
+				writeError(w, http.StatusBadRequest, fmt.Errorf("invalid action JSON body: %w", err))
+				return
+			}
 		}
 	}
 

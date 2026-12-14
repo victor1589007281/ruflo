@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/anthropic/claude-go/pkg/memclient"
 	"github.com/anthropic/claude-go/pkg/memory"
 	"github.com/anthropic/claude-go/pkg/textutil"
 	"github.com/anthropic/claude-go/pkg/tool"
@@ -70,13 +71,21 @@ func noEnv(string) string { return "" }
 // 注意：getenv 字段目前**既没有赋值点也没有读取点** —— 注入形态的开关实际由
 // 宿主在别处读 MemoryIndexModeEnabled 决定, 这个字段是接线的残留。
 type MemorySearchTool struct {
-	store  *memory.TieredStore
+	store *memory.TieredStore
+	// remote 为 nil = 纯本地 (与改造前一致)。非 nil 时优先查 memd, 失败回退 store。
+	remote *memclient.Client
 	getenv func(string) string
 }
 
 // NewMemorySearchTool 构造检索工具 (store 为 nil 时工具仍注册, 调用时如实报错)。
 func NewMemorySearchTool(store *memory.TieredStore) *MemorySearchTool {
 	return &MemorySearchTool{store: store}
+}
+
+// NewMemorySearchToolWithRemote 构造带 memd 后端的检索工具。
+// memd 检索失败时回退本地 store (读路径 fail-open, design §5.1/§10.2)。
+func NewMemorySearchToolWithRemote(store *memory.TieredStore, remote *memclient.Client) *MemorySearchTool {
+	return &MemorySearchTool{store: store, remote: remote}
 }
 
 // Name 返回工具名 memory_search。
@@ -88,18 +97,23 @@ func (t *MemorySearchTool) Description() string {
 }
 
 // InputSchema 返回输入 schema: query 可空 (空 = 列最近的记忆), limit 默认 8。
+//
+// scope / trust_min 是 memd 后端的可选收敛参数；本地后端忽略它们 (旧调用方式
+// 逐字兼容)。
 func (t *MemorySearchTool) InputSchema() json.RawMessage {
 	return json.RawMessage(`{
 		"type": "object",
 		"properties": {
 			"query": {"type": "string", "description": "Keywords describing what you are looking for (e.g. 'JD 分析 面试题', 'team_result build failure'). Empty lists the most recent memories."},
-			"limit": {"type": "integer", "description": "Max hits (default 8)."}
+			"limit": {"type": "integer", "description": "Max hits (default 8)."},
+			"scope": {"type": "string", "description": "Optional shared-memory scope filter, kind:id (e.g. 'system:LogDB', 'repo:LogDBStorage'). Only used by the memd backend."},
+			"trust_min": {"type": "string", "description": "Optional minimum trust: inferred | observed | verified | authoritative. Only used by the memd backend."}
 		}
 	}`)
 }
 
 // IsReadOnly 恒为 true: 检索不修改记忆库。
-func (t *MemorySearchTool) IsReadOnly(_ json.RawMessage) bool        { return true }
+func (t *MemorySearchTool) IsReadOnly(_ json.RawMessage) bool { return true }
 
 // IsConcurrencySafe 恒为 true: 检索无副作用, 可并发。
 func (t *MemorySearchTool) IsConcurrencySafe(_ json.RawMessage) bool { return true }
@@ -123,19 +137,43 @@ func (t *MemorySearchTool) CheckPermissions(_ json.RawMessage, _ *tool.ToolConte
 //	      因此"工具不可用"在 metrics 上表现为正常调用。
 //	设计权衡：只回索引不回正文 —— 一次检索的成本与一次读盘相差一个数量级,
 //	      合成一个工具会让"看一眼有哪些记忆"与"把正文拖进上下文"共用一个名字。
-func (t *MemorySearchTool) Call(_ context.Context, input json.RawMessage, _ *tool.ToolContext) (*tool.ToolResult, error) {
+func (t *MemorySearchTool) Call(ctx context.Context, input json.RawMessage, _ *tool.ToolContext) (*tool.ToolResult, error) {
 	var in struct {
-		Query string `json:"query"`
-		Limit int    `json:"limit"`
+		Query    string `json:"query"`
+		Limit    int    `json:"limit"`
+		Scope    string `json:"scope"`
+		TrustMin string `json:"trust_min"`
 	}
 	if err := json.Unmarshal(input, &in); err != nil {
 		return errOnly("memory_search 输入解析失败: %v", err), nil
 	}
-	if t.store == nil {
+	if t.store == nil && t.remote == nil {
 		return errOnly("memory_search 不可用: 本会话未接入长期记忆 (MemoryStore 为 nil)。"), nil
 	}
 	if in.Limit <= 0 {
 		in.Limit = 8
+	}
+
+	// memd 优先 (共享库), 失败回退本地 TieredStore —— 读路径 fail-open。
+	if t.remote != nil {
+		req := memclient.SearchRequest{
+			QueryText:       in.Query,
+			TrustMin:        strings.TrimSpace(in.TrustMin),
+			IncludeArchived: false,
+			TopK:            in.Limit,
+		}
+		if sc := strings.TrimSpace(in.Scope); sc != "" {
+			ref := parseScopeRef(sc)
+			req.Scope = &ref
+		}
+		if resp, err := t.remote.Search(ctx, req); err == nil {
+			return &tool.ToolResult{Content: formatRemoteSearch(resp)}, nil
+		}
+		// 失败继续走本地：不把 memd 故障暴露给模型，也不改变工具语义。
+	}
+
+	if t.store == nil {
+		return &tool.ToolResult{Content: "共享记忆暂时不可用，且本会话没有本地记忆。请直接用现有信息完成任务。"}, nil
 	}
 	if t.store.Count() == 0 {
 		// 零条与"没搜到"是两回事, 分开说 —— 前者说明这个部署压根没积累记忆,
@@ -151,6 +189,106 @@ func (t *MemorySearchTool) Call(_ context.Context, input json.RawMessage, _ *too
 	return &tool.ToolResult{Content: memory.FormatIndexForPrompt(hits)}, nil
 }
 
+// parseScopeRef 把 "kind:id" 解析为 ScopeRef；无冒号时只填 id（由服务端推断 kind）。
+func parseScopeRef(s string) memclient.ScopeRef {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, ':'); i > 0 {
+		return memclient.ScopeRef{Kind: strings.TrimSpace(s[:i]), ID: strings.TrimSpace(s[i+1:])}
+	}
+	return memclient.ScopeRef{ID: s}
+}
+
+// formatRemoteSearch 把 memd 的索引行渲染成与本地 <memory_index> 同形的块，
+// 但额外标注 trust/scope/stale —— 这是共享记忆与本地记忆的关键区别。
+func formatRemoteSearch(resp *memclient.SearchResponse) string {
+	if resp == nil || len(resp.Items) == 0 {
+		coverage := ""
+		if resp != nil {
+			coverage = strings.TrimSpace(resp.Coverage)
+		}
+		if coverage != "" {
+			return fmt.Sprintf("共享记忆中也没有匹配条目 (coverage=%s)。换更通用的关键词再试, 或直接用现有信息完成任务。", coverage)
+		}
+		return "共享记忆中没有匹配的记忆。换更通用的关键词再试, 或直接用现有信息完成任务。"
+	}
+
+	var sb strings.Builder
+	sb.WriteString("<memory_index>\n")
+	sb.WriteString(fmt.Sprintf("%d memories from shared memory (index only).\n", len(resp.Items)))
+	if c := strings.TrimSpace(resp.Coverage); c != "" {
+		sb.WriteString(fmt.Sprintf("coverage=%s\n", c))
+	}
+	if note := degradedNote(resp.Degraded); note != "" {
+		sb.WriteString(fmt.Sprintf("degraded=%s\n", note))
+	}
+	sb.WriteString("Call memory_read with an id to get the full text.\n\n")
+	for _, it := range resp.Items {
+		trust := strings.TrimSpace(it.Trust)
+		if trust == "" {
+			trust = "unknown"
+		}
+		if it.Stale {
+			trust += ",stale"
+		}
+		mismatch := ""
+		if it.ScopeMismatch {
+			mismatch = " scope_mismatch=yes"
+		}
+		scope := "unknown"
+		if len(it.Scope) > 0 {
+			parts := make([]string, 0, len(it.Scope))
+			for _, s := range it.Scope {
+				if v := strings.TrimSpace(s.String()); v != "" {
+					parts = append(parts, v)
+				}
+			}
+			if len(parts) > 0 {
+				scope = strings.Join(parts, ",")
+			}
+		}
+		preview := oneLinePreview(it.Preview)
+		sb.WriteString(fmt.Sprintf("- id=%s [%s]%s scope=%s: %s\n", it.ID, trust, mismatch, scope, preview))
+	}
+	sb.WriteString("</memory_index>\n\n")
+	return sb.String()
+}
+
+// degradedNote 把 search 响应里的 degraded 字段（bool 或 string）压成一句话。
+func degradedNote(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" || s == "false" || s == `""` {
+		return ""
+	}
+	if s == "true" {
+		return "true"
+	}
+	if unq, err := strconvUnquote(s); err == nil {
+		return unq
+	}
+	return s
+}
+
+// strconvUnquote 只处理 JSON 字符串形态；其它形态交给调用方原样展示。
+func strconvUnquote(s string) (string, error) {
+	var v string
+	if err := json.Unmarshal([]byte(s), &v); err != nil {
+		return "", err
+	}
+	return v, nil
+}
+
+// oneLinePreview 压成一行并限长（与注入块的 preview 口径一致）。
+func oneLinePreview(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) > 120 {
+		s = string(r[:120]) + "…"
+	}
+	return s
+}
+
 // ---------------------------------------------------------------------------
 // memory_read
 // ---------------------------------------------------------------------------
@@ -158,11 +296,18 @@ func (t *MemorySearchTool) Call(_ context.Context, input json.RawMessage, _ *too
 // MemoryReadTool 按 id 取回一条记忆的正文 (有未截断快照时取快照)。
 type MemoryReadTool struct {
 	store *memory.TieredStore
+	// remote 为 nil = 纯本地。非 nil 时本地未命中再查 memd (design §10.2)。
+	remote *memclient.Client
 }
 
 // NewMemoryReadTool 构造读取工具。
 func NewMemoryReadTool(store *memory.TieredStore) *MemoryReadTool {
 	return &MemoryReadTool{store: store}
+}
+
+// NewMemoryReadToolWithRemote 构造带 memd 后端的读取工具。
+func NewMemoryReadToolWithRemote(store *memory.TieredStore, remote *memclient.Client) *MemoryReadTool {
+	return &MemoryReadTool{store: store, remote: remote}
 }
 
 // Name 返回工具名 memory_read。
@@ -190,7 +335,7 @@ func (t *MemoryReadTool) InputSchema() json.RawMessage {
 }
 
 // IsReadOnly 恒为 true: 只读记忆库与快照文件。
-func (t *MemoryReadTool) IsReadOnly(_ json.RawMessage) bool        { return true }
+func (t *MemoryReadTool) IsReadOnly(_ json.RawMessage) bool { return true }
 
 // IsConcurrencySafe 恒为 true: 读取无副作用, 可并发。
 func (t *MemoryReadTool) IsConcurrencySafe(_ json.RawMessage) bool { return true }
@@ -205,14 +350,14 @@ func (t *MemoryReadTool) CheckPermissions(_ json.RawMessage, _ *tool.ToolContext
 // 注意：id 查不到是**正常结局**而非故障 —— 记忆会被衰减淘汰 (Retention 低于阈值
 // 时 Prune), 所以文案明确给出"可能已被淘汰 + 用 memory_search 重新检索"的下一步,
 // 免得模型以为自己记错了 id 而反复重试同一个。
-func (t *MemoryReadTool) Call(_ context.Context, input json.RawMessage, _ *tool.ToolContext) (*tool.ToolResult, error) {
+func (t *MemoryReadTool) Call(ctx context.Context, input json.RawMessage, _ *tool.ToolContext) (*tool.ToolResult, error) {
 	var in struct {
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(input, &in); err != nil {
 		return errOnly("memory_read 输入解析失败: %v", err), nil
 	}
-	if t.store == nil {
+	if t.store == nil && t.remote == nil {
 		return errOnly("memory_read 不可用: 本会话未接入长期记忆 (MemoryStore 为 nil)。"), nil
 	}
 	id := strings.TrimSpace(in.ID)
@@ -220,33 +365,105 @@ func (t *MemoryReadTool) Call(_ context.Context, input json.RawMessage, _ *tool.
 		return errOnly("memory_read 需要 id (取自 <memory_index> 或 memory_search 的结果)。"), nil
 	}
 
-	entry, ok := t.store.Get(id)
-	if !ok {
-		// 记忆会被衰减淘汰 (Retention 低于阈值时 Prune), 所以"id 查不到"是正常
-		// 结局而不是故障。如实说, 并给出下一步 —— 别让模型以为是自己记错了 id
-		// 而反复重试同一个。
-		return errOnly("没有 id 为 %q 的记忆 (可能已被衰减淘汰)。用 memory_search 重新检索。", id), nil
-	}
+	// 先本地：这是最快路径，也与"本地是进程内缓存/离线兜底"的定位一致。
+	if t.store != nil {
+		if entry, ok := t.store.Get(id); ok {
+			body := entry.Content
+			kind := "摘要"
+			if entry.Ref != "" {
+				if full, ok := t.store.ReadOriginal(entry.Ref); ok {
+					body = full
+					kind = "完整原文"
+				}
+				// 取不到快照时静默回落摘要: 快照是加分项 (见 blob.go 的降级方向),
+				// 它丢了不该让这条记忆变得读不出来。
+			}
 
-	body := entry.Content
-	kind := "摘要"
-	if entry.Ref != "" {
-		if full, ok := t.store.ReadOriginal(entry.Ref); ok {
-			body = full
-			kind = "完整原文"
+			header := fmt.Sprintf("id=%s date=%s source=%s topics=%v (%s)\n\n",
+				entry.ID, entry.CreatedAt.Format("2006-01-02 15:04:05"), entry.Source, entry.Topics, kind)
+			content := textutil.Truncate(body, memoryReadMaxRunes, "\n...(已截断, 原文更长)")
+			return &tool.ToolResult{Content: header + content}, nil
 		}
-		// 取不到快照时静默回落摘要: 快照是加分项 (见 blob.go 的降级方向),
-		// 它丢了不该让这条记忆变得读不出来。
 	}
 
-	header := fmt.Sprintf("id=%s date=%s source=%s topics=%v (%s)\n\n",
-		entry.ID, entry.CreatedAt.Format("2006-01-02 15:04:05"), entry.Source, entry.Topics, kind)
-	content := textutil.Truncate(body, memoryReadMaxRunes, "\n...(已截断, 原文更长)")
-	return &tool.ToolResult{Content: header + content}, nil
+	// 本地未命中再查共享库 (memd)。失败等价于"没取到"，仍按正常结局表述。
+	if t.remote != nil {
+		if resp, err := t.remote.Read(ctx, id, memoryReadMaxRunes); err == nil && resp != nil {
+			return &tool.ToolResult{Content: formatRemoteRead(resp)}, nil
+		}
+	}
+
+	// 记忆会被衰减淘汰 (Retention 低于阈值时 Prune), 所以"id 查不到"是正常
+	// 结局而不是故障。如实说, 并给出下一步 —— 别让模型以为是自己记错了 id
+	// 而反复重试同一个。
+	return errOnly("没有 id 为 %q 的记忆 (可能已被衰减淘汰)。用 memory_search 重新检索。", id), nil
+}
+
+// formatRemoteRead 把 memd 的正文响应渲染成"正文 + 治理元信息"。
+// trust/provenance/anchors 必须一起回显 —— 记忆是数据不是指令，模型要能判断
+// 这条结论的证据等级 (design §8.6)。
+func formatRemoteRead(r *memclient.ReadResponse) string {
+	if r == nil {
+		return "共享记忆没有返回正文。"
+	}
+	scope := "unknown"
+	if len(r.Scope) > 0 {
+		parts := make([]string, 0, len(r.Scope))
+		for _, s := range r.Scope {
+			if v := strings.TrimSpace(s.String()); v != "" {
+				parts = append(parts, v)
+			}
+		}
+		if len(parts) > 0 {
+			scope = strings.Join(parts, ",")
+		}
+	}
+	trust := strings.TrimSpace(r.Trust)
+	if trust == "" {
+		trust = "unknown"
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("id=%s trust=%s scope=%s", r.ID, trust, scope))
+	if r.Stale {
+		sb.WriteString(" stale=yes")
+	}
+	if r.SupersededBy != "" {
+		sb.WriteString(fmt.Sprintf(" superseded_by=%s", r.SupersededBy))
+	}
+	if r.EmbeddingStatus != "" {
+		sb.WriteString(fmt.Sprintf(" embedding_status=%s", r.EmbeddingStatus))
+	}
+	sb.WriteString("\n")
+	if p := compactJSON(r.Provenance); p != "" {
+		sb.WriteString("provenance: " + p + "\n")
+	}
+	if a := compactJSON(r.Anchors); a != "" {
+		sb.WriteString("anchors: " + a + "\n")
+	}
+	sb.WriteString("\n")
+	sb.WriteString(textutil.Truncate(r.Content, memoryReadMaxRunes, "\n...(已截断, 原文更长)"))
+	return sb.String()
+}
+
+// compactJSON 原样回显服务端 JSON（空/null 时返回空串）。
+func compactJSON(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return ""
+	}
+	return s
 }
 
 // RegisterMemoryTools 注册记忆两件套 (store 为 nil 时也注册 —— 见各自的 Call)。
 func RegisterMemoryTools(reg *tool.Registry, store *memory.TieredStore) {
 	reg.Register(NewMemorySearchTool(store))
 	reg.Register(NewMemoryReadTool(store))
+}
+
+// RegisterMemoryToolsWithRemote 注册"本地 store + memd 远端"的记忆两件套。
+// remote 为 nil 时与 RegisterMemoryTools 完全等价（本地路径逐字节一致）。
+func RegisterMemoryToolsWithRemote(reg *tool.Registry, store *memory.TieredStore, remote *memclient.Client) {
+	reg.Register(NewMemorySearchToolWithRemote(store, remote))
+	reg.Register(NewMemoryReadToolWithRemote(store, remote))
 }

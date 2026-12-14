@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -89,8 +90,8 @@ func (e *QueryEngine) edgCwd() string {
 // 审计里没有一次 submitted）。原因是工具描述为了防滥用写满了"什么时候不要交图"，
 // 而 system prompt 里没有任何一处告诉模型"什么时候值得交图"。工具描述负责边界，
 // 这一段负责建立习惯；两者缺一，plan_next 就只是一个可见但不会被选中的工具。
-func edgProtocolPrompt() string {
-	return `## 决策图 plan_next（本会话已启用确定性执行）
+func edgProtocolPrompt(runAllow map[string]bool) string {
+	prompt := `## 决策图 plan_next（本会话已启用确定性执行）
 在一次回复里提交一张 plan_next 图，引擎会按「前驱成功 + 守卫为真」替你推进后续步骤，
 省掉中间每一轮的模型往返；失败时它会告诉你哪些节点已完成、哪些没执行。
 
@@ -98,19 +99,86 @@ func edgProtocolPrompt() string {
 - 清点目录 → 读关键文件 → 写结论
 - git status → git diff → 写变更说明
 - 看版本/环境 → 读配置 → 写报告
+- 读 JSON/日志 → jq / sort / uniq / awk / sed / python3 -c 统计 → 写结论
+- 读固定路径 → grep 固定模式 → python3 -c 统计（纯只读图，不需要写节点）
 
-图内中间节点必须是**只读命令**（ls/cat/grep/find/head/tail/wc/stat/git status|log|diff|show 等，
-可用管道）；构建/测试/安装这类会写盘的命令不能进图，逐步直接调用。终点最多一个 Write/StrReplace。
+图内中间节点必须是**只读命令**（ls/cat/grep/find/head/tail/wc/stat/git status|log|diff|show、
+sort/uniq/cut/tr/awk/sed/jq 等数据处理命令，以及 python3 -c / node -e 的只读内联脚本；
+可用管道、可用 > /dev/null 抑制输出）；构建/测试/安装这类会写盘的命令不能进图，逐步直接调用。
+静态检查会拒绝脚本里的写模式（open(...,'w')）、子进程、网络请求和输出重定向；不要试图绕。
+**没有写节点的纯只读图也合法** —— 跑完后每个节点的回执（exit code/stdout/stderr）会作为
+tool_result 返回给你，一次就能拿到多步读取/统计的结果。
 
-不要交图：下一步参数要读上一步输出；只有一步；彼此独立的只读调用（直接并行 tool_use）。
+可以用运行时引用把前驱的真实输出填进参数（只能引用直接前驱，写在字符串里）：
+${a.stdout} / ${a.stderr} / ${a.exit_code}，例如 {"command":"wc -l ${a.stdout}"}。
+若含引用的节点由你亲自调用，**原样回填模板参数**（连 ${...} 一起）即可匹配；引擎执行前会替换。
+单值超过 256KiB，或替换后命令不再是只读，会被拒绝。
+
+写阶段：可以用多个 Write/StrReplace，也可以**写后做只读验证**（Write → cat/jq/grep/ls → 可选再写）。
+整张图是一个事务：所有节点成功才算提交；任一节点失败、图中止/被新计划替换、或 run 结束时
+图还没跑完，已执行的写都会用写前备份自动回滚，并在 tool_result/中止说明里告诉你回了哪些文件。
+所以"写完读回来确认"可以直接放进图里：读失败就整图回滚，不会留下半成品。
+写之后的节点仍必须是只读命令（或继续写），写路径必须在工作区内。
+
+不要交图：下一步要看上一步输出才能决定**做什么**（引用只能填参数，不能改动作/分支）；
+只有一步；彼此独立的只读调用（直接并行 tool_use）。
 
 最小形状（a 先跑，a 返回 0 才跑 b）：
 {"nodes":[
  {"id":"a","action":"Bash","literal_args":{"command":"git status --short"}},
  {"id":"b","action":"Bash","literal_args":{"command":"git diff"},"predecessors":["a"],"guards":[{"type":"return_code","node":"a","equals":0}]}
 ]}
-约束：≤8 节点、恰好一个根、至多一个写节点且必须是终点；literal_args 必须是字面量。
-首节点可以与 plan_next 同批发出，省一次往返。`
+带引用与写（读状态 → 把输出写进文件）：
+{"nodes":[
+ {"id":"a","action":"Bash","literal_args":{"command":"git status --short"}},
+ {"id":"b","action":"Write","literal_args":{"path":"STATUS.txt","content":"${a.stdout}"},"predecessors":["a"],"guards":[{"type":"return_code","node":"a","equals":0}]}
+]}
+写后只读验证（写文件 → 读回校验 → 全部成功才提交；校验失败整图回滚）：
+{"nodes":[
+ {"id":"a","action":"Write","literal_args":{"path":"out.json","content":"{\"ok\":true}"}},
+ {"id":"b","action":"Bash","literal_args":{"command":"jq -e . out.json"},"predecessors":["a"],"guards":[{"type":"return_code","node":"a","equals":0}]}
+]}
+约束：≤8 节点、恰好一个根、不能有汇合；写节点之后可以是写节点或只读验证节点；
+参数只能是字面量或上述引用。首节点可以与 plan_next 同批发出，省一次往返。`
+	if line := edgAllowedActionsLine(runAllow); line != "" {
+		prompt += "\n\n" + line
+	}
+	return prompt
+}
+
+// edgAllowedActionNames 返回本 run 图内可用的工具名 (排序, 去掉 plan_next
+// 自身)。runAllow == nil 表示没有白名单, 返回 nil; 非 nil 空集返回空切片,
+// 两者语义不同, 调用方必须区分。
+func edgAllowedActionNames(runAllow map[string]bool) []string {
+	if runAllow == nil {
+		return nil
+	}
+	names := make([]string, 0, len(runAllow))
+	for name := range runAllow {
+		if name == builtin.PlanNextToolName {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// edgAllowedActionsLine 把有效白名单写进协议提示。没有这一行时, 提示里的
+// Bash/Write 示例会让只读托管 agent (例如 review-agent 的 disallowed-tools:
+// Bash) 反复交上必然被白名单拒收的图 —— 模型只看到"工具已注册", 不知道
+// 本 run 收窄了能力面。白名单为 nil 时返回空串, 保持原有提示逐字节不变。
+func edgAllowedActionsLine(runAllow map[string]bool) string {
+	if runAllow == nil {
+		return ""
+	}
+	names := edgAllowedActionNames(runAllow)
+	if len(names) == 0 {
+		return "**本 run 的工具白名单为空**：图内没有可执行的 action, 不要提交图。"
+	}
+	return fmt.Sprintf("**本 run 的图内 action 白名单**：%s。图里只能用这些工具（大小写敏感）；"+
+		"协议示例里出现但不在名单内的 Bash/Write/WebFetch 等一律不可用。Bash 仍必须是只读命令。",
+		strings.Join(names, ", "))
 }
 
 // planNextExposed 报告本次 run 的 plan_next 是否暴露给模型并被引擎接管。
@@ -335,7 +403,12 @@ func (e *QueryEngine) edgValidationHint(err error, runAllow map[string]bool) str
 	}
 	switch ve.Kind {
 	case edg.ValidationToolNotAllowed:
-		return fmt.Sprintf("工具 %q 已注册, 但被本 run 的工具白名单排除; 请改用白名单内的工具, 或逐步直接调用该步骤", ve.Action)
+		allowed := edgAllowedActionNames(runAllow)
+		if len(allowed) == 0 {
+			return fmt.Sprintf("工具 %q 已注册, 但本 run 的工具白名单为空; 不要提交图, 逐步直接调用也不可用", ve.Action)
+		}
+		return fmt.Sprintf("工具 %q 已注册, 但被本 run 的工具白名单排除; 本 run 可用 action: %s。请改用其中之一, 或逐步直接调用该步骤",
+			ve.Action, strings.Join(allowed, ", "))
 	case edg.ValidationUnknownTool:
 		if e == nil || e.Tools == nil {
 			return "工具注册表未就绪"
@@ -361,18 +434,140 @@ func (e *QueryEngine) edgValidationHint(err error, runAllow map[string]bool) str
 	}
 }
 
-// edgAuditOpenGraphOnEnd 在 run 结束收尾时补一条 abstained。
+// edgAuditOpenGraphOnEnd 在 run 结束收尾时处理仍然活着的图。
 //
-// 语义: 图已 accepted, 但整个 run 没有出现与唯一可执行节点完全匹配的工具
-// 调用。此前这种情形只有 accepted 一条记录, 面板无法把它与"执行到一半"或
-// "正在等首步"区分开 —— accepted 看起来是健康状态, 实际那轮规划是纯开销。
-// native_fallback 覆盖的是"模型调了别的工具"; 本函数覆盖"模型没交首节点就结束"。
+// 两种情形:
+//   - 未 armed: 图已 accepted, 但整个 run 没有出现与唯一可执行节点完全匹配的
+//     工具调用。此前这种情形只有 accepted 一条记录, 面板无法把它与"执行到一半"
+//     区分开 —— accepted 看起来是健康状态, 实际那轮规划是纯开销。
+//   - 已 armed 但未完成: 图是事务, 未完成就结束意味着已经执行的写必须回滚。
+//     这里没有机会再给模型发消息, 但审计必须留下"回了什么/哪些失败"。
 func (e *QueryEngine) edgAuditOpenGraphOnEnd(ctx context.Context, st *edg.RunState) {
-	if st == nil || st.Graph == nil || st.Armed {
+	if st == nil || st.Graph == nil {
 		return
 	}
-	e.edgAudit(e.edgLifecycle(ctx, st, "abstained", "run_ended_without_match",
-		"图已接受, 但本次 run 结束前没有出现与唯一可执行节点完全匹配的工具调用"))
+	if !st.Armed {
+		e.edgAudit(e.edgLifecycle(ctx, st, "abstained", "run_ended_without_match",
+			"图已接受, 但本次 run 结束前没有出现与唯一可执行节点完全匹配的工具调用"))
+		st.Clear()
+		return
+	}
+	e.edgDiscardGraph(ctx, st, "run_ended_with_open_graph")
+}
+
+// edgRollbackNote 把回滚结果拼成模型可见的说明。
+func edgRollbackNote(restored, problems []string) string {
+	if len(restored) == 0 && len(problems) == 0 {
+		return ""
+	}
+	var parts []string
+	if len(restored) > 0 {
+		parts = append(parts, fmt.Sprintf("已回滚 %d 个写: %s", len(restored), strings.Join(restored, ", ")))
+	}
+	if len(problems) > 0 {
+		parts = append(parts, fmt.Sprintf("⚠ 有 %d 个写回滚失败 (备份仍在临时目录, 需要人工检查): %s",
+			len(problems), strings.Join(problems, "; ")))
+	}
+	return "[EDG 写回滚] " + strings.Join(parts, "；")
+}
+
+// edgDiscardGraph 丢弃一张未完成的图: 先回滚它的写, 再清状态。返回给模型
+// 可见的回滚说明 (没有写时为空)。调用方通常还应先落一条自己的 aborted 审计。
+func (e *QueryEngine) edgDiscardGraph(ctx context.Context, st *edg.RunState, reason string) string {
+	if st == nil || st.Graph == nil {
+		return ""
+	}
+	restored, problems := st.RollbackWrites()
+	note := ""
+	if len(restored) > 0 || len(problems) > 0 {
+		detail := fmt.Sprintf("restored=%d failed=%d", len(restored), len(problems))
+		if len(problems) > 0 {
+			detail += " " + strings.Join(problems, "; ")
+		}
+		e.edgAudit(e.edgLifecycle(ctx, st, "rolled_back", reason, detail))
+		note = edgRollbackNote(restored, problems)
+	}
+	st.Clear()
+	return note
+}
+
+// edgComplete 结束一张全部成功的图: 提交写, 落 completed 审计, 让图退役。
+//
+// 退役只清 Graph, 保留 Done/Receipts 供本 run 调试 —— 后续回合里模型仍可能
+// 引用这段执行事实, 而图本身不再复用 (Active() 因 Graph==nil 为 false)。
+func (e *QueryEngine) edgComplete(ctx context.Context, st *edg.RunState) {
+	if st == nil || st.Graph == nil {
+		return
+	}
+	writes := st.WriteCount()
+	st.CommitWrites()
+	cert := e.edgLifecycle(ctx, st, "completed", "", "")
+	if writes > 0 {
+		cert.Reason = "writes_committed"
+		cert.Detail = fmt.Sprintf("%d 个写已提交", writes)
+	}
+	e.edgAudit(cert)
+	st.Graph = nil
+	st.Armed = false
+	st.TerminalWritten = false
+}
+
+// edgResolveForExec 解析运行时引用, 并对解析后的参数重做只读判定。
+//
+// 提交时只检查了模板形状; 数据里可能带 shell 元字符, 让一条"只读统计命令"
+// 在替换后变成写/网络动作。运行时这一道是最终判据。
+func (e *QueryEngine) edgResolveForExec(st *edg.RunState, n *edg.Node) (json.RawMessage, string, error) {
+	args := n.LiteralArgs
+	if !edg.HasRefs(args) {
+		return args, "", nil
+	}
+	resolved, err := edg.ResolveArgs(st, n)
+	if err != nil {
+		return nil, "ref_resolve_failed", err
+	}
+	if !edg.IsWriteAction(n.Action) {
+		t, ok := e.Tools.Get(n.Action)
+		if !ok {
+			return nil, "tool_not_allowed", fmt.Errorf("工具 %q 未注册", n.Action)
+		}
+		if !t.IsReadOnly(resolved) {
+			return nil, "runtime_not_read_only", fmt.Errorf(
+				"节点 %s 的引用替换后, 工具 %q 在当前参数下不是只读的 (引用数据里可能带 shell 元字符); 已拒绝执行", n.ID, n.Action)
+		}
+	}
+	return resolved, "", nil
+}
+
+// edgPrepareWrite 在写执行前解析真实路径、抓取 pre-image 并登记回滚记录。
+// 登记发生在执行之前: 工具失败留下的半成品也必须在图中止时被恢复。
+func (e *QueryEngine) edgPrepareWrite(st *edg.RunState, n *edg.Node, args json.RawMessage) (*edg.PreImage, error) {
+	p, err := edg.WritePathFromArgs(args, e.edgCwd())
+	if err != nil {
+		return nil, err
+	}
+	pi, err := edg.CapturePreImage(p)
+	if err != nil {
+		return nil, err
+	}
+	st.RecordWrite(n.ID, p, pi)
+	return pi, nil
+}
+
+// edgArmNative 处理原生批次命中图节点后的准备: 引用解析、运行时只读检查、
+// 写节点 pre-image。返回执行用参数与 pre-image; reason 用于审计分类。
+func (e *QueryEngine) edgArmNative(st *edg.RunState, n *edg.Node) (json.RawMessage, *edg.PreImage, string, error) {
+	args, reason, err := e.edgResolveForExec(st, n)
+	if err != nil {
+		return nil, nil, reason, err
+	}
+	if !edg.IsWriteAction(n.Action) {
+		return args, nil, "", nil
+	}
+	pi, err := e.edgPrepareWrite(st, n, args)
+	if err != nil {
+		return nil, nil, "preimage_failed", err
+	}
+	return args, pi, "", nil
 }
 
 // edgMatchBatch 判断模型的这一批工具调用是否恰好等于当前唯一可执行节点。
@@ -391,10 +586,19 @@ func edgMatchBatch(st *edg.RunState, blocks []types.ContentBlock, cwd string) (*
 	if blocks[0].Name != n.Action {
 		return nil, false
 	}
-	if canonicalJSON(blocks[0].Input) != canonicalJSON(n.LiteralArgs) {
-		return nil, false
+	input := canonicalJSON(blocks[0].Input)
+	if input == canonicalJSON(n.LiteralArgs) {
+		return n, true
 	}
-	return n, true
+	// 含引用的节点有两种合法回填: 原样回填模板 (模型不需要知道输出), 或模型
+	// 已经看到前驱结果后自行展开。两者都算"按计划走"; 实际执行统一用引擎
+	// 解析出的参数。
+	if edg.HasRefs(n.LiteralArgs) {
+		if resolved, err := edg.ResolveArgs(st, n); err == nil && input == canonicalJSON(resolved) {
+			return n, true
+		}
+	}
+	return nil, false
 }
 
 func canonicalJSON(raw []byte) string {
@@ -461,8 +665,7 @@ func (e *QueryEngine) edgRunChainWithRuntime(ctx context.Context, st *edg.RunSta
 		return
 	}
 	if len(st.Done) >= len(st.Graph.Nodes) && len(st.Failed) == 0 {
-		e.edgAudit(e.edgLifecycle(ctx, st, "completed", "", ""))
-		st.Graph = nil
+		e.edgComplete(ctx, st)
 		return
 	}
 	if !st.Active() {
@@ -476,8 +679,7 @@ func (e *QueryEngine) edgRunChainWithRuntime(ctx context.Context, st *edg.RunSta
 		cands := edg.Eligible(st, cwd)
 		if len(cands) != 1 {
 			if st.Graph != nil && len(st.Done) >= len(st.Graph.Nodes) && len(st.Failed) == 0 {
-				e.edgAudit(e.edgLifecycle(ctx, st, "completed", "", ""))
-				st.Graph = nil // 保留回执供本 run 调试，图本身不再复用。
+				e.edgComplete(ctx, st)
 			} else {
 				e.edgAbort(ctx, st, messages, ch, rt, "no_unique_candidate", fmt.Sprintf("可执行候选数=%d", len(cands)))
 			}
@@ -499,30 +701,30 @@ func (e *QueryEngine) edgRunChainWithRuntime(ctx context.Context, st *edg.RunSta
 			return
 		}
 
+		args, reason, err := e.edgResolveForExec(st, n)
+		if err != nil {
+			e.edgAbort(ctx, st, messages, ch, rt, reason, err.Error())
+			return
+		}
 		var pre *edg.PreImage
 		if edg.IsWriteAction(n.Action) {
-			p, err := edg.WritePathFromArgs(n.LiteralArgs, cwd)
-			if err != nil {
-				e.edgAbort(ctx, st, messages, ch, rt, "write_path_rejected", err.Error())
-				return
-			}
-			pi, err := edg.CapturePreImage(p)
-			if err != nil {
-				e.edgAbort(ctx, st, messages, ch, rt, "preimage_failed", err.Error())
+			pi, werr := e.edgPrepareWrite(st, n, args)
+			if werr != nil {
+				e.edgAbort(ctx, st, messages, ch, rt, "preimage_failed", werr.Error())
 				return
 			}
 			pre = pi
 		}
 
 		id := fmt.Sprintf("edg-%s-%d-%d", n.ID, step, time.Now().UnixNano())
-		block := types.ContentBlock{Type: types.ContentBlockToolUse, ID: id, Name: n.Action, Input: n.LiteralArgs}
+		block := types.ContentBlock{Type: types.ContentBlockToolUse, ID: id, Name: n.Action, Input: args}
 		if rt.streamCh != nil {
-			inputSummary := string(n.LiteralArgs)
+			inputSummary := string(args)
 			if len(inputSummary) > 200 {
 				inputSummary = inputSummary[:200] + "..."
 			}
 			rt.streamCh <- types.StreamEvent{Kind: types.StreamEventToolStart, ToolName: n.Action,
-				ToolUseID: id, ToolInput: inputSummary, ToolArgsHash: canonicalArgsHash8(n.LiteralArgs)}
+				ToolUseID: id, ToolInput: inputSummary, ToolArgsHash: canonicalArgsHash8(args)}
 		}
 		start := time.Now()
 		tctx := e.newToolContext(ctx, *messages, rt.model, rt.overrides, e.edgPermissionMode(rt.runAllow))
@@ -583,7 +785,7 @@ func (e *QueryEngine) edgRunChainWithRuntime(ctx context.Context, st *edg.RunSta
 		}
 		if e.TrajStore != nil && rt.turnToolSigs != nil {
 			*rt.turnToolSigs = append(*rt.turnToolSigs, internal_hook.ToolSig{Name: n.Action,
-				InputHash: internal_hook.NormalizeHash(n.LiteralArgs), OK: success,
+				InputHash: internal_hook.NormalizeHash(args), OK: success,
 				LatencyMs: dur.Milliseconds(), At: start})
 		}
 		if e.HookChain != nil {
@@ -620,9 +822,10 @@ func (e *QueryEngine) edgRunChainWithRuntime(ctx context.Context, st *edg.RunSta
 		}
 		if edg.IsWriteAction(n.Action) {
 			st.TerminalWritten = true
-			cert := e.edgLifecycle(ctx, st, "completed", "terminal_write", "")
-			e.edgAudit(cert)
-			st.Clear()
+		}
+		// 写完不一定结束: 写阶段可以连续多个写。整张图完成才提交写。
+		if st.Graph != nil && len(st.Done) >= len(st.Graph.Nodes) {
+			e.edgComplete(ctx, st)
 			return
 		}
 	}
@@ -636,6 +839,13 @@ func (e *QueryEngine) edgAbort(ctx context.Context, st *edg.RunState, messages *
 	}
 	cert := e.edgLifecycle(ctx, st, "aborted", reason, detail)
 	e.edgAudit(cert)
+	// 图是事务: 未完成即回滚已执行的写。回滚在拼消息之前做, 模型才能在同一
+	// 条中止说明里看到"文件已经恢复到写前状态"。
+	restored, problems := st.RollbackWrites()
+	if len(restored) > 0 || len(problems) > 0 {
+		e.edgAudit(e.edgLifecycle(ctx, st, "rolled_back", reason,
+			fmt.Sprintf("restored=%d failed=%d", len(restored), len(problems))))
+	}
 	text := fmt.Sprintf("[EDG 已中止] 原因=%s", reason)
 	if detail != "" {
 		text += "；" + detail
@@ -644,8 +854,12 @@ func (e *QueryEngine) edgAbort(ctx context.Context, st *edg.RunState, messages *
 	if pending == "" {
 		pending = "无"
 	}
-	text += fmt.Sprintf("。已成功 %d/%d 个节点，失败 %d 个；未执行节点=%s。后续请根据上述真实工具结果重新决策，不要假设图仍在推进。",
+	text += fmt.Sprintf("。已成功 %d/%d 个节点，失败 %d 个；未执行节点=%s。",
 		cert.NodesSucceeded, cert.NodesTotal, cert.NodesFailed, pending)
+	if note := edgRollbackNote(restored, problems); note != "" {
+		text += note
+	}
+	text += "后续请根据上述真实工具结果重新决策，不要假设图仍在推进。"
 	st.Aborted = true
 	st.AbortReason = reason
 	msg := types.Message{Type: types.MessageTypeUser, UUID: internal_hook.GenerateUUID(),
@@ -687,8 +901,9 @@ func (e *QueryEngine) edgNodeExecuted(ctx context.Context, st *edg.RunState, n *
 	}
 	if edg.IsWriteAction(n.Action) {
 		st.TerminalWritten = true
-		e.edgAudit(e.edgLifecycle(ctx, st, "completed", "terminal_write", ""))
-		st.Clear()
+	}
+	if st.Graph != nil && len(st.Done) >= len(st.Graph.Nodes) {
+		e.edgComplete(ctx, st)
 	}
 }
 

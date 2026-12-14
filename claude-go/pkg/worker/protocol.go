@@ -94,7 +94,10 @@ type StageTask struct {
 	MaxTurns  int       `json:"max_turns,omitempty"`
 	// ModelAlias 是控制面最终选中的模型目录别名。只传别名, 不传含密钥的
 	// ResolvedConfig; worker 用本地热加载目录严格解析后注入 ModelConfigKey。
-	ModelAlias string   `json:"model_alias,omitempty"`
+	ModelAlias string `json:"model_alias,omitempty"`
+	// RecallDone 由控制面在 executeStage 完成经验检索后置位。worker 侧要把它
+	// 恢复进 ctx, 否则 sessionAgentRunner 会用整段 stage prompt 重复检索一次。
+	RecallDone bool     `json:"recall_done,omitempty"`
 	NodeKind   string   `json:"node_kind,omitempty"` // 节点形态 (agent/gate/...), 供 worker 侧 hints
 	Iteration  int      `json:"iteration,omitempty"` // loop 轮次 (0 起)
 	Require    []string `json:"require,omitempty"`   // 硬约束回显, 供 worker 自检
@@ -157,6 +160,7 @@ func (st StageTask) ToRuntimeTask() agent.RuntimeNodeTask {
 		ToolDeny:     append([]string(nil), st.ToolDeny...),
 		MaxTurns:     st.MaxTurns,
 		ModelAlias:   st.ModelAlias,
+		RecallDone:   st.RecallDone,
 	}
 }
 

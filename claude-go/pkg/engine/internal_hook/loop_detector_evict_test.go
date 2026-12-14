@@ -163,7 +163,9 @@ func TestLoopDetectorEvictSurfacesInHookResult(t *testing.T) {
 	if got := hookResultSummary(r2); got == "tools_evicted" {
 		t.Fatal("没有新驱逐时不应打 tools_evicted")
 	}
-	if r2.ToolUseBlocks != nil {
-		t.Fatalf("已驱逐工具的调用必须被拦下, 实际放行 %d 个", len(r2.ToolUseBlocks))
+	// 非 nil 空切片是"全部拦掉"的契约: nil 在 HookChain 里表示"未改动",
+	// 引擎会保留原块继续执行 —— 正是这条语义让全量拦截曾经失效。
+	if r2.ToolUseBlocks == nil || len(r2.ToolUseBlocks) != 0 {
+		t.Fatalf("已驱逐工具的调用必须被拦下 (非 nil 空切片), 实际放行 %d 个", len(r2.ToolUseBlocks))
 	}
 }

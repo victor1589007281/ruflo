@@ -73,7 +73,9 @@ func RuntimeFactory(reg agent.RuntimeRegistry, def *agent.Placement, ws *Workspa
 		}
 		var toolAllow *[]string
 		var toolDeny []string
+		var stageProfile string
 		if st := agent.StageToolsFromContext(ctx); st != nil {
+			stageProfile = st.Profile
 			if st.Allow != nil {
 				allow := append([]string{}, (*st.Allow)...)
 				toolAllow = &allow
@@ -92,6 +94,7 @@ func RuntimeFactory(reg agent.RuntimeRegistry, def *agent.Placement, ws *Workspa
 			modelAlias:   modelAlias,
 			toolAllow:    toolAllow,
 			toolDeny:     toolDeny,
+			stageProfile: stageProfile,
 			def:          def,
 			ws:           ws,
 		}, nil
@@ -109,6 +112,7 @@ type runtimeRunner struct {
 	modelAlias   string
 	toolAllow    *[]string
 	toolDeny     []string
+	stageProfile string // 阶段声明的工具画像 (创建时捕获; hints.ToolProfile 是节点级覆盖)
 	def          *agent.Placement
 	ws           *WorkspacePolicy
 }
@@ -205,6 +209,15 @@ func (r *runtimeRunner) Execute(ctx context.Context, userPrompt string) (string,
 		nodeID = r.hints.Node
 	}
 
+	// 有效工具画像: 节点级声明 (hints) 压过阶段声明, 与宿主 stageConstraints 的
+	// 优先级一致。只捕获 Allow/Deny 而漏掉 Profile 时, 这里会用空 hints.ToolProfile
+	// 覆盖阶段声明, 再被角色名推断接管 —— planning-architect/question-designer-builder
+	// 因此被判成 coding, WebSearch/WebFetch 从工具表消失, 而 team 阶段反而拿到 Bash/Write。
+	profile := r.hints.ToolProfile
+	if profile == "" {
+		profile = r.stageProfile
+	}
+
 	task := agent.RuntimeNodeTask{
 		RunID:        ids.RunID,
 		NodeID:       nodeID,
@@ -212,12 +225,15 @@ func (r *runtimeRunner) Execute(ctx context.Context, userPrompt string) (string,
 		Role:         r.role,
 		SystemPrompt: r.systemPrompt,
 		UserPrompt:   userPrompt,
-		ToolProfile:  r.hints.ToolProfile,
+		ToolProfile:  profile,
 		ToolAllow:    cloneStringsPtr(r.toolAllow),
 		ToolDeny:     append([]string(nil), r.toolDeny...),
 		MaxTurns:     r.hints.MaxTurns,
 		ModelAlias:   r.modelAlias,
 		Placement:    p,
+		// 经验检索已在 executeStage 完成时, 必须把这件事随任务带给远程 worker;
+		// ctx 值不过线, 不带就等于让对端拿整段 prompt 再检索一次 (见字段注释)。
+		RecallDone: agent.StageRecallDone(ctx),
 	}
 	// cwd 档位启用时才声明工作区 (未启用 ⇒ 字段留空 ⇒ worker 侧走原来那条判定)。
 	// 这里填的是**控制面的团队 cwd**: local/pvc 档要求 worker 提供同一路径,
@@ -237,9 +253,10 @@ func (r *runtimeRunner) Execute(ctx context.Context, userPrompt string) (string,
 	}
 	// 名单是安全边界, 不能只在 worker 侧恢复: 命中本地 runtime 时 ctx 会直接交给
 	// 宿主 factory。命中远程 runtime 时由 StageTask 携带, 两边都必须看到同一份声明。
-	if r.toolAllow != nil || len(r.toolDeny) > 0 {
+	// 只声明画像 (无名单) 的阶段同样要回填 —— 否则本地路径又退回角色名推断。
+	if profile != "" || r.toolAllow != nil || len(r.toolDeny) > 0 {
 		ctx = agent.WithStageTools(ctx, &agent.StageTools{
-			Profile: r.hints.ToolProfile, Allow: r.toolAllow, Deny: r.toolDeny,
+			Profile: profile, Allow: r.toolAllow, Deny: r.toolDeny,
 		})
 	}
 

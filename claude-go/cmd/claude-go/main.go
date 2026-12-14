@@ -65,6 +65,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/llmgw"
 	"github.com/anthropic/claude-go/pkg/mcp"
 	"github.com/anthropic/claude-go/pkg/media"
+	"github.com/anthropic/claude-go/pkg/memclient"
 	"github.com/anthropic/claude-go/pkg/memory"
 	"github.com/anthropic/claude-go/pkg/metrics"
 	"github.com/anthropic/claude-go/pkg/permissions"
@@ -181,6 +182,7 @@ var (
 	flagFinalizeTurns       int
 	flagFinalizeInstruction string
 	flagPermission          string
+	flagPromptFile          string // --prompt-file: 从文件读 prompt, 避开超长 argv 的 E2BIG
 	flagSystemPrompt        string
 	// --system-prompt-only: 显式声明"只注入 agent/--system-prompt 这一段"，不再追加
 	// 全局 config 的 systemPrompt 与 MCP 指引。给窄工具面的只读 agent 用，避免提示词
@@ -324,6 +326,7 @@ func main() {
 	rootCmd.PersistentFlags().IntVar(&flagFinalizeTurns, "finalize-turns", 0, "最后 N 轮强制收口 (0=跟随 agent 声明; 末轮禁用工具)")
 	rootCmd.PersistentFlags().StringVar(&flagFinalizeInstruction, "finalize-instruction", "", "收口时必须遵守的输出契约; 与 --finalize-turns 连用, 适合严格 JSON 的一次性 agent")
 	rootCmd.PersistentFlags().StringVar(&flagPermission, "permission-mode", "bypass", "权限模式 (default/auto/plan/bypass)")
+	rootCmd.PersistentFlags().StringVar(&flagPromptFile, "prompt-file", "", "从文件读取 prompt (替代位置参数; 超长方案/调研上下文会超过单个 argv 的 128 KiB 上限并触发 spawn E2BIG)")
 	rootCmd.PersistentFlags().StringVar(&flagSystemPrompt, "system-prompt", "", "自定义系统提示词")
 	rootCmd.PersistentFlags().BoolVar(&flagSystemPromptOnly, "system-prompt-only", false, "只注入 agent/--system-prompt 的提示词，不追加全局 systemPrompt 与 MCP 指引 (窄工具面 agent 用)")
 	rootCmd.PersistentFlags().BoolVarP(&flagPrint, "print", "p", false, "Print 模式 (非交互式)")
@@ -846,7 +849,12 @@ func runCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "run [prompt]",
 		Short: "一次性执行 (Print 模式)",
-		Args:  cobra.MinimumNArgs(1),
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 && strings.TrimSpace(flagPromptFile) == "" {
+				return fmt.Errorf("需要 prompt 位置参数，或用 --prompt-file 指定文件")
+			}
+			return nil
+		},
 		Example: `  claude-go run "你的问题"
   claude-go run "/go trading-v2 分析英伟达"
   claude-go run "/team create trading-v2 分析英伟达" --permission-mode bypass`,
@@ -858,12 +866,26 @@ func runCmd() *cobra.Command {
 			}
 			ndjsonMode := flagEventFormat == "ndjson"
 
+			// --prompt-file: 方案规划的设计/复核阶段会把上一版完整方案连同调研
+			// checkpoint 拼进 prompt，实测超过 Linux 单个 argv 的 128 KiB 上限
+			// (MAX_ARG_STRLEN)，spawn 直接 E2BIG，模型一次都没被调用。文件读取
+			// 放在 buildEngine 之前，坏路径在读配置/建引擎之前就失败。
+			userPrompt := strings.Join(args, " ")
+			if strings.TrimSpace(flagPromptFile) != "" {
+				body, err := os.ReadFile(flagPromptFile)
+				if err != nil {
+					return fmt.Errorf("读取 --prompt-file: %w", err)
+				}
+				if strings.TrimSpace(string(body)) == "" {
+					return fmt.Errorf("--prompt-file 内容为空: %s", flagPromptFile)
+				}
+				userPrompt = string(body)
+			}
+
 			eng, err := buildEngine()
 			if err != nil {
 				return err
 			}
-
-			userPrompt := strings.Join(args, " ")
 
 			// H4-3 长程档上限: 在这里 (命令作用域) 读一次 —— agentFactory 闭包与
 			// 它同在 runCmd 里, Execute 时的 ctx 拿不到配置。读不到 (无配置文件 /
@@ -4608,11 +4630,30 @@ func buildEngine() (*engine.QueryEngine, error) {
 	}
 	eng.MemoryStore = tieredStore
 
-	// 按需取回两件套 (memory_search / memory_read)。注册在这里而不是 RegisterBaseTools
-	// 那一段: 那时 tieredStore 还没建出来 (要先解析 stateDir 才知道记忆目录), 拿不到
-	// 句柄就只能注册两个永远报"不可用"的空工具。工具必须指向**活的** store ——
-	// 记忆在运行期一直在增长, 构造时快照一份绕不开这个顺序问题。
-	builtin.RegisterMemoryTools(reg, tieredStore)
+	// memd 只读跨宿主 (design M1, §10.2)。灰度开关 CLAUDE_GO_MEMORY_BACKEND:
+	//   local (缺省) → NewFromEnv 返回 nil, 下行全部走本地, 行为与改造前一致;
+	//   memd/auto    → 且 MEMD_URL 非空时才接入, 未配 URL 等同于 local。
+	// 构造期不发任何网络请求: auto 的"启动不阻塞"由这一点保证。
+	memRemote := memclient.NewFromEnv(os.Getenv)
+	if memRemote != nil {
+		// cue 注入由引擎内部的 MemoryInjectHook 执行; engine.go 不在本次改动
+		// 边界内, 所以通过包级缺省值在 RefreshHooks(下方) 构造 hook 时取走。
+		// 必须在 RefreshHooks 之前设置。
+		internal_hook.SetDefaultMemCue(memRemote, cwd)
+		builtin.RegisterMemoryToolsWithRemote(reg, tieredStore, memRemote)
+		log.Printf("[memory] memd 后端已接入 (backend=%s url=%s owner=%q): memory_search/read 优先共享库, 失败回退本地; cue 首轮注入",
+			memRemote.Backend, memRemote.BaseURL, memRemote.OwnerID)
+	} else {
+		if memclient.BackendFromEnv(os.Getenv) != memclient.BackendLocal {
+			log.Printf("[memory] CLAUDE_GO_MEMORY_BACKEND=%s 但 %s 为空, 保持纯本地记忆",
+				os.Getenv(memclient.EnvMemoryBackend), memclient.EnvMemdURL)
+		}
+		// 按需取回两件套 (memory_search / memory_read)。注册在这里而不是 RegisterBaseTools
+		// 那一段: 那时 tieredStore 还没建出来 (要先解析 stateDir 才知道记忆目录), 拿不到
+		// 句柄就只能注册两个永远报"不可用"的空工具。工具必须指向**活的** store ——
+		// 记忆在运行期一直在增长, 构造时快照一份绕不开这个顺序问题。
+		builtin.RegisterMemoryTools(reg, tieredStore)
+	}
 
 	// L2: FactStore (结构化记忆)
 	factStore := memory.NewFactStore(memDir)

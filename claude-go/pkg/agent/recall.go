@@ -55,7 +55,35 @@ const (
 	// 2026-12-05 实测的 13158 tokens 压回 8k 以内。中文 1 字≈1 token，
 	// 英文更省，按 rune 截断是保守口径。
 	recallObjectiveRuneBudget = 5000
+
+	// recallConstraintLineMaxRunes 是「还算一条约束」的行长上限。
+	// 真实 objective 里常有「一行就是几万字」的 JSON/manifest 粘贴块，其中
+	// 只要出现 "required"/"constraint" 就会被宽口径正则当成一条硬性约束：
+	// 它既不可能塞进 45% 的约束预算，又会让 constraintLines 虚高，把
+	// 「约束装不下」的跳过判据触发成假阳性（2026-12-13 实测 planning-forge
+	// 的 team.json 一行 27k 字符）。超过这个长度的行按背景处理。
+	recallConstraintLineMaxRunes = 400
 )
+
+// stageRecallDoneKey 标记「本阶段的经验检索已经做过」。
+//
+// WorkflowEngine 在 executeStage 里按紧凑的 team objective 检索并注入经验；随后
+// sessionAgentRunner 会把组装后的 stage prompt 再检索一次。两条路径检索键不同
+// （objective vs 整段 prompt），后者常含 5–11 万字符的历史/产物上下文，稳定撞上
+// 5k 约束预算而被跳过 —— 除了把面板失败率染红，没有任何收益。executeStage 在
+// 检索后打上这个标记，session 层看到就不再重复检索。
+type stageRecallDoneKey struct{}
+
+// WithStageRecallDone 标记本阶段已经完成经验检索。
+func WithStageRecallDone(ctx context.Context) context.Context {
+	return context.WithValue(ctx, stageRecallDoneKey{}, true)
+}
+
+// StageRecallDone 报告本阶段的经验检索是否已由上层完成。
+func StageRecallDone(ctx context.Context) bool {
+	done, _ := ctx.Value(stageRecallDoneKey{}).(bool)
+	return done
+}
 
 // recallConfig 是 P0 召回精判的运行配置，从 env 读取。
 type recallConfig struct {
@@ -325,6 +353,12 @@ func budgetObjective(objective string, max int) (string, bool, int, int) {
 	totalCons, keptCons, usedCons := 0, 0, 0
 	if consBudget > 0 {
 		for _, ln := range middleLines {
+			// 一行几万字的粘贴块（JSON/manifest）不算约束行，见
+			// recallConstraintLineMaxRunes：它永远放不进预算，只会虚增
+			// constraintLines 并触发假跳过。
+			if len([]rune(ln)) > recallConstraintLineMaxRunes {
+				continue
+			}
 			if !recallConstraintLineRe.MatchString(ln) {
 				continue
 			}

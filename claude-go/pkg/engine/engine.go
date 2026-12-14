@@ -539,6 +539,29 @@ func (e *QueryEngine) exposedAPITools(allTools []types.APITool, runAllow map[str
 	return apiTools
 }
 
+// toolGateAllowlist 返回 ToolGateHook 使用的静态工具白名单。
+//
+// 与 exposedAPITools 同口径: EDG 开启且 plan_next 未被显式关闭时, plan_next
+// 不参与 Config.AllowedTools 的能力收窄 —— 它是控制面入口, 图内每个 action
+// 仍在提交时逐个过白名单。若把原始白名单直接交给 hook, 模型会先收到一条
+// "plan_next 不在本会话允许的工具清单内" 的假拒绝, 再收到引擎的受理回执;
+// 两条矛盾结果足以让模型放弃交图 (--allowed-tools 的只读托管 agent 正是
+// 最需要 EDG 的场景)。返回的 map 只读, 调用方不得修改。
+func (e *QueryEngine) toolGateAllowlist() map[string]bool {
+	if e == nil || e.Config == nil || e.Config.AllowedTools == nil {
+		return nil
+	}
+	if e.Config.AllowedTools[builtin.PlanNextToolName] || !e.planNextExposed(nil) {
+		return e.Config.AllowedTools
+	}
+	allow := make(map[string]bool, len(e.Config.AllowedTools)+1)
+	for name := range e.Config.AllowedTools {
+		allow[name] = true
+	}
+	allow[builtin.PlanNextToolName] = true
+	return allow
+}
+
 // planExitExposed 报告"本会话模型能否看到 ExitPlanMode" — 规划模式 (自动进入或
 // 模型 EnterPlanMode 进入) 的出口判据。allow 传**合并后的**有效白名单
 // (Config.ToolAllowlist(ov)); 黑名单优先 — 被 DisabledTools 显式禁用同样不构成出口。
@@ -1194,7 +1217,7 @@ func (e *QueryEngine) registerInternalHooks() {
 		e.HookChain.Register(internal_hook.NewLoopDetectorInputHook(e.LoopDet, e.Metrics))
 	}
 	if len(e.Config.DisabledTools) > 0 || e.Config.AllowedTools != nil {
-		if h := internal_hook.NewToolGateHook(e.Config.DisabledTools, e.Config.AllowedTools); h != nil {
+		if h := internal_hook.NewToolGateHook(e.Config.DisabledTools, e.toolGateAllowlist()); h != nil {
 			e.HookChain.Register(h)
 		}
 	}
@@ -1837,7 +1860,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		// plan_next 的广告面在工具表里，使用习惯只能靠系统提示建立。放在 base 之后、
 		// 任务指令之前: 它对同一个 EDG 配置逐字节稳定，不会破坏前缀缓存。
 		if planNextOK {
-			systemPrompt = append(systemPrompt, edgProtocolPrompt())
+			systemPrompt = append(systemPrompt, edgProtocolPrompt(runAllow))
 		}
 
 		// 稳定/可变分层: 任务指令排在 hook 追加块**之前**。
@@ -2068,6 +2091,8 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		var currentBlock *types.ContentBlock
 		var usage *types.Usage
 		var firstTokenRecorded bool
+		// 上游（OpenAI 兼容网关）重复下发的同 id tool_use 块计数，仅用于观测。
+		duplicateToolUseBlocks := 0
 		stopReason = ""
 
 		// 收集流式响应
@@ -2156,7 +2181,23 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 						block.Text = currentText.String()
 					case types.ContentBlockToolUse:
 						block.Input = json.RawMessage(currentToolInput.String())
-						toolUseBlocks = append(toolUseBlocks, block)
+						// OpenAI 兼容网关（实测 opencode:deepseek-v4.1-flash 在工具
+						// 下标交错时）会把同一个 tool_use 块重复下发 3~7 次，随后再补
+						// 一次空响应。重复块如果原样进历史，工具会被执行多次、产生多条
+						// 同 tool_use_id 的 tool_result，下一轮请求直接被上游拒绝或退化
+						// 成空产出（表现为“产出过短”的假失败）。这里按 id 归并：保留
+						// 首次出现的位置，入参更完整的那份胜出。
+						var merged, replaced bool
+						toolUseBlocks, merged, replaced = appendOrMergeToolUse(toolUseBlocks, block)
+						if !merged {
+							duplicateToolUseBlocks++
+							if replaced {
+								replaceToolUseBlock(assistantBlocks, block)
+							}
+							// 重复块不再进入 assistantBlocks，也不再向流消费者发一次
+							// ToolStart/BlockDone，避免下游看到同一 id 的两次调用。
+							continue
+						}
 						if streamCh != nil {
 							inputSummary := currentToolInput.String()
 							if len(inputSummary) > 200 {
@@ -2192,6 +2233,18 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 				if event.Delta != nil && event.Delta.StopReason != "" {
 					stopReason = event.Delta.StopReason
 				}
+			}
+		}
+
+		if duplicateToolUseBlocks > 0 {
+			logging.For("engine").Warn("已归并上游重复下发的同 id tool_use 块",
+				"count", duplicateToolUseBlocks,
+				"kept", len(toolUseBlocks),
+				"model", currentModel,
+				"role", e.Config.Role,
+				"turn", turnCount)
+			if e.Metrics != nil {
+				e.Metrics.DuplicateToolUseBlocks.Add(int64(duplicateToolUseBlocks))
 			}
 		}
 
@@ -2234,7 +2287,8 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			var degenErr *api.DegenerateOutputError
 			if errors.As(streamErr, &degenErr) {
 				logging.For("engine").Warn("model output degenerated into a repetition loop",
-					"model", currentModel, "reason", degenErr.Reason, "runes", degenErr.Runes)
+					"model", currentModel, "reason", degenErr.Reason, "detail", degenErr.Detail,
+					"runes", degenErr.Runes, "tail", degenErr.Sample)
 				if e.HookRunner != nil {
 					e.HookRunner.ExecutePostTurnHooks(messages, turnCount)
 					e.HookRunner.ExecuteOnErrorHooks(messages, "degenerate_output", streamErr)
@@ -2706,9 +2760,18 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 					kept = append(kept, blk)
 					continue
 				}
-				if edgState != nil {
+				if edgState != nil && edgState.Graph != nil {
 					e.edgAudit(e.edgLifecycle(ctx, edgState, "aborted", "replaced_by_new_plan", ""))
-					edgState.Clear()
+					if note := e.edgDiscardGraph(ctx, edgState, "replaced_by_new_plan"); note != "" {
+						noteMsg := types.Message{
+							Type: types.MessageTypeUser, UUID: internal_hook.GenerateUUID(),
+							Content:   []types.ContentBlock{{Type: types.ContentBlockText, Text: note}},
+							IsMeta:    true,
+							CreatedAt: time.Now(),
+						}
+						messages = append(messages, noteMsg)
+						ch <- noteMsg
+					}
 				}
 				planSubmissions++
 				if planSubmissions > edg.MaxPlanSubmissionsPerRun {
@@ -2844,39 +2907,48 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		// ============ EDG: 把模型的真实批次与图节点对齐 ============
 		// 恰好一个可执行节点、且模型的这个批次 (action + 字面参数) 与它一致时,
 		// 这次调用就算图的首步; 否则整图 abstain —— 模型没按计划走, 引擎不替它
-		// 猜。终止写在这里补 pre-image (执行前), 失败则拒绝执行。
+		// 猜。写节点在这里补 pre-image (执行前), 失败则拒绝执行。
 		var edgNode *edg.Node
 		var edgPre *edg.PreImage
 		if e.edgActive() && edgState != nil && edgState.Graph != nil && len(toolUseBlocks) > 0 {
 			n, ok := edgMatchBatch(edgState, toolUseBlocks, e.edgCwd())
 			if !ok {
 				e.edgAudit(e.edgLifecycle(ctx, edgState, "native_fallback", "batch_mismatch", "模型批次未匹配唯一可执行节点"))
-				edgState.Clear()
-				edgState = nil
-			} else if edg.IsWriteAction(n.Action) {
-				p, werr := edg.WritePathFromArgs(toolUseBlocks[0].Input, e.edgCwd())
-				if werr == nil {
-					var pi *edg.PreImage
-					pi, werr = edg.CapturePreImage(p)
-					if werr == nil {
-						edgPre = pi
-						edgNode = n
-						edgState.Armed = true
-						e.edgAudit(e.edgLifecycle(ctx, edgState, "armed", "first_node_matched", n.ID))
+				if note := e.edgDiscardGraph(ctx, edgState, "native_fallback"); note != "" {
+					noteMsg := types.Message{
+						Type: types.MessageTypeUser, UUID: internal_hook.GenerateUUID(),
+						Content:   []types.ContentBlock{{Type: types.ContentBlockText, Text: note}},
+						IsMeta:    true,
+						CreatedAt: time.Now(),
 					}
+					messages = append(messages, noteMsg)
+					ch <- noteMsg
 				}
+				edgState = nil
+			} else {
+				args, pi, reason, werr := e.edgArmNative(edgState, n)
 				if werr != nil {
-					// 拿不到写前现场就不写: 终止写是图里唯一一次不可逆动作。
-					e.edgAudit(e.edgLifecycle(ctx, edgState, "aborted", "preimage_failed", werr.Error()))
-					msg := edgToolResult(toolUseBlocks[0].ID, fmt.Sprintf("终止写未执行: pre-image 失败: %v", werr), true)
+					// 引用解析失败 / 解析后不再只读 / 拿不到写前现场: 这一步不执行。
+					e.edgAudit(e.edgLifecycle(ctx, edgState, "aborted", reason, werr.Error()))
+					msg := edgToolResult(toolUseBlocks[0].ID, fmt.Sprintf("节点 %s 未执行: %v", n.ID, werr), true)
 					messages = append(messages, msg)
 					ch <- msg
-					edgState.Clear()
+					if note := e.edgDiscardGraph(ctx, edgState, reason); note != "" {
+						noteMsg := types.Message{
+							Type: types.MessageTypeUser, UUID: internal_hook.GenerateUUID(),
+							Content:   []types.ContentBlock{{Type: types.ContentBlockText, Text: note}},
+							IsMeta:    true,
+							CreatedAt: time.Now(),
+						}
+						messages = append(messages, noteMsg)
+						ch <- noteMsg
+					}
 					edgState = nil
 					turnCount++
 					continue
 				}
-			} else {
+				toolUseBlocks[0].Input = args
+				edgPre = pi
 				edgNode = n
 				edgState.Armed = true
 				e.edgAudit(e.edgLifecycle(ctx, edgState, "armed", "first_node_matched", n.ID))
