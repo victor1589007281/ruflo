@@ -123,13 +123,22 @@ func (s Spec) DisplayName() string {
 	return s.ID
 }
 
-// Host 是会话的实际持有方 (生产上是 pkg/feishu.SessionManager)。
+// Host 是会话的实际持有方 (生产上是 pkg/feishu.SessionManager 的适配器)。
 //
-// 只放这 6 个方法: 本包不需要知道引擎怎么建、历史存哪。接口窄是刻意的 ——
-// 它让"把 HTTP 面接上"这件事对实现方只有一个适配器的成本。
+// 当前必需接口共 10 个方法: 身份声明与 CAS 创建、列举/读取/删除/清理、忙闲与
+// 原子占位、执行和 token 用量。CreateIfAbsent 是后来加入的**必需**方法, 因而旧
+// 实现升级到此接口时需要补上它 (编译期不兼容); 这是 create_only 原子创建的底线。
+//
+// 流式、插话、轨迹、显式释放、创建结果和图侧 run 归档都是下面的可选能力, 不扩大
+// Host。只实现当前 Host 的旧适配器仍可继续使用; HTTP 对缺少可选能力的实现保留
+// 明确的能力降级或兼容回退。
 type Host interface {
 	// Ensure 建立或更新一个会话的 Spec。幂等: 同 ID 再调 = 覆盖 Spec。
 	Ensure(spec Spec) error
+	// CreateIfAbsent 是 create-if-absent 的 CAS 创建: 会话不存在时创建 Spec;
+	// 已存在时比对 SpecHash(existing) 与 expectedHash, 一致则复用 (不改写、不卸载
+	// 已在服务的会话), 不一致 (含 expectedHash 为空) 返回 ErrTemplateMismatch (fail-closed)。
+	CreateIfAbsent(spec Spec, expectedHash string) error
 	// List 列出所有已知会话的 Spec。
 	List() []Spec
 	// Get 取单个会话的 Spec; 不存在返回 ErrNotFound。
@@ -167,12 +176,21 @@ type Host interface {
 	Tokens(runID string) (*Usage, error)
 }
 
+// CreateIfAbsentResultHost 是 Host 的可选原子创建结果。created=true 只表示这次
+// 调用实际新建了会话; 同 hash 复用返回 false。HTTP create_only 据此决定 201/200,
+// 不再拿 CreateIfAbsent 之前的一次独立 Get 猜结果。
+//
+// 没实现它的 Host 仍走旧的 Get + CreateIfAbsent 兼容路径; 那条路径在并发首次创建时
+// 状态码只能尽力而为, 生产 Host 应实现本接口。
+type CreateIfAbsentResultHost interface {
+	CreateIfAbsentWithResult(spec Spec, expectedHash string) (created bool, err error)
+}
+
 // StreamHost 可选能力: Host 若能流式暴露一次运行的中间事件 (文本增量/工具调用),
 // 实现它, postMessage 就会改走 RunStream 并把事件记入缓冲, 供
 // GET .../runs/{runId}/events 回放与订阅。
 //
-// 可选而不是加进 Host: Host 只有 6 个方法的窄接口是刻意的 (见 Host 注释),
-// 流式是"有就更好"的增强, 不该把没有事件源的实现方挡在门外。
+// 可选而不是加进 Host: 流式是"有就更好"的增强, 不该把没有事件源的实现方挡在门外。
 type StreamHost interface {
 	RunStream(ctx context.Context, id, text string, emit func(Event)) (string, error)
 }
@@ -212,6 +230,13 @@ var ErrNotFound = errors.New("session not found")
 // 合成一个"出错了"会让调用方在两件该做不同事的情况之间瞎猜。
 var ErrBusy = errors.New("session busy")
 
+// ErrInvalidSpec 会话声明不合法 (例如非法 id)。→ 400。
+var ErrInvalidSpec = errors.New("invalid session spec")
+
+// ErrTemplateMismatch 已有会话的规范化 Spec 与调用方期望的模板 hash 不一致。
+// fail-closed: 绝不覆盖一个已在服务的长驻会话。错误文本含 template_mismatch。→ 409。
+var ErrTemplateMismatch = errors.New("template_mismatch")
+
 // RunStatus 一次运行的状态机。
 type RunStatus string
 
@@ -247,6 +272,196 @@ type Run struct {
 // 为什么要封顶: 这是一个**常驻**进程, run 表只增不减的话, 一个跑几个月的控制面
 // 会把它吃光。淘汰按 StartedAt 从旧到新。
 const maxRetainedRuns = 200
+
+// RunArchive 是 Host 持有的进程内 run 档案。零值可直接使用; Record/Lookup 都按值
+// 存取, 不与 HTTP Server 的 *Run、事件缓冲或 cancel 函数共享可变状态。
+//
+// 它只承接图侧 LocalExecutor 的真实 Host.Run: HTTP postMessage 仍由 Server 自己记录,
+// 因此原 HTTP 路径的流式事件与取消行为不变。归档不持久化, 每会话同样最多保留
+// maxRetainedRuns 份。
+type RunArchive struct {
+	mu      sync.RWMutex
+	runs    map[string][]Run     // sessionID → 运行档案 (新→旧)
+	events  map[string]*eventLog // sessionID+"\x00"+runID → 事件缓冲
+	cancels map[string]context.CancelFunc
+}
+
+func runArchiveKey(sessionID, runID string) string {
+	return sessionID + "\x00" + runID
+}
+
+// Record 新建或按 runID 更新一份档案。归档是观测面, 空 id 的记录直接忽略, 绝不给
+// 已经完成的 Host.Run 增加错误返回。
+//
+// 事件缓冲随档案一起建立/保留: running 记录会建空事件缓冲供图侧流式 append,
+// 终态记录会幂等追加 run_done 哨兵, 使 SSE 订阅方与 HTTP 路径行为一致。
+func (a *RunArchive) Record(run Run) {
+	if a == nil || run.ID == "" || run.SessionID == "" {
+		return
+	}
+	// HTTP 的运行期控制字段不属于 Host 侧只读档案。
+	run.events = nil
+	run.cancel = nil
+	key := runArchiveKey(run.SessionID, run.ID)
+	a.mu.Lock()
+	if a.runs == nil {
+		a.runs = map[string][]Run{}
+	}
+	if a.events == nil {
+		a.events = map[string]*eventLog{}
+	}
+	log := a.events[key]
+	if log == nil {
+		log = newEventLog()
+		a.events[key] = log
+	}
+	list := a.runs[run.SessionID]
+	replaced := false
+	for i := range list {
+		if list[i].ID == run.ID {
+			list[i] = run
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		list = append([]Run{run}, list...)
+		if len(list) > maxRetainedRuns {
+			for _, dropped := range list[maxRetainedRuns:] {
+				dropKey := runArchiveKey(run.SessionID, dropped.ID)
+				delete(a.events, dropKey)
+				delete(a.cancels, dropKey)
+			}
+			list = list[:maxRetainedRuns]
+		}
+	}
+	a.runs[run.SessionID] = list
+	a.mu.Unlock()
+	if run.Status != RunRunning {
+		log.ensureRunDone(string(run.Status), run.Error)
+	}
+}
+
+// Record 之外的写入口: 图侧流式事件追加到 run 的事件缓冲 (没有归档记录时会被忽略,
+// 因此调用方必须先 Record running)。
+func (a *RunArchive) AppendEvent(sessionID, runID string, ev Event) {
+	if a == nil || sessionID == "" || runID == "" {
+		return
+	}
+	key := runArchiveKey(sessionID, runID)
+	a.mu.Lock()
+	if a.runs == nil {
+		a.mu.Unlock()
+		return
+	}
+	if _, found := a.lookupLocked(sessionID, runID); !found {
+		a.mu.Unlock()
+		return
+	}
+	log := a.events[key]
+	if log == nil {
+		log = newEventLog()
+		if a.events == nil {
+			a.events = map[string]*eventLog{}
+		}
+		a.events[key] = log
+	}
+	a.mu.Unlock()
+	log.append(ev)
+}
+
+// Events 返回某个归档 run 的事件缓冲; 没有档案或没有缓冲返回 (nil,false)。
+func (a *RunArchive) Events(sessionID, runID string) (*eventLog, bool) {
+	if a == nil {
+		return nil, false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if _, found := a.lookupLocked(sessionID, runID); !found {
+		return nil, false
+	}
+	return a.events[runArchiveKey(sessionID, runID)], true
+}
+
+// List 返回某个会话的归档 run 快照 (新→旧)。
+func (a *RunArchive) List(sessionID string) []Run {
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	list := a.runs[sessionID]
+	out := make([]Run, len(list))
+	copy(out, list)
+	return out
+}
+
+// SetCancel 登记/清除某个运行中归档 run 的取消函数。nil 表示清除。
+func (a *RunArchive) SetCancel(sessionID, runID string, cancel context.CancelFunc) {
+	if a == nil || sessionID == "" || runID == "" {
+		return
+	}
+	key := runArchiveKey(sessionID, runID)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if cancel == nil {
+		delete(a.cancels, key)
+		return
+	}
+	if a.cancels == nil {
+		a.cancels = map[string]context.CancelFunc{}
+	}
+	a.cancels[key] = cancel
+}
+
+// Cancel 取消一个图侧归档 run。返回 (status, found, cancelled): found=false 表示
+// 档案中没有该 run; 已到终态或没有活动取消函数时 cancelled=false。
+func (a *RunArchive) Cancel(sessionID, runID string) (RunStatus, bool, bool) {
+	if a == nil {
+		return "", false, false
+	}
+	key := runArchiveKey(sessionID, runID)
+	a.mu.Lock()
+	run, found := a.lookupLocked(sessionID, runID)
+	if !found {
+		a.mu.Unlock()
+		return "", false, false
+	}
+	cancel := a.cancels[key]
+	a.mu.Unlock()
+	if cancel == nil {
+		return run.Status, true, false
+	}
+	cancel()
+	return run.Status, true, true
+}
+
+// lookupLocked 要求调用方持有 a.mu (读或写)。
+func (a *RunArchive) lookupLocked(sessionID, runID string) (Run, bool) {
+	for _, run := range a.runs[sessionID] {
+		if run.ID == runID {
+			return run, true
+		}
+	}
+	return Run{}, false
+}
+
+// Lookup 按 sessionID/runID 取一份档案快照。
+func (a *RunArchive) Lookup(sessionID, runID string) (Run, bool) {
+	if a == nil {
+		return Run{}, false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.lookupLocked(sessionID, runID)
+}
+
+// RunArchiveHost 是 Host 的可选图侧 run 归档能力。SessionHost() 每次返回新的薄适配器,
+// 所以归档必须挂在底层会话持有者上, 而不能挂在某一次适配器调用上。
+// Server 仅在自身 HTTP run 表查不到时回退到这里, 不覆盖已有 HTTP 档案。
+type RunArchiveHost interface {
+	RunArchive() *RunArchive
+}
 
 // effectiveApp 合并 ctx stamping 与请求体自报字段：ctx 有身份（verified 或
 // claimed: 头）就以 ctx 为准；ctx 是 unknown 且 body 自报了，包成 claimed: 形态
@@ -321,22 +536,85 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
 	case http.MethodPost:
-		var sp Spec
-		if err := json.NewDecoder(r.Body).Decode(&sp); err != nil {
+		var req struct {
+			Spec
+			Template string `json:"template,omitempty"`
+			Mode     string `json:"mode,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
 			return
+		}
+		sp := req.Spec
+		templateName := strings.TrimSpace(req.Template)
+		mode := strings.TrimSpace(req.Mode)
+		if mode != "" && mode != "create_only" {
+			writeErr(w, http.StatusBadRequest, "不支持的模式: "+mode+" (可选: create_only)")
+			return
+		}
+		if templateName != "" {
+			tpl, ok := LookupTemplate(templateName)
+			if !ok {
+				writeErr(w, http.StatusBadRequest, "未知会话模板: "+templateName)
+				return
+			}
+			// 模板为底、请求覆盖。模板若声明了固定 App（如 internal:agent-graph），
+			// 必须保留它，否则经 HTTP 带 X-App-Id 创建的同 id 会话会与图内 local
+			// executor 创建的 SpecHash 不一致（同一 change scope 无法复用 → template_mismatch）。
+			// 因此优先级：请求体显式 app > 模板 App > ctx 身份 > 默认 App。
+			bodyApp := strings.TrimSpace(sp.App)
+			ctxApp := types.AppFromContext(r.Context())
+			sp = MergeTemplate(tpl, sp)
+			switch {
+			case bodyApp != "":
+				sp.App = types.ClaimedApp(bodyApp)
+			case strings.TrimSpace(sp.App) != "":
+				// 保留模板声明的固定 App。
+			case ctxApp != types.DefaultAppID:
+				sp.App = ctxApp
+			default:
+				sp.App = types.DefaultAppID
+			}
+			sp.AppRef = effectiveRef(r.Context(), sp.AppRef)
+		} else {
+			// 来源身份：ctx stamping（中间件按注册表 token / X-App-Id 头写入）优先；
+			// 请求体自报字段只在 ctx 无身份时采用，且一律包 claimed: 形态 ——
+			// 与 platformmcp.SubmitTask / pkg/types.app 的"自报不等于身份"同一原则。
+			sp.App = effectiveApp(r.Context(), sp.App)
+			sp.AppRef = effectiveRef(r.Context(), sp.AppRef)
 		}
 		if strings.TrimSpace(sp.ID) == "" {
 			writeErr(w, http.StatusBadRequest, "id 不能为空")
 			return
 		}
-		// 来源身份：ctx stamping（中间件按注册表 token / X-App-Id 头写入）优先；
-		// 请求体自报字段只在 ctx 无身份时采用，且一律包 claimed: 形态 ——
-		// 与 platformmcp.SubmitTask / pkg/types.app 的"自报不等于身份"同一原则。
-		sp.App = effectiveApp(r.Context(), sp.App)
-		sp.AppRef = effectiveRef(r.Context(), sp.AppRef)
+		if mode == "create_only" {
+			expectedHash := SpecHash(sp)
+			var created bool
+			var err error
+			if ch, ok := h.(CreateIfAbsentResultHost); ok {
+				// 创建与 created 在同一个 Host 临界区里得出: 并发首建只有实际写入者
+				// 返回 201, 其余同 hash 调用都返回 200。
+				created, err = ch.CreateIfAbsentWithResult(sp, expectedHash)
+			} else {
+				// 兼容尚未实现可选结果接口的 Host。独立 Get 在并发下不能提供精确
+				// 状态码, 所以生产 Host 应实现 CreateIfAbsentResultHost。
+				_, getErr := h.Get(sp.ID)
+				created = getErr != nil
+				err = h.CreateIfAbsent(sp, expectedHash)
+			}
+			if err != nil {
+				s.writeHostErr(w, err)
+				return
+			}
+			if created {
+				writeJSON(w, http.StatusCreated, sp)
+			} else {
+				writeJSON(w, http.StatusOK, sp)
+			}
+			return
+		}
 		if err := h.Ensure(sp); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			s.writeHostErr(w, err)
 			return
 		}
 		writeJSON(w, http.StatusCreated, sp)
@@ -426,7 +704,11 @@ func (s *Server) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusMethodNotAllowed, "只支持 GET")
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"runs": s.runsFor(id)})
+			runs := s.runsFor(id)
+			if ah, ok := h.(RunArchiveHost); ok {
+				runs = mergeRunLists(runs, ah.RunArchive().List(id))
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
 			return
 		}
 		if len(sub) >= 3 {
@@ -436,14 +718,14 @@ func (s *Server) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 					writeErr(w, http.StatusMethodNotAllowed, "只支持 GET")
 					return
 				}
-				s.handleRunEvents(w, r, id, sub[1])
+				s.handleRunEvents(w, r, h, id, sub[1])
 				return
 			case "cancel":
 				if r.Method != http.MethodPost {
 					writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
 					return
 				}
-				s.postCancel(w, id, sub[1])
+				s.postCancel(w, h, id, sub[1])
 				return
 			}
 		}
@@ -452,6 +734,16 @@ func (s *Server) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		run := s.findRun(id, sub[1])
+		if run == nil {
+			// 图侧 LocalExecutor 不经过 postMessage; 它把真实 Host.Run 档案写进
+			// Host 持有的共享归档。只在 Server 自己没有该 run 时回退, 因此不会
+			// 覆盖 HTTP 路径的事件、取消与终态语义。
+			if ah, ok := h.(RunArchiveHost); ok {
+				if archived, found := ah.RunArchive().Lookup(id, sub[1]); found {
+					run = &archived
+				}
+			}
+		}
 		if run == nil {
 			writeErr(w, http.StatusNotFound, "没有这次运行: "+sub[1])
 			return
@@ -595,9 +887,23 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, h Host, id 
 //
 // 幂等: 已到终态的 run 返回 200 + {cancelled:false, status}, 不是 409 ——
 // "取消一个已经结束的东西"不是冲突, 是什么都不用做。
-func (s *Server) postCancel(w http.ResponseWriter, sessionID, runID string) {
+func (s *Server) postCancel(w http.ResponseWriter, h Host, sessionID, runID string) {
 	run := s.findRun(sessionID, runID)
 	if run == nil {
+		// 图侧 run 不经过 postMessage: 取消函数由 Host 侧共享 RunArchive 保存。
+		if ah, ok := h.(RunArchiveHost); ok {
+			status, found, cancelled := ah.RunArchive().Cancel(sessionID, runID)
+			if !found {
+				writeErr(w, http.StatusNotFound, "没有这次运行: "+runID)
+				return
+			}
+			if cancelled {
+				writeJSON(w, http.StatusOK, map[string]any{"cancelled": true})
+			} else {
+				writeJSON(w, http.StatusOK, map[string]any{"cancelled": false, "status": status})
+			}
+			return
+		}
 		writeErr(w, http.StatusNotFound, "没有这次运行: "+runID)
 		return
 	}
@@ -610,6 +916,32 @@ func (s *Server) postCancel(w http.ResponseWriter, sessionID, runID string) {
 	}
 	cancel()
 	writeJSON(w, http.StatusOK, map[string]any{"cancelled": true})
+}
+
+// mergeRunLists 合并 HTTP run 表与 Host 归档: HTTP 表优先 (同 runID 不覆盖),
+// 归档补缺, 结果按 StartedAt 新→旧稳定排序。
+func mergeRunLists(primary []*Run, archived []Run) []*Run {
+	seen := make(map[string]bool, len(primary)+len(archived))
+	out := make([]*Run, 0, len(primary)+len(archived))
+	for _, r := range primary {
+		if r == nil || seen[r.ID] {
+			continue
+		}
+		seen[r.ID] = true
+		out = append(out, r)
+	}
+	for i := range archived {
+		r := archived[i]
+		if seen[r.ID] {
+			continue
+		}
+		seen[r.ID] = true
+		out = append(out, &r)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].StartedAt.After(out[j].StartedAt)
+	})
+	return out
 }
 
 // postInject POST /api/sessions/{id}/inject —— 运行中插话 (G3 的另一半)。
@@ -714,13 +1046,19 @@ func (s *Server) runView(h Host, run *Run) map[string]any {
 	return out
 }
 
-// writeHostErr 把 Host 返回的错误映射成 404 (未找到) 或 500。
+// writeHostErr 把 Host 返回的错误映射成 404 (未找到)、400 (非法声明)、
+// 409 (template_mismatch 冲突) 或 500。
 func (s *Server) writeHostErr(w http.ResponseWriter, err error) {
-	if errors.Is(err, ErrNotFound) {
+	switch {
+	case errors.Is(err, ErrNotFound):
 		writeErr(w, http.StatusNotFound, "没有这个会话")
-		return
+	case errors.Is(err, ErrInvalidSpec):
+		writeErr(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, ErrTemplateMismatch):
+		writeErr(w, http.StatusConflict, err.Error())
+	default:
+		writeErr(w, http.StatusInternalServerError, err.Error())
 	}
-	writeErr(w, http.StatusInternalServerError, err.Error())
 }
 
 // ── run 档案表 ──────────────────────────────────────────────────────────────

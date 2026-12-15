@@ -1077,7 +1077,7 @@ func (c *Client) streamResponsesHTTP(
 	if sessionID == "" && c.ExtraHeaders != nil {
 		sessionID = strings.TrimSpace(c.ExtraHeaders.Get(OpencodeSessionHeader))
 	}
-	return StreamResponsesHTTP(ctx, c.Client, c.BaseURL, c.APIKey, sessionID, req, emit)
+	return StreamResponsesHTTP(ctx, c.streamingHTTPClient(), c.BaseURL, c.APIKey, sessionID, req, emit)
 }
 
 // collectResponsesHTTP 是 Client 侧的非流式 HTTP 回退入口。

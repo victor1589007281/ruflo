@@ -77,9 +77,44 @@ import (
 
 // reviveState 一个挂起节点在本层调度里的唤醒进度。
 type reviveState struct {
-	count  int           // 本次运行内已唤醒次数 (1 起)
-	wait   time.Duration // 下一次派发前要等多久 (派发时消费掉)
-	reason string        // 上一次挂起的原因 (交回给节点, 见 Revival.Reason)
+	count   int           // 本次运行内已唤醒次数 (1 起)
+	wait    time.Duration // 下一次派发前要等多久 (派发时消费掉)
+	reason  string        // 上一次挂起的原因 (交回给节点, 见 Revival.Reason)
+	pending *PendingState // 本次挂起携带的 PendingWait (in-run revive 时带给下一次执行)
+}
+
+// pendingStateFromWait 把 runner 上报的 PendingWait 拷成持久化用的 PendingState。
+func pendingStateFromWait(p *PendingWait) *PendingState {
+	if p == nil {
+		return nil
+	}
+	return &PendingState{
+		Kind: p.Kind, Prompt: p.Prompt, Round: p.Round,
+		DeadlineAt: p.DeadlineAt, RequestID: p.RequestID,
+	}
+}
+
+// clonePendingState 深拷贝 PendingState (防止调度器与 runner 共享同一指针)。
+func clonePendingState(p *PendingState) *PendingState {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	return &cp
+}
+
+// pendingEventData 生成 node.suspended/human.requested 事件里的 pending_* 字段。
+// 键名与 Replay 的 mergePendingData 对齐 (见 journal.go/contract-notes 订正二)。
+func pendingEventData(p *PendingWait) map[string]any {
+	if p == nil {
+		return nil
+	}
+	return map[string]any{
+		"pending_kind":        p.Kind,
+		"pending_round":       p.Round,
+		"pending_deadline_at": p.DeadlineAt,
+		"pending_request_id":  p.RequestID,
+	}
 }
 
 // onNodeSuspended 处理一次挂起 (在调度器 goroutine 内单线程调用)。
@@ -101,13 +136,25 @@ func (e *Engine) onNodeSuspended(rc *runCtx, dr *dagRun, id string, res NodeResu
 
 	wait, clamped := reviveWait(node, res)
 	maxRevives := node.Suspend.maxRevives()
+	// 会话决策等人桥接: 只有节点声明了 Suspend 才生效 (未声明时 authorizeSuspend 已把
+	// 挂起归一为 failed; human 节点自带挂起, Pending 为空)。
+	pendingBridge := res.Pending != nil && node.Suspend != nil
 	if wait > 0 && prev.count < maxRevives {
-		dr.revive[id] = reviveState{count: prev.count + 1, wait: wait, reason: reason}
-		dr.dispatched[id] = false // 让 ready 扫描重新派发它
-		rc.appendEv(EvNodeSuspended, evID, dr.scope.with(map[string]any{
+		data := map[string]any{
 			"reason": reason, "revive_after_ms": wait.Milliseconds(),
 			"revives": prev.count + 1, "clamped": clamped, "final": false,
-		}))
+		}
+		if pendingBridge {
+			data["human"] = true
+			data["prompt"] = nodePendingPrompt(node, res.Pending)
+			for k, v := range pendingEventData(res.Pending) {
+				data[k] = v
+			}
+		}
+		dr.revive[id] = reviveState{count: prev.count + 1, wait: wait, reason: reason,
+			pending: pendingStateFromWait(res.Pending)}
+		dr.dispatched[id] = false // 让 ready 扫描重新派发它
+		rc.appendEv(EvNodeSuspended, evID, dr.scope.with(data))
 		rc.appendEv(EvNodeRevived, evID, dr.scope.with(map[string]any{
 			"revive": prev.count + 1, "after_ms": wait.Milliseconds(),
 			"clamped": clamped, "reason": reason,
@@ -134,8 +181,46 @@ func (e *Engine) onNodeSuspended(rc *runCtx, dr *dagRun, id string, res NodeResu
 		// 两条都带是为了 Replay 的合并不依赖事件先后)。
 		data["human"] = true
 		data["prompt"] = node.Agent.Prompt
+	} else if pendingBridge {
+		// 会话决策挂起: 普通 runner 挂起原本不产生 human.requested (只 human 节点写)。
+		// 桥接一段: node.suspended 补 human=true/prompt/pending_*, 并写一条
+		// human.requested, 于是 PendingHuman 无需改筛选逻辑即可列出它。
+		prompt := nodePendingPrompt(node, res.Pending)
+		data["human"] = true
+		data["prompt"] = prompt
+		for k, v := range pendingEventData(res.Pending) {
+			data[k] = v
+		}
+		rc.appendEv(EvHumanRequested, evID, dr.scope.with(pendingHumanRequestData(rc, dr, id, node, prompt, res.Pending)))
 	}
 	rc.appendEv(EvNodeSuspended, evID, dr.scope.with(data))
+}
+
+// nodePendingPrompt 挂起提示文案: 优先 runner 上报的 Pending.Prompt, 空则回落节点 prompt。
+func nodePendingPrompt(node NodeSpec, p *PendingWait) string {
+	if p != nil && strings.TrimSpace(p.Prompt) != "" {
+		return p.Prompt
+	}
+	return node.Agent.Prompt
+}
+
+// pendingHumanRequestData 组装 human.requested 事件载荷 (复用 runHumanNode 的形状,
+// 并附 pending_* 字段)。prev_nodes 取 completed 直接前驱的键并排序, 保持确定性。
+func pendingHumanRequestData(rc *runCtx, dr *dagRun, id string, node NodeSpec, prompt string, p *PendingWait) map[string]any {
+	prevMap := dr.prevOutputs(id)
+	prev := make([]string, 0, len(prevMap))
+	for k := range prevMap {
+		prev = append(prev, k)
+	}
+	sort.Strings(prev)
+	data := map[string]any{
+		"prompt": prompt, "role": node.Agent.Role,
+		"objective": rc.objective, "prev_nodes": strings.Join(prev, ","),
+	}
+	for k, v := range pendingEventData(p) {
+		data[k] = v
+	}
+	return data
 }
 
 // reviveWait 本次挂起要等多久再唤醒 (0 = 不在本次运行内唤醒), 以及是否被夹到上限。
@@ -177,6 +262,7 @@ func (dr *dagRun) reviveInput(rc *runCtx, id string) *Revival {
 	)
 	if rs, ok := dr.revive[id]; ok && rs.count > 0 {
 		rv.Reason, rv.Count, has = rs.reason, rs.count, true
+		rv.Pending = clonePendingState(rs.pending)
 	}
 	if rc.replay != nil {
 		evID := dr.scope.evID(id)
@@ -184,6 +270,9 @@ func (dr *dagRun) reviveInput(rc *runCtx, id string) *Revival {
 			has, rv.FromJournal = true, true
 			if rv.Reason == "" {
 				rv.Reason = ss.Reason
+			}
+			if rv.Pending == nil {
+				rv.Pending = clonePendingState(ss.Pending)
 			}
 		}
 		if hr, ok := rc.replay.HumanResponses[evID]; ok {
@@ -279,9 +368,16 @@ func PendingHuman(j Journal) (map[string]SuspendState, string, error) {
 	st := Replay(evs)
 	out := map[string]SuspendState{}
 	for id, ss := range st.Suspended {
-		if ss.Human {
-			out[id] = ss
+		if !ss.Human {
+			continue
 		}
+		// 答复只解除"待答"，不删除 Suspended: 后者还承载 resume 所需的
+		// Reason/Pending，reviveInput 会把它与 HumanResponses 一起交回 runner。
+		// 在这里排除也能覆盖"答复先于 human.requested 落盘"的合法时序。
+		if _, answered := st.HumanResponses[id]; answered {
+			continue
+		}
+		out[id] = ss
 	}
 	// 一并回传本轮 RunID: 答复必须带着它写回 (见 RespondHuman)。
 	runID := ""

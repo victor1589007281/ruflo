@@ -47,8 +47,13 @@ func (sm *SessionManager) SessionHost() sessionapi.Host {
 func (h *sessionHost) Ensure(sp sessionapi.Spec) error {
 	sm := h.sm
 	if !ValidSessionID(sp.ID) {
-		return fmt.Errorf("非法会话 id %q: 只允许字母数字与 _ . -, 2~64 字符, 且不以 . 开头", sp.ID)
+		return fmt.Errorf("%w: 非法会话 id %q: 只允许字母数字与 _ . -, 2~64 字符, 且不以 . 开头", sessionapi.ErrInvalidSpec, sp.ID)
 	}
+	if sm.specs == nil {
+		return fmt.Errorf("会话声明存储未初始化")
+	}
+	sm.specCASMu.Lock()
+	defer sm.specCASMu.Unlock()
 	if sm.isProcessing(sp.ID) {
 		return fmt.Errorf("会话 %s 正在处理消息, 改身份会打断它: 请等这一轮结束后再改", sp.ID)
 	}
@@ -61,6 +66,50 @@ func (h *sessionHost) Ensure(sp sessionapi.Spec) error {
 	sm.dropAdvisorTool(sp.ID)
 	log.Printf("[Session] 已登记会话身份: %s", specString(sp))
 	return nil
+}
+
+// CreateIfAbsent 实现 sessionapi.Host 的 CAS 创建。保留原签名供图执行器与旧调用方
+// 使用; HTTP create_only 通过下面的可选结果接口取得同一次 CAS 的 created。
+func (h *sessionHost) CreateIfAbsent(sp sessionapi.Spec, expectedHash string) error {
+	_, err := h.CreateIfAbsentWithResult(sp, expectedHash)
+	return err
+}
+
+// CreateIfAbsentWithResult 实现 sessionapi.CreateIfAbsentResultHost:
+//   - 无 spec 且无内存会话 → 落盘创建并返回 created=true;
+//   - 已有 spec → 比对 SpecHash(existing) 与 expectedHash: 一致则复用并返回 false
+//     (不卸载正在服务的会话、不改写 spec); 不一致或 expectedHash 为空 → template_mismatch;
+//   - 无 spec 但内存里已有活会话 → fail-closed 返回 template_mismatch (不覆盖)。
+//
+// 检查、落盘和 created 结论在同一把 sm.specCASMu 下产生, 并发首建只有一个 true。
+func (h *sessionHost) CreateIfAbsentWithResult(sp sessionapi.Spec, expectedHash string) (bool, error) {
+	sm := h.sm
+	if !ValidSessionID(sp.ID) {
+		return false, fmt.Errorf("%w: 非法会话 id %q: 只允许字母数字与 _ . -, 2~64 字符, 且不以 . 开头", sessionapi.ErrInvalidSpec, sp.ID)
+	}
+	if sm.specs == nil {
+		return false, fmt.Errorf("会话声明存储未初始化")
+	}
+	sm.specCASMu.Lock()
+	defer sm.specCASMu.Unlock()
+
+	if existing, ok := sm.specs.get(sp.ID); ok {
+		got := sessionapi.SpecHash(existing)
+		if expectedHash == "" || got != expectedHash {
+			return false, fmt.Errorf("%w: 会话 %s 的 Spec hash 为 %s, 期望 %s", sessionapi.ErrTemplateMismatch, sp.ID, got, expectedHash)
+		}
+		// 一致 → 复用: 不卸载内存中的活会话 (同一配置继续服务)。
+		return false, nil
+	}
+	if sess := sm.Get(sp.ID); sess != nil {
+		// 没有 spec 但内存里活着 (例如飞书聊天): 拿不到可比对的配置, fail-closed。
+		return false, fmt.Errorf("%w: 会话 %s 已在内存中存在但没有 Spec 声明, 拒绝覆盖", sessionapi.ErrTemplateMismatch, sp.ID)
+	}
+	if err := sm.specs.put(sp); err != nil {
+		return false, fmt.Errorf("会话声明落盘失败: %w", err)
+	}
+	log.Printf("[Session] 已按 CAS 创建会话身份: %s", specString(sp))
+	return true, nil
 }
 
 // List 列出全部会话: 先取已声明身份的 spec, 再补上"内存里活着但没人声明过身份"的会话
@@ -107,8 +156,13 @@ func (h *sessionHost) Delete(id string) error {
 	if _, err := h.Get(id); err != nil {
 		return err
 	}
+	h.sm.specCASMu.Lock()
+	defer h.sm.specCASMu.Unlock()
 	if h.sm.isProcessing(id) {
 		return fmt.Errorf("会话 %s 正在处理消息, 请等这一轮结束后再删", id)
+	}
+	if h.sm.specs == nil {
+		return nil
 	}
 	if err := h.sm.specs.delete(id); err != nil {
 		return err
@@ -135,6 +189,21 @@ func (h *sessionHost) Clear(id string) error {
 
 // Busy 只读探测。
 func (h *sessionHost) Busy(id string) bool { return h.sm.isProcessing(id) }
+
+// RunArchive 实现 sessionapi.RunArchiveHost。归档挂在 SessionManager 而非这个薄
+// 适配器上, 因而 HTTP host() 闭包与图侧 LocalExecutor 即使分别调用 SessionHost(),
+// 看到的仍是同一份进程内档案。
+func (h *sessionHost) RunArchive() *sessionapi.RunArchive { return &h.sm.runArchive }
+
+// ReservedRunID 实现 sessionapi.ReservationHost: 返回该会话当前占位的 runID。
+func (h *sessionHost) ReservedRunID(id string) string { return h.sm.ReservedRunID(id) }
+
+// ReleaseReservation 实现 sessionapi.ReservationHost: 显式释放一次运行的占位
+// (executor 的 defer 收口, 覆盖 panic/cancel 路径)。幂等; 不匹配或在跑时返回
+// ErrReservationLeak 而不破坏活动运行的单出口释放。
+func (h *sessionHost) ReleaseReservation(id, runID string) error {
+	return h.sm.ReleaseReservation(id, runID)
+}
 
 // Reserve 占住会话并分配这次运行的 runID。
 //
@@ -242,6 +311,50 @@ func (h *sessionHost) Tokens(runID string) (*sessionapi.Usage, error) {
 }
 
 // ── SessionManager 上的支撑方法 ─────────────────────────────────────────────
+
+// ReservedRunID 返回会话当前占位的 runID (无会话或未占位返回空串)。
+func (sm *SessionManager) ReservedRunID(id string) string {
+	if sm == nil {
+		return ""
+	}
+	sess := sm.Get(id)
+	if sess == nil {
+		return ""
+	}
+	return sess.reservedRunIDFor()
+}
+
+// ReleaseReservation 显式释放一次运行的占位。
+//
+// 正常路径由 runSessionMessage 的收尾 defer (endRun) 释放; 这里是 executor 的
+// panic/cancel 兜底出口。安全边界:
+//   - 会话不存在 / 未占位 → nil (幂等, 已被 endRun 释放时是常态);
+//   - 占位属于别的 runID → ErrReservationLeak (mismatch, 不误清别人的占位);
+//   - processing 仍为 true → ErrReservationLeak (不打断活动运行, 留给 endRun 收口);
+//   - 匹配且不在 processing → 清 reservedRunID/reservedAt。
+func (sm *SessionManager) ReleaseReservation(id, runID string) error {
+	if sm == nil {
+		return nil
+	}
+	sess := sm.Get(id)
+	if sess == nil {
+		return nil
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.reservedRunID == "" {
+		return nil
+	}
+	if sess.reservedRunID != runID {
+		return fmt.Errorf("%w: 会话 %s 的占位属于 run %q, 不能释放 %q", sessionapi.ErrReservationLeak, id, sess.reservedRunID, runID)
+	}
+	if sess.processing {
+		return fmt.Errorf("%w: 会话 %s 仍在处理 run %q, 不能提前释放", sessionapi.ErrReservationLeak, id, runID)
+	}
+	sess.reservedRunID = ""
+	sess.reservedAt = time.Time{}
+	return nil
+}
 
 // ensureSession 取得 (必要时创建) 会话对象。
 //

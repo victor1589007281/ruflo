@@ -162,6 +162,7 @@ var mysqlEssentialTargets = []string{
 // 每次按需 new 一份, 避免不同 team 之间共享同一 WorkflowDef 引用.
 var workflowRegistry = map[string]func() *WorkflowDef{
 	"development":                  developmentWorkflow,
+	"dev-flow":                     devFlowWorkflow,
 	"app":                          appCompositeWorkflow,
 	"game":                         gameCompositeWorkflow,
 	"code-review":                  codeReviewWorkflow,
@@ -561,6 +562,16 @@ type StageDef struct {
 	// 以"已尝试并失败"的形态交付。
 	RequireWebSearch bool `json:"requireWebSearch,omitempty"`
 
+	// RequireCodeIntel 强制本阶段至少真实调用一次 codeintel 工具（code_intel_status/query）
+	// 后才允许收口。与 RequireWebSearch 同一机制：提示词约束不到"根本没尝试"。
+	RequireCodeIntel bool `json:"requireCodeIntel,omitempty"`
+
+	// FinalizeTurns 最后 N 轮强制收口 (0=不收口)。严格 JSON 阶段跑满
+	// maxTurns 仍可能以 tool_use 收尾, 由引擎在最后 N 轮提醒并可移除工具面。
+	FinalizeTurns int `json:"finalizeTurns,omitempty"`
+	// FinalizeInstruction 收口时的交付契约文案 (空=引擎默认 Markdown 报告文案)。
+	FinalizeInstruction string `json:"finalizeInstruction,omitempty"`
+
 	// ---------------------------------------------------------------------------
 	// 图能力声明 (21.8.12 P4 / X1 的 9 字段)
 	// ---------------------------------------------------------------------------
@@ -597,6 +608,12 @@ type StageDef struct {
 	Deterministic bool `json:"deterministic,omitempty"`
 	// Placement 本阶段的放置约束 (design/01 §4.9 逐节点放置)。
 	Placement *graph.PlacementSpec `json:"placement,omitempty"`
+	// Session 本阶段绑定到 sessionapi 长生命周期会话的声明 (design §4)。
+	Session *graph.SessionBinding `json:"session,omitempty"`
+	// Commit 本阶段执行真实 git 提交的声明 (design §11)。
+	Commit *graph.CommitSpec `json:"commit,omitempty"`
+	// Suspend 本阶段允许挂起的授权与等待边界 (design §4/§6)。
+	Suspend *graph.SuspendSpec `json:"suspend,omitempty"`
 
 	// AllowUnregisteredRole 显式承认"这个Agent 不在注册表里, 就走内联 prompt"
 	// (21.8.12 W3)。
@@ -1219,7 +1236,10 @@ func (we *WorkflowExecutor) executeStage(ctx context.Context, stage StageDef, ob
 	ctx = WithStageDecl(ctx, StageDecl{
 		Model: stage.Model, Hooks: stage.Hooks, Skills: stage.Skills,
 		MaxTurns: stage.MaxTurns, MaxTokens: stage.MaxTokens,
-		RequireWebSearch: stage.RequireWebSearch,
+		RequireWebSearch:    stage.RequireWebSearch,
+		RequireCodeIntel:    stage.RequireCodeIntel,
+		FinalizeTurns:       stage.FinalizeTurns,
+		FinalizeInstruction: stage.FinalizeInstruction,
 	})
 
 	traceCtx := observability.TraceFromContext(ctx)
@@ -1623,6 +1643,9 @@ func (we *WorkflowExecutor) executeStageWithRetry(ctx context.Context, stage Sta
 					"▸ 已等待限流解除 %d 次 | 错误: %s",
 				stage.Name, delay.Seconds(), rateLimitAttempt, sr.Error))
 
+			if strings.TrimSpace(sr.Progress) != "" {
+				prompt = appendStageProgressResume(prompt, stage, sr.Error, sr.Progress, sr.SessionID)
+			}
 			select {
 			case <-time.After(delay):
 			case <-ctx.Done():
@@ -1637,6 +1660,9 @@ func (we *WorkflowExecutor) executeStageWithRetry(ctx context.Context, stage Sta
 		}
 
 		delay := computeRetryDelay(attempt, false)
+		if strings.TrimSpace(sr.Progress) != "" {
+			prompt = appendStageProgressResume(prompt, stage, sr.Error, sr.Progress, sr.SessionID)
+		}
 		we.notify(we.chatID, fmt.Sprintf("⚠️ 阶段 **%s** 第 %d 次尝试失败, %.0f秒后重试...\n错误: %s",
 			stage.Name, attempt+1, delay.Seconds(), sr.Error))
 
@@ -1926,6 +1952,28 @@ func marshalRawTasksAsWBSJSON(tasks []rawTask) (string, error) {
 
 // buildStageOutputRetryPrompt 拼装"输出形态错误"的重试提示: 带上硬性规则 (禁伪工具调用)
 // 与上次无效输出摘录, 并按角色点名必须直接产出的内容。
+// appendStageProgressResume 把失败尝试的部分进展注入重试提示词，让模型续作而不是从零重跑。
+// 只保留有界片段，并提醒以最新完整产出为准，避免模型把半截草稿当成最终 JSON。
+func appendStageProgressResume(prompt string, stage StageDef, errText, progress, sessionID string) string {
+	progress = strings.TrimSpace(progress)
+	if progress == "" {
+		return prompt
+	}
+	var b strings.Builder
+	b.WriteString(prompt)
+	b.WriteString("\n\n## 上次尝试的进展（已落盘 checkpoint，请在此基础上续作）\n")
+	b.WriteString("上次失败原因: ")
+	b.WriteString(strings.TrimSpace(errText))
+	if sessionID != "" {
+		b.WriteString("\n上次会话 transcript: ")
+		b.WriteString(sessionID)
+	}
+	b.WriteString("\n以下是上次已经产出的中间内容/草稿片段（可能有截断）：\n```\n")
+	b.WriteString(truncateResult(progress, 12000))
+	b.WriteString("\n```\n请复用其中已核实的事实与已读取的文件线索，不要重复已经完成的检索；最终必须重新交付本阶段要求的完整 JSON。\n")
+	return b.String()
+}
+
 func buildStageOutputRetryPrompt(base string, stage StageDef, reason, previousOutput string) string {
 	role := strings.ToLower(strings.TrimSpace(stage.Agent))
 	var required string
@@ -2351,7 +2399,7 @@ func (we *WorkflowExecutor) runAgent(ctx context.Context, role, prompt string, t
 		recordMember(string(TaskFailed), result, err)
 		// cause 保留原始 error (含 budget 哨兵), 供 executeStageWithRetry 判定
 		// "这个失败重试多少次都一样"。Error 字符串是给人看的, cause 是给控制流看的。
-		return StageResult{Role: role, Status: TaskFailed, Error: err.Error(), cause: err, SessionID: sessionID, StartedAt: start, Duration: duration.Round(time.Second).String()}
+		return StageResult{Role: role, Status: TaskFailed, Error: err.Error(), Progress: truncateResult(result, 12000), cause: err, SessionID: sessionID, StartedAt: start, Duration: duration.Round(time.Second).String()}
 	}
 
 	// 产出验证: 防止 Agent "角色扮演空转"（仅声明就绪但无实际产出）

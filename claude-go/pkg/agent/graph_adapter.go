@@ -56,6 +56,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/graph"
 	"github.com/anthropic/claude-go/pkg/logging"
 	"github.com/anthropic/claude-go/pkg/metrics"
+	"github.com/anthropic/claude-go/pkg/sessionapi"
 	"github.com/anthropic/claude-go/pkg/trace"
 )
 
@@ -187,6 +188,12 @@ type StageGraphOverride struct {
 	// spec.Validate 裁决**), 因为同名图的注册可能发生在本次直译之后 (工作流之间的
 	// 注册顺序不该决定合法性 —— 与 RegisterGraph 自己的注释同一口径)。
 	Subgraph *graph.SubgraphSpec `json:"subgraph,omitempty"`
+	// Session 会话绑定 (design §4): 透传到 AgentSpec.Session，由 sessionNodeRunner 执行。
+	Session *graph.SessionBinding `json:"session,omitempty"`
+	// Commit 提交动作声明 (design §11): 透传到 NodeSpec.Commit，由 CommitExecutor 执行。
+	Commit *graph.CommitSpec `json:"commit,omitempty"`
+	// Suspend 挂起授权声明 (wait=retry_or_fail / decision=suspend / commit 审批需要它)。
+	Suspend *graph.SuspendSpec `json:"suspend,omitempty"`
 }
 
 // WorkflowGraphOverride 一个工作流的图能力声明。
@@ -505,6 +512,10 @@ func stageDeclaredOverride(st StageDef) StageGraphOverride {
 	out.MaxTurns = st.MaxTurns
 	out.Deterministic = st.Deterministic
 	out.Placement = st.Placement
+	// —— 会话/提交/挂起 (design §4/§11) ——
+	out.Session = cloneSessionBinding(st.Session)
+	out.Commit = cloneCommitSpec(st.Commit)
+	out.Suspend = cloneSuspendSpec(st.Suspend)
 
 	// —— 工具面三项 (P3/W5) ——
 	if st.Tools == nil {
@@ -598,7 +609,97 @@ func mergeStageOverride(decl, ov StageGraphOverride) StageGraphOverride {
 	if ov.Placement != nil {
 		out.Placement = ov.Placement
 	}
+	if ov.Session != nil {
+		out.Session = mergeSessionBinding(decl.Session, ov.Session)
+	} else if decl.Session != nil {
+		out.Session = cloneSessionBinding(decl.Session)
+	}
+	if ov.Commit != nil {
+		out.Commit = cloneCommitSpec(ov.Commit)
+	} else if decl.Commit != nil {
+		out.Commit = cloneCommitSpec(decl.Commit)
+	}
+	if ov.Suspend != nil {
+		out.Suspend = cloneSuspendSpec(ov.Suspend)
+	} else if decl.Suspend != nil {
+		out.Suspend = cloneSuspendSpec(decl.Suspend)
+	}
 	return out
+}
+
+// cloneSessionBinding 深拷贝会话绑定（避免覆盖表合并时共享指针）。
+func cloneSessionBinding(sb *graph.SessionBinding) *graph.SessionBinding {
+	if sb == nil {
+		return nil
+	}
+	cp := *sb
+	return &cp
+}
+
+// cloneCommitSpec 深拷贝提交声明（Paths 切片不共享底层数组）。
+func cloneCommitSpec(c *graph.CommitSpec) *graph.CommitSpec {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	if c.Paths != nil {
+		cp.Paths = append([]string(nil), c.Paths...)
+	}
+	return &cp
+}
+
+// cloneSuspendSpec 深拷贝挂起声明。
+func cloneSuspendSpec(s *graph.SuspendSpec) *graph.SuspendSpec {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	return &cp
+}
+
+// mergeSessionBinding 逐字段合并：覆盖表非零字段优先，零值沿用阶段声明。
+func mergeSessionBinding(decl, ov *graph.SessionBinding) *graph.SessionBinding {
+	if decl == nil && ov == nil {
+		return nil
+	}
+	if decl == nil {
+		return cloneSessionBinding(ov)
+	}
+	out := *decl
+	if ov == nil {
+		return &out
+	}
+	if ov.ID != "" {
+		out.ID = ov.ID
+	}
+	if ov.Template != "" {
+		out.Template = ov.Template
+	}
+	if ov.Scope != "" {
+		out.Scope = ov.Scope
+	}
+	if ov.OnMissing != "" {
+		out.OnMissing = ov.OnMissing
+	}
+	if ov.Ephemeral != "" {
+		out.Ephemeral = ov.Ephemeral
+	}
+	if ov.Wait != "" {
+		out.Wait = ov.Wait
+	}
+	if ov.Decision != "" {
+		out.Decision = ov.Decision
+	}
+	if ov.MaxWaitSec != 0 {
+		out.MaxWaitSec = ov.MaxWaitSec
+	}
+	if ov.MaxDecisionRounds != 0 {
+		out.MaxDecisionRounds = ov.MaxDecisionRounds
+	}
+	if ov.MaxBusyRetries != 0 {
+		out.MaxBusyRetries = ov.MaxBusyRetries
+	}
+	return &out
 }
 
 // loadGraphOverridesFromEnv 懒加载环境变量指向的覆盖表文件 (只跑一次)。
@@ -700,6 +801,34 @@ func TranslateWorkflow(wf *WorkflowDef) (graph.GraphSpec, error) {
 			}
 		}
 
+		suspend := cloneSuspendSpec(so.Suspend)
+		if so.Session != nil {
+			wait := strings.ToLower(strings.TrimSpace(so.Session.Wait))
+			if wait == "" {
+				wait = "fail_fast"
+			}
+			if wait != "fail_fast" || strings.EqualFold(strings.TrimSpace(so.Session.Decision), "suspend") {
+				if suspend == nil {
+					suspend = &graph.SuspendSpec{}
+				}
+				if suspend.MaxRevives <= 0 {
+					maxRevives := graph.DefaultMaxRevives
+					if so.Session.MaxBusyRetries > maxRevives {
+						maxRevives = so.Session.MaxBusyRetries
+					}
+					suspend.MaxRevives = maxRevives
+				}
+			}
+		}
+		if so.Commit != nil && so.Commit.RequireApproval {
+			if suspend == nil {
+				suspend = &graph.SuspendSpec{MaxRevives: 1}
+			} else if suspend.MaxRevives < 1 {
+				cp := *suspend
+				cp.MaxRevives = 1
+				suspend = &cp
+			}
+		}
 		spec.Nodes = append(spec.Nodes, graph.NodeSpec{
 			ID:   st.Name,
 			Kind: kind,
@@ -708,7 +837,7 @@ func TranslateWorkflow(wf *WorkflowDef) (graph.GraphSpec, error) {
 				Prompt:          st.Prompt,
 				ToolProfile:     so.ToolProfile,
 				MaxTurns:        so.MaxTurns,
-					MaxTokens:       st.MaxTokens,
+				MaxTokens:       st.MaxTokens,
 				Tools:           so.Tools,
 				DisallowedTools: so.DisallowedTools,
 				// 三项能力声明 (P4/X1) 一并搬进 AgentSpec。**不是为了**让图引擎
@@ -720,6 +849,7 @@ func TranslateWorkflow(wf *WorkflowDef) (graph.GraphSpec, error) {
 				Skills:        st.Skills,
 				Deterministic: deterministic,
 				Placement:     so.Placement,
+				Session:       cloneSessionBinding(so.Session),
 			},
 			Loop:       so.Loop,
 			Retry:      so.Retry,
@@ -728,6 +858,8 @@ func TranslateWorkflow(wf *WorkflowDef) (graph.GraphSpec, error) {
 			Reduce:     so.Reduce,
 			Expand:     so.Expand,
 			Subgraph:   so.Subgraph,
+			Suspend:    suspend,
+			Commit:     cloneCommitSpec(so.Commit),
 		})
 		for _, dep := range st.DependsOn {
 			cond := so.Condition
@@ -1003,6 +1135,14 @@ type stageNodeRunner struct {
 	// deps 节点 → 上游节点 ID (按**边声明序**), 由 graphNodeDeps 从运行图抽出。
 	// 见 RunNode 里 DependsOn 的注释: pipeline 侧拼依赖块用的是声明序, 这里必须同序。
 	deps map[string][]string
+
+	// 可选执行器：会话节点 / 提交节点。nil 时分别回落到包级默认或明确失败，
+	// 绝不静默走普通 LLM。
+	sessionExecutor sessionapi.SessionExecutor
+	commitExecutor  graph.NodeRunner
+
+	sessionRunnerMu sync.Mutex
+	sessionRunner   *sessionNodeRunner
 }
 
 // RunNode 执行一个图节点: 先把节点声明下传 (工具画像/放置/确定性/loop 轮次), 再按 Kind 分派 ——
@@ -1024,6 +1164,25 @@ func (r *stageNodeRunner) RunNode(ctx context.Context, node graph.NodeSpec, in g
 	// 一层 10 分钟, 自定义角色名 (poster-*) 一律落默认值。修法在 workflow.go 的
 	// stageAttemptTimeout —— 声明在那里作为下限生效; 这里只负责把 node.TimeoutSec
 	// 搬进 StageDef (见下面字面量)。
+
+	// 会话节点 / 提交节点走各自的专用 runner (声明了绑定/Commit 即不再走普通 LLM)。
+	if node.Agent.Session != nil {
+		sr := r.sessionRunnerFor(node)
+		if sr == nil || sr.exec == nil {
+			return graph.NodeResult{
+				Status: graph.NodeStatusFailed,
+				Err:    "session_executor_unavailable: 会话节点缺少 SessionExecutor（nil），拒绝静默回退到普通 LLM",
+			}
+		}
+		return sr.RunNode(ctx, node, in)
+	}
+	if node.Commit != nil {
+		cr := r.commitExecutor
+		if cr == nil {
+			cr = newCommitNodeRunner()
+		}
+		return cr.RunNode(ctx, node, in)
+	}
 
 	// gate 节点差异化执行 (design/01 §4.1): 门禁节点输出 score, 供条件边
 	// `score >= 75` 路由; 不是普通 agent。
@@ -1126,6 +1285,46 @@ func (r *stageNodeRunner) RunNode(ctx context.Context, node graph.NodeSpec, in g
 	}
 	return res
 }
+
+// sessionRunnerFor 取得本 runner 复用的 sessionNodeRunner（保证同节点重试共享 ambiguous 状态）。
+func (r *stageNodeRunner) sessionRunnerFor(node graph.NodeSpec) *sessionNodeRunner {
+	exec := r.sessionExecutor
+	if exec == nil {
+		exec = defaultSessionExecutor()
+	}
+	if exec == nil {
+		return nil
+	}
+	r.sessionRunnerMu.Lock()
+	defer r.sessionRunnerMu.Unlock()
+	if r.sessionRunner != nil && r.sessionRunner.exec == exec {
+		return r.sessionRunner
+	}
+	r.sessionRunner = newSessionNodeRunner(exec)
+	return r.sessionRunner
+}
+
+var (
+	defaultSessionExecutorMu sync.RWMutex
+	defaultSessionExec       sessionapi.SessionExecutor
+)
+
+// SetDefaultSessionExecutor 由宿主注入会话执行器（main.go 在 Bot 创建后调用）。
+// nil 表示清空注入；会话节点会得到明确 failed 而不是回退普通 LLM。
+func SetDefaultSessionExecutor(exec sessionapi.SessionExecutor) {
+	defaultSessionExecutorMu.Lock()
+	defaultSessionExec = exec
+	defaultSessionExecutorMu.Unlock()
+}
+
+// DefaultSessionExecutor 读取当前包级默认会话执行器（可为 nil）。
+func DefaultSessionExecutor() sessionapi.SessionExecutor {
+	defaultSessionExecutorMu.RLock()
+	defer defaultSessionExecutorMu.RUnlock()
+	return defaultSessionExec
+}
+
+func defaultSessionExecutor() sessionapi.SessionExecutor { return DefaultSessionExecutor() }
 
 // stageToolsFromAgentSpec 把图节点的工具声明还原成 StageTools。
 //
@@ -1794,7 +1993,8 @@ func (we *WorkflowExecutor) executeGraph(ctx context.Context, wf *WorkflowDef, o
 		return nil, err
 	}
 	return we.runGraphSpec(ctx, wf, spec, objective, team, func(s graph.GraphSpec) graph.NodeRunner {
-		return &stageNodeRunner{we: we, team: team, objective: objective, deps: graphNodeDeps(s)}
+		return &stageNodeRunner{we: we, team: team, objective: objective, deps: graphNodeDeps(s),
+			sessionExecutor: defaultSessionExecutor()}
 	})
 }
 
@@ -1974,11 +2174,65 @@ func graphEngineEnabled() bool {
 //
 // 键名带 team./wf./run. 前缀是刻意的: 将来真加了用户参数, 可以直接并进同一个 map
 // 而不会与这些派生量撞名。
+// devFlowObjectiveParams 从 webapp 写入的结构化 objective 头里解析 dev-flow 参数：
+//
+//	【dev-flow 参数】
+//	repo_path: ...
+//	change_key: ...
+//	commit_paths: pkg/a.go,pkg/b.go
+//	require_approval: true
+//	【开发目标】
+//
+// 只识别该头部块，避免误抓用户正文里的同名文本。
+func devFlowObjectiveParams(objective string) map[string]string {
+	out := map[string]string{}
+	if !strings.Contains(objective, "【dev-flow 参数】") {
+		return out
+	}
+	allowed := map[string]bool{
+		"repo_path": true, "branch": true, "worktree": true, "change_key": true,
+		"plan_id": true, "task_id": true, "review_id": true, "trace_id": true,
+		"current_stage": true, "require_approval": true, "commit_paths": true,
+	}
+	inHeader := false
+	for _, line := range strings.Split(objective, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "【dev-flow 参数】" {
+			inHeader = true
+			continue
+		}
+		if !inHeader {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "【") && strings.HasSuffix(trimmed, "】") {
+			break
+		}
+		sep := strings.IndexAny(trimmed, ":：")
+		if sep <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(trimmed[:sep])
+		if !allowed[key] {
+			continue
+		}
+		out[key] = strings.TrimSpace(trimmed[sep+1:])
+	}
+	return out
+}
+
 func graphRunParams(team *ProductionTeam, wf *WorkflowDef, runID string) map[string]string {
 	p := map[string]string{"run.id": runID}
 	if team != nil {
 		p["team.name"] = team.Name
 		p["team.objective"] = team.Objective
+		// dev-flow 的参数头（repo_path/worktree/change_key/require_approval 等）
+		// 是 webapp 发起运行时的结构化输入；图内 session/commit 节点通过 Params
+		// 读取它们，不能只埋在 objective 文本里。
+		for k, v := range devFlowObjectiveParams(team.Objective) {
+			if v != "" {
+				p[k] = v
+			}
+		}
 		if team.Cwd != "" {
 			p["team.cwd"] = team.Cwd
 		}

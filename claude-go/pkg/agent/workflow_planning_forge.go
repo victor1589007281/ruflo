@@ -216,9 +216,33 @@ const planningForgeOutputContract = `
   "warnings":["未核实、未覆盖或无法联网取得的范围"]
 }`
 
+const planningForgeResearchFinalizeInstruction = `只输出一个严格 JSON 对象，严格遵守上方调研输出契约：title/summary/research（scope/questions/landscape/best_practices/code_evidence/sources/warnings 等按契约给出），documents/requirements/milestones/performance_targets 可以为空数组。调研阶段不要写 design/ 设计文档，不要 Markdown 围栏或解释文字；未核实内容写入 warnings，不得编造。`
+
+const planningForgeFinalizeInstruction = `只输出一个严格 JSON 对象，严格遵守上方输出契约的字段（title/summary/research/documents/requirements/milestones/performance_targets/risks/sources/warnings），不要 Markdown 围栏或解释文字；documents 必须给出 design/ 下的完整 Markdown 正文；未核实内容写入 warnings，不得编造。`
+
+const planningForgePatchFinalizeInstruction = `只输出一个严格 JSON 局部修订对象（patch），严格遵守上方局部修订契约（requirements/milestones/performance_targets/risks/documents/sources 的 op/id 等），不要输出完整方案，不要 Markdown 围栏或解释文字；未受影响条目一律省略。`
+
+const planningForgePatchContract = `
+复核阶段只输出一个严格 JSON **局部修订对象**（patch），不要 Markdown 围栏或解释文字。只列出需要修改的条目，未受影响内容一律省略：
+{
+  "title":"仅在需要修改时给出",
+  "summary":"仅在需要修改时给出",
+  "research":"仅在调研整体需要替换时给出完整 research 对象",
+  "requirements":[{"op":"upsert|remove","id":"R1","title":"upsert 时给完整条目","priority":"P0|P1|P2","description":"...","acceptance":["..."],"milestone_ids":["M1"]}],
+  "milestones":[{"op":"upsert|remove","id":"M1","name":"...","scope":"...","exit_criteria":["..."],"depends_on":[]}],
+  "performance_targets":[{"op":"upsert|remove","metric":"唯一指标名","target":"...","measurement":"环境/数据量/采样/统计口径","notes":"边界"}],
+  "risks":[{"op":"upsert|remove","risk":"唯一风险描述","impact":"high|medium|low","likelihood":"high|medium|low","mitigation":"...","requirement_ids":["R1"]}],
+  "documents":[{"op":"upsert|remove","path":"design/product.md","title":"...","kind":"research|product|performance|architecture","markdown":"upsert 时必须给该文档完整正文"}],
+  "sources":[{"op":"upsert|remove","title":"...","url":"https://...","note":"..."}],
+  "changes":[{"target":"R1","reason":"对应哪条审核意见"}],
+  "warnings":["仍无法裁决的问题"]
+}
+后端会按 ID/path/metric/risk 把 patch 合并到 design 完整方案上，未提及内容不会改变。upsert/update 必须给完整条目；remove 只需标识。**不要输出完整方案**，不要逐字重复未改动的文档；changes 由后端 diff 生成，无需伪造。`
+
 const planningForgeRepoRules = `
 代码检索（objective 给出 repo_path 时）：
-- 先用 code_intel_status(repo_path=...) 确认该分支工作区已建索引；再用 code_intel_query 的 navigate / find_refs / impact / path / explain / semantic 定位符号、引用链与影响面，避免对大仓库做地毯式 Read/Grep。
+- 本阶段**必须**真实调用 codeintel 工具（引擎会强制检查，零调用会被挡回收口）：第一步 code_intel_status(repo_path=...) 确认该分支/仓库索引状态，随后至少一次 code_intel_query(repo_path=...)。不做调用就交付会被判为未完成。
+- 用 code_intel_query 的 navigate / find_refs / impact / path / explain / semantic 定位符号、引用链与影响面，避免对大仓库做地毯式 Read/Grep。
 - code_intel_query 的 repo_path 必须逐字使用 objective 给出的绝对路径；分支由该路径对应的 worktree 决定，不要自己拼仓库根路径。
 - 图谱结果是定位线索而不是证据：写入方案的 file:line、接口与约束仍须回读工作区 files/ 或 repos/<alias>/ 的对应内容核实。
 - 索引缺失、未覆盖或查询报错时退回 Read/Grep/Glob，并把"未用 codeintel 覆盖的范围"写进 warnings；不得因为一次查询为空就断言代码不存在。
@@ -234,7 +258,8 @@ const planningForgeRevisionRules = `
 增量修订（objective 说明这是第 N 轮时）：
 - 先完整读取 objective 指出的上一版方案文件（previous/ 下），理解已确认的结论、需求编号、里程碑与来源；不要从零重写。
 - 只针对本轮新增的审核意见与证据改动相关条目；未受影响的需求、里程碑、性能口径与来源必须保留，编号保持稳定。
-- 输出仍是**完整方案**，不是差异或评论；同时用 changes 逐条记录本轮新增/修改/删除的条目及其对应意见。
+- 输出形态按阶段区分：design 输出**完整方案**；review 只输出**局部 patch**（见复核阶段契约），不要重写未受影响的条目。
+- changes 逐条记录本轮新增/修改/删除的条目及其对应意见。
 - 新意见与上一版冲突时，以可核实证据为准；无法裁决的冲突写入 warnings 与 open_questions，不得静默取舍。
 `
 
@@ -286,6 +311,11 @@ func planningForgeWorkflow() *WorkflowDef {
 				// "无 WebSearch 可用", 来源全部退化成离线记忆。提示词约束不到
 				// "根本没尝试", 由引擎强制一次。
 				RequireWebSearch: true,
+				// 同理: 调研阶段必须真实调用 codeintel 工具, 零调用被引擎挡回收口。
+				RequireCodeIntel: true,
+				// 最后两轮强制收口: 第 N-1 轮提醒停止检索, 最后一轮撤工具面。
+				FinalizeTurns:       2,
+				FinalizeInstruction: planningForgeResearchFinalizeInstruction,
 				Prompt: `{objective}
 
 （调研阶段）先读需求、manifest 与相关代码，再完成业界与云厂商实践调研。
@@ -293,11 +323,14 @@ func planningForgeWorkflow() *WorkflowDef {
 - 业界调研：使用 WebSearch/WebFetch 查证产品、云厂商与开源实现的真实做法、版本和限制；每条结论带来源。
 - 尚不需要产出完整设计文档：documents 可以为空，requirements/milestones/performance_targets 可以为空。
 - 拿不到来源或无法访问的数据标 unverified，写入 warnings，不得编造。
+- 轮次预算包含最终成文，必须在预算内交付完整 JSON。
 ` + planningForgeRepoRules + planningForgeRevisionRules + planningForgeRules + planningForgeOutputContract,
 			},
 			{
 				Name: "design", Agent: "planning-architect", DependsOn: []string{"research"},
-				Tools: planningForgeReadOnlyTools(),
+				Tools:               planningForgeReadOnlyTools(),
+				FinalizeTurns:       2,
+				FinalizeInstruction: planningForgeFinalizeInstruction,
 				Prompt: `{objective}
 
 （方案设计）调研材料如下：
@@ -308,11 +341,14 @@ func planningForgeWorkflow() *WorkflowDef {
 - requirements 逐条覆盖需求，每条都有可验证 acceptance；milestones 给出依赖与退出条件。
 - performance_targets 写清目标、测量方法和环境；risks 给出影响、概率与缓解。
 - research 字段保留并精炼上游调研结论与 sources，不要丢弃来源。
+- 轮次预算包含最终成文，必须在预算内交付完整 JSON。
 ` + planningForgeRepoRules + planningForgeRevisionRules + planningForgeRules + planningForgeOutputContract,
 			},
 			{
 				Name: "review", Agent: "planning-architect", DependsOn: []string{"design"},
-				Tools: planningForgeReadOnlyTools(),
+				Tools:               planningForgeReadOnlyTools(),
+				FinalizeTurns:       2,
+				FinalizeInstruction: planningForgePatchFinalizeInstruction,
 				Prompt: `{objective}
 
 （方案复核）前序完整方案如下：
@@ -320,9 +356,10 @@ func planningForgeWorkflow() *WorkflowDef {
 
 复核不是重写：以上一份完整方案为底稿，只对关键结论回读仓库或来源核对。
 逐项检查需求覆盖、验收可验证性、里程碑依赖、性能口径、风险缓解与来源可追溯性；
-发现问题时输出修订后的完整方案 JSON，不得只输出差异或评论，也不得无依据翻案。
-轮次预算包含最终成文，必须在预算内交付完整 JSON。
-` + planningForgeRepoRules + planningForgeRevisionRules + planningForgeRules + planningForgeOutputContract,
+发现问题时**只输出局部 patch JSON**（见下方局部修订契约），后端会把 patch 合并到 design 完整方案；
+不要重写未受影响的条目，也不要只输出评论，不得无依据翻案。
+轮次预算包含最终成文，必须在预算内交付完整 patch JSON。
+` + planningForgeRepoRules + planningForgeRevisionRules + planningForgeRules + planningForgePatchContract,
 			},
 		},
 	}

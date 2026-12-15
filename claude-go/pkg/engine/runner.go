@@ -81,6 +81,10 @@ type IsolatedRunOptions struct {
 	// WebSearch/WebFetch 真实调用, 引擎挡回去一次并要求实际联网取证。
 	// 与 Config.RequireWebSearch 同一语义; 隔离运行 (CLI 团队/单次 run) 走这条。
 	RequireWebSearch bool
+	// RequireCodeIntel 为 true 时, 第一次无 tool_use 收口而本 run 尚无任何
+	// code_intel_* 真实调用, 引擎挡回去一次并要求实际使用 codeintel 检索。
+	// 与 Config.RequireCodeIntel 同一语义。
+	RequireCodeIntel bool
 	// CitationGate 为 true 时, 模型第一次想结束 (没有 tool_use) 会做一次引用核验:
 	// 若最终文本里过半的 URL 只在搜索结果中出现、从未成功抓取, 就注入一条修订
 	// 指令并让循环再跑一轮 (只给一次机会)。
@@ -411,6 +415,9 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 	// 而"是否真的联网"两者都算 (打开一个已知 URL 也是取证)。
 	webToolCalls := 0
 	webSearchGateUsed := false
+	// 强制 codeintel 闸的计数与一次性标记 (见 opts.RequireCodeIntel)。
+	codeIntelCalls := 0
+	codeIntelGateUsed := false
 	// 引用账本: 运行中收集工具实际返回/请求过的 URL, 收口时交给模型,
 	// 结束后审计最终文本 (见 citation.go)。用户 prompt 里的 URL 也算已见 ——
 	// 那是调用方给的来源, 引用它不算编造。
@@ -521,6 +528,9 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 				switch b.Name {
 				case builtin.WebSearchToolName, builtin.WebFetchToolName:
 					webToolCalls++
+				}
+				if isCodeIntelToolName(b.Name) {
+					codeIntelCalls++
 				}
 			}
 		}
@@ -956,6 +966,13 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 					"workflow", e.Config.Workflow, "role", e.Config.Role, "turn", turn)
 				continue
 			}
+			if opts.RequireCodeIntel && codeIntelCalls == 0 && !codeIntelGateUsed && opts.MaxTurns-turn > 1 {
+				codeIntelGateUsed = true
+				messages = append(messages, requireCodeIntelNotice())
+				logging.For("engine").Warn("阶段要求使用 codeintel 但本 run 尚无 code_intel_* 调用, 已注入一次强制检索提示",
+					"workflow", e.Config.Workflow, "role", e.Config.Role, "turn", turn)
+				continue
+			}
 			return lastAssistantText, nil
 		}
 
@@ -1033,6 +1050,9 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			switch b.Name {
 			case builtin.WebSearchToolName, builtin.WebFetchToolName:
 				webToolCalls++
+			}
+			if isCodeIntelToolName(b.Name) {
+				codeIntelCalls++
 			}
 		}
 		if len(toolUseBlocks) == 0 {
@@ -1393,6 +1413,30 @@ func requireWebSearchNotice() types.Message {
 		"请立即调用 WebSearch（或用 WebFetch 打开已知 URL）至少一次核实关键事实，再交付最终结果。" +
 		"如果工具报错或确实不可用，必须把工具返回的真实错误原文写入 warnings；" +
 		"不得在未尝试调用的情况下声称联网能力不可用。"
+	return types.Message{
+		Type:      types.MessageTypeUser,
+		UUID:      internal_hook.GenerateUUID(),
+		Content:   []types.ContentBlock{{Type: types.ContentBlockText, Text: text}},
+		IsMeta:    true,
+		CreatedAt: time.Now(),
+	}
+}
+
+// isCodeIntelToolName 判断工具名是否属于代码智能检索工具。
+func isCodeIntelToolName(name string) bool {
+	switch name {
+	case "code_intel_query", "code_intel_status", "code_intel_init", "code_intel_update", "code_intel_branch":
+		return true
+	}
+	return false
+}
+
+// requireCodeIntelNotice 构造"强制 codeintel 检索"续跑指令 (只注入一次)。
+func requireCodeIntelNotice() types.Message {
+	text := "【强制 codeintel 检索】本阶段要求基于代码图谱做规划，但本次运行还没有实际调用过 code_intel_status / code_intel_query。" +
+		"请立即用 code_intel_status(repo_path=...) 确认目标仓库索引，并用 code_intel_query(repo_path=...) 做一次真实查询（navigate/find_refs/impact/semantic 等），" +
+		"再回读工作区文件核实证据后交付最终结果。" +
+		"如果工具报错、索引缺失或确实不可用，必须把工具返回的真实错误原文写入 warnings，并说明退回 Read/Grep 的范围；不得在未尝试调用的情况下声称 codeintel 不可用。"
 	return types.Message{
 		Type:      types.MessageTypeUser,
 		UUID:      internal_hook.GenerateUUID(),

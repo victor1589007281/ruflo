@@ -127,6 +127,10 @@ type NodeSpec struct {
 	// 未声明时 runner 返回的 Expansion 被引擎忽略 —— 展开能力必须由图显式授予,
 	// 否则任何 runner 都能凭产出往运行图里塞节点。
 	Expand *ExpandSpec `json:"expand,omitempty"`
+	// Commit 提交动作声明 (场景 B 一键开发流的 commit 阶段, 见 design §11)。
+	// 内核只做形状校验并透传, 真正的 git 提交由宿主的 CommitExecutor 执行。
+	// 未声明时 JSON 不出现该键, 既有图行为逐字节不变。
+	Commit *CommitSpec `json:"commit,omitempty"`
 }
 
 // —— map/reduce (design/01 §4.2 "对集合展开 N 个并行子节点 / 聚合") ——
@@ -375,6 +379,39 @@ type AgentSpec struct {
 	// 引擎自己**不解释**它 (调度内核不认识 runtime), 只做形状校验 + 经
 	// NodeExecHints 透传给宿主 —— 与 ToolProfile/MaxTurns 同一分工。
 	Placement *PlacementSpec `json:"placement,omitempty"`
+	// Session 把本节点绑定到 webapp/sessionapi 的长生命周期会话 (design §4)。
+	// 内核**只校验形状、不解释会话语义** —— 模板名与工具清单是宿主资产, 内核不认识
+	// (与 Placement/Tools 同一分工), 运行时由宿主的 sessionNodeRunner 执行。
+	// nil 时 JSON 不出现该键, 既有图行为逐字节不变。
+	Session *SessionBinding `json:"session,omitempty"`
+}
+
+// SessionBinding 节点到会话实例的绑定声明 (design §4)。
+//
+// 引擎只做形状校验 (枚举、挂起授权、id 白名单等), 不解释模板/工具清单;
+// 会话存在性、占位、创建、决策解析全部由宿主的 session runner 负责。
+type SessionBinding struct {
+	ID                string `json:"id,omitempty"`         // 固定会话 id (场景 A, 或 scope=change 的实例键)
+	Template          string `json:"template,omitempty"`   // 创建模板名
+	Scope             string `json:"scope,omitempty"`      // global|change|run, 默认 change
+	OnMissing         string `json:"on_missing,omitempty"` // fail|create
+	Ephemeral         string `json:"ephemeral,omitempty"`  // 一次性会话: run:{runId}
+	Wait              string `json:"wait,omitempty"`       // fail_fast|retry_or_fail
+	Decision          string `json:"decision,omitempty"`   // none|suspend|inject
+	MaxWaitSec        int    `json:"max_wait_sec,omitempty"`
+	MaxDecisionRounds int    `json:"max_decision_rounds,omitempty"` // 跨运行累计, 缺省 5
+	MaxBusyRetries    int    `json:"max_busy_retries,omitempty"`    // 0 -> Suspend.MaxRevives / 缺省 3
+}
+
+// CommitSpec 提交动作的纯数据声明 (design §11)。
+// 内核只透传, 持久化在工作流/图定义里; 执行与幂等由宿主的 CommitExecutor 负责。
+type CommitSpec struct {
+	Branch          string   `json:"branch,omitempty"`
+	Worktree        string   `json:"worktree,omitempty"`
+	Paths           []string `json:"paths,omitempty"`
+	RequireApproval bool     `json:"require_approval,omitempty"`
+	MessageTemplate string   `json:"message_template,omitempty"`
+	MaxAttempts     int      `json:"max_attempts,omitempty"`
 }
 
 // PlacementSpec 放置约束的**图本地镜像** (对应 pkg/agent.Placement)。

@@ -209,6 +209,16 @@ type SessionManager struct {
 	// specs 是会话身份声明 (人格/工具白名单/cwd/模型) 的落盘存储, 见 session_spec.go。
 	// 为 nil 时 (测试里直接构造的 SessionManager) 所有 spec 操作降级成 no-op。
 	specs *specStore
+
+	// specCASMu 串行化 spec 的 check+put/delete (Ensure / CreateIfAbsent / Delete)。
+	// 不能放在 sessionHost 上: SessionHost() 每次调用都新建一个适配器, 请求之间
+	// 不共享适配器级锁。CreateIfAbsent 的"检查不存在→落盘"必须在同一临界区。
+	specCASMu sync.Mutex
+
+	// runArchive 是图侧 LocalExecutor 与 HTTP Server 共享的只读 run 档案底座。
+	// 与 specCASMu 一样不能放在 sessionHost 薄适配器上, 否则两次 SessionHost()
+	// 会各拿一份互不可见的档案。
+	runArchive sessionapi.RunArchive
 }
 
 // SessionManagerOption NewSessionManager 的可选装配项。
@@ -2626,8 +2636,19 @@ func (r *sessionAgentRunner) Execute(ctx context.Context, userPrompt string) (st
 	// 阶段声明"必须联网取证"时把闸门接进引擎。团队阶段走的是主循环
 	// (SubmitMessage), 不经过 RunIsolated 的 IsolatedRunOptions, 所以不能只接
 	// 那一条路径 —— 否则声明在 workflow 里写着, 团队执行时静默不生效。
-	if decl := agent.StageDeclFromContext(ctx); decl.RequireWebSearch {
-		cfg.RequireWebSearch = true
+	if decl := agent.StageDeclFromContext(ctx); decl.Declares() {
+		if decl.RequireWebSearch {
+			cfg.RequireWebSearch = true
+		}
+		if decl.RequireCodeIntel {
+			cfg.RequireCodeIntel = true
+		}
+		if decl.FinalizeTurns > 0 {
+			cfg.FinalizeTurns = decl.FinalizeTurns
+		}
+		if strings.TrimSpace(decl.FinalizeInstruction) != "" {
+			cfg.FinalizeInstruction = decl.FinalizeInstruction
+		}
 	}
 
 	eng := engine.NewQueryEngine(cfg, apiClient, nestedReg, hookRunner, permChecker, compactor, promptMgr)

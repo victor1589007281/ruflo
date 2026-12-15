@@ -337,6 +337,17 @@ type Config struct {
 	// 只强制一次 (webSearchGateUsed)。网络确实不可用时, 第二次直接放行, 让阶段
 	// 以"已尝试并失败"的形态交付, 而不是把整份方案卡死。
 	RequireWebSearch bool
+	// RequireCodeIntel 为 true 时, 模型第一次想结束而本 run 还没有任何
+	// code_intel_* 调用, 引擎会注入一条"必须先查 codeintel"的续跑消息。
+	// 只强制一次; 工具报错时要求模型把真实错误写进 warnings 后放行。
+	RequireCodeIntel bool
+	// FinalizeTurns 最后 N 轮强制收口 (0 = 不收口), 与 RunIsolated 同一语义:
+	// 剩余轮数 <= N 时注入收口提醒, 最后一轮撤掉全部工具面, 只允许文本交付。
+	// 团队阶段走主循环, 此前只在 RunIsolated 有这条闸, 严格 JSON 阶段跑满
+	// maxTurns 仍以 tool_use 收尾, 最终产出被验证器判为"产出过短"重试耗尽。
+	FinalizeTurns int
+	// FinalizeInstruction 可选的交付契约文案, 只在 FinalizeTurns>0 时生效。
+	FinalizeInstruction string
 	// EDGRole 是审计凭据的归因名，仅在 Role 为空时使用 (--edg-role)。
 	// 与 Role 分开: Role 会影响 EDG 角色灰度、工具面与池身份，ad-hoc 运行不该
 	// 为了打标签而伪装成某个业务角色；这里只解决"记录没有主"的问题。
@@ -1610,6 +1621,14 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 	webToolCalls := 0
 	// webSearchGateUsed 强制联网闸只触发一次 (见 Config.RequireWebSearch)。
 	webSearchGateUsed := false
+	// codeIntelCalls 本 run 已交给执行面的 codeintel 工具调用数。
+	codeIntelCalls := 0
+	// codeIntelGateUsed 强制 codeintel 闸只触发一次 (见 Config.RequireCodeIntel)。
+	codeIntelGateUsed := false
+	// finalizeReminderNoticed / finalizeLastTurnNoticed 保证收口提醒每个阈值只注入一次
+	// (失败重试会重入循环体, 不置位会把同一条提醒重复追加进历史)。
+	finalizeReminderNoticed := false
+	finalizeLastTurnNoticed := false
 	// edgState 是本次 run 的决策图状态; nil = 没有活跃的图。图只活在一次 run 内。
 	var edgState *edg.RunState
 	// 收尾归因 accepted→armed 的缺口: 图通过了校验, 但模型在 run 结束前没有
@@ -1978,6 +1997,31 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			// 就是**这一次**请求, 所以必须在 messagesToAPI 之前落下。
 			messages = e.injectHookContext(messages, hookOut, "PreRequest")
 		}
+
+		// 强制收口 (FinalizeTurns): 提醒放在压缩与 hook 之后、请求之前。
+		// 与 RunIsolated 同一语义: 到达阈值先提醒停止检索, 最后一轮由下面的
+		// apiTools=nil 把工具面撤掉, 提示词约束不到"就是不肯收口"。
+		finalizeTurns := e.Config.FinalizeTurns
+		if maxTurns > 0 && finalizeTurns > maxTurns {
+			finalizeTurns = maxTurns
+		}
+		finalTurn := false
+		if maxTurns > 0 && finalizeTurns > 0 {
+			remaining := maxTurns - turnCount
+			finalTurn = remaining <= 1
+			switch {
+			case finalTurn:
+				if !finalizeLastTurnNoticed {
+					messages = append(messages, finalizeNotice(true, remaining, nil, e.Config.FinalizeInstruction))
+					finalizeLastTurnNoticed = true
+				}
+			case remaining <= finalizeTurns:
+				if !finalizeReminderNoticed {
+					messages = append(messages, finalizeNotice(false, remaining, nil, e.Config.FinalizeInstruction))
+					finalizeReminderNoticed = true
+				}
+			}
+		}
 		apiMessages := messagesToAPI(messages, e.HookRunner)
 
 		// 逐轮临时上下文 (Moqi R-H1): **每个用户 turn 恰好一次**, 只进本次请求。
@@ -2054,6 +2098,10 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		// planNextOK —— 广告了却不接受, 模型会反复尝试并浪费回合。
 		if !planNextOK {
 			apiTools = filterPlanNext(apiTools)
+		}
+		// 最后一轮撤掉整个工具面: 只靠提示词做不到, 空工具表是约束。
+		if finalTurn {
+			apiTools = nil
 		}
 
 		components := internal_hook.BuildPromptComponentMetrics(systemPrompt, apiTools, messages)
@@ -2536,6 +2584,20 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			}
 		}
 
+		// 最后一轮收口双保险: 即使解出 tool_use (XML 回退或模型无视空工具表),
+		// 也不执行、不写入历史, 只保留文本交付 (与 RunIsolated 同一处理)。
+		if finalTurn {
+			toolUseBlocks = nil
+			kept := assistantBlocks[:0]
+			for _, b := range assistantBlocks {
+				if b.Type == types.ContentBlockToolUse {
+					continue
+				}
+				kept = append(kept, b)
+			}
+			assistantBlocks = kept
+		}
+
 		// ============================================================
 		// 构建 assistant 消息
 		// ============================================================
@@ -2638,12 +2700,21 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			// WebFetch 都没有真正执行。提示词约束不到"根本没尝试", 这里把
 			// 第一次收口挡回去, 要求实际调用; 只挡一次, 避免网络确实不可用时
 			// 把阶段卡死 (第二次带着真实错误照常交付)。
-			if e.Config.RequireWebSearch && webToolCalls == 0 && !webSearchGateUsed {
+			if !finalTurn && e.Config.RequireWebSearch && webToolCalls == 0 && !webSearchGateUsed {
 				webSearchGateUsed = true
 				notice := requireWebSearchNotice()
 				ch <- notice
 				messages = append(messages, notice)
 				logging.For("engine").Warn("阶段要求联网取证但本 run 尚无 WebSearch/WebFetch 调用, 已注入一次强制检索提示",
+					"workflow", e.Config.Workflow, "role", e.Config.Role, "turn", turnCount)
+				continue
+			}
+			if !finalTurn && e.Config.RequireCodeIntel && codeIntelCalls == 0 && !codeIntelGateUsed {
+				codeIntelGateUsed = true
+				notice := requireCodeIntelNotice()
+				ch <- notice
+				messages = append(messages, notice)
+				logging.For("engine").Warn("阶段要求使用 codeintel 但本 run 尚无 code_intel_* 调用, 已注入一次强制检索提示",
 					"workflow", e.Config.Workflow, "role", e.Config.Role, "turn", turnCount)
 				continue
 			}
@@ -2901,6 +2972,9 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			switch blk.Name {
 			case builtin.WebSearchToolName, builtin.WebFetchToolName:
 				webToolCalls++
+			}
+			if isCodeIntelToolName(blk.Name) {
+				codeIntelCalls++
 			}
 		}
 

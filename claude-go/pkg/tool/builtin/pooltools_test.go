@@ -341,3 +341,28 @@ func TestPoolReleaseNoopAndDirectCall(t *testing.T) {
 		t.Fatalf("释放后直调 evo_status 结果=%q, want ran:evo_status", res.Content)
 	}
 }
+
+// TestPoolCodeIntelReadToolsAlwaysVisible 锁定: CodeIntel 只读两件不能被池隐藏。
+// 深度规划阶段提示词要求先 code_intel_status + code_intel_query, 但池把 CodeIntel
+// 全部下沉后模型工具面里根本没有它们, 连续两轮零调用; 只读两件必须恒常驻广告面,
+// 写/建索引类 (code_intel_init) 仍留池内。
+func TestPoolCodeIntelReadToolsAlwaysVisible(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.Register(&fakeTool{name: "Base1"})
+	reg.Register(&fakeTool{name: "code_intel_query"})
+	reg.Register(&fakeTool{name: "code_intel_status"})
+	reg.Register(&fakeTool{name: "code_intel_init"})
+	pool := RegisterPoolTools(reg, nil, nil, nil, nil)
+	names := map[string]bool{}
+	for _, a := range pool.FilterAPITools(reg.APITools()) {
+		names[a.Name] = true
+	}
+	for _, want := range []string{"code_intel_query", "code_intel_status"} {
+		if !names[want] {
+			t.Fatalf("只读 CodeIntel 工具 %s 必须在广告面", want)
+		}
+	}
+	if names["code_intel_init"] {
+		t.Fatal("code_intel_init 仍应留在池内, 未加载不得进广告面")
+	}
+}

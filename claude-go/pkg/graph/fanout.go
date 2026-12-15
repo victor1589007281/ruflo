@@ -146,6 +146,12 @@ func (e *Engine) runMapNode(ctx context.Context, rc *runCtx, scope execScope, no
 		si.Shards = nil
 		si.Shard = &ShardInput{NodeID: sn.ID, MapID: node.ID, Index: i, Total: len(shardVals), Value: val}
 		si.NodeRef = shardScope.evID(sn.ID)
+		// 分片继承自 map 节点的 NodeInput.Emit 捕获的是 map 节点的限定 ID; 这里改写为
+		// 分片自己的限定 ID (<map>#<i>), 否则分片 runner 追加的事件会归因到 map 节点。
+		shardEvID := si.NodeRef
+		si.Emit = func(typ string, data map[string]any) {
+			rc.appendEv(typ, shardEvID, shardScope.with(data))
+		}
 		// resume: 上一轮已 completed 的分片直接吃缓存 (崩溃恰好发生在扇出中途的场景)。
 		if rc.replay != nil {
 			if cached, ok := rc.replay.Completed[scope.evID(sn.ID)]; ok && cached.Status == NodeStatusCompleted {

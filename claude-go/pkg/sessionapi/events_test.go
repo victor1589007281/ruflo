@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -28,9 +29,13 @@ type streamFakeHost struct {
 	// 流式脚本: RunStream 进入后逐条 emit, 然后按 blockOn 决定如何结束。
 	events []Event
 	// blockOn="ctx": emit 完之后阻塞直到 ctx 取消 (测 cancel); "": 立即返回。
-	blockOn   string
-	injectOK  bool
+	blockOn    string
+	injectOK   bool
 	traceSpans []tracestore.Span
+
+	// entered 非 nil 时, RunStream 在 emit 完脚本事件后发送会话 id, 供测试同步。
+	entered chan string
+	archive RunArchive
 }
 
 func newStreamFakeHost() *streamFakeHost {
@@ -40,6 +45,18 @@ func newStreamFakeHost() *streamFakeHost {
 func (h *streamFakeHost) Ensure(sp Spec) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.specs[sp.ID] = sp
+	return nil
+}
+func (h *streamFakeHost) CreateIfAbsent(sp Spec, expectedHash string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if existing, ok := h.specs[sp.ID]; ok {
+		if expectedHash == "" || SpecHash(existing) != expectedHash {
+			return fmt.Errorf("%w: session %s mismatch", ErrTemplateMismatch, sp.ID)
+		}
+		return nil
+	}
 	h.specs[sp.ID] = sp
 	return nil
 }
@@ -97,6 +114,9 @@ func (h *streamFakeHost) RunStream(ctx context.Context, id, text string, emit fu
 	for _, ev := range h.events {
 		emit(ev)
 	}
+	if h.entered != nil {
+		h.entered <- id
+	}
 	if h.blockOn == "ctx" {
 		<-ctx.Done()
 		return "", ctx.Err()
@@ -104,7 +124,8 @@ func (h *streamFakeHost) RunStream(ctx context.Context, id, text string, emit fu
 	return "streamed reply", nil
 }
 func (h *streamFakeHost) Tokens(runID string) (*Usage, error) { return nil, nil }
-func (h *streamFakeHost) Inject(id, text string) bool       { return h.injectOK }
+func (h *streamFakeHost) RunArchive() *RunArchive             { return &h.archive }
+func (h *streamFakeHost) Inject(id, text string) bool         { return h.injectOK }
 func (h *streamFakeHost) Trace(runID string) ([]tracestore.Span, error) {
 	// 只认 TraceID 对得上的 —— 不过滤的话, "未知 runId 返回空"这条语义
 	// 在测试里就成了恒真摆设。
@@ -314,7 +335,7 @@ func TestTraceExport(t *testing.T) {
 		t.Fatalf("trace = %d", resp.StatusCode)
 	}
 	var out struct {
-		RunID string             `json:"runId"`
+		RunID string            `json:"runId"`
 		Spans []tracestore.Span `json:"spans"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -368,5 +389,108 @@ func TestRunWithoutStreamHost(t *testing.T) {
 	events := readAllSSE(t, ts.URL+"/api/sessions/s1/runs/"+runID+"/events")
 	if len(events) != 1 || events[0].Kind != EventRunDone {
 		t.Fatalf("无流式 host 的事件 = %+v", events)
+	}
+}
+
+// TestGraphRunArchiveListEventsCancel 验证图侧 LocalExecutor (不经过 postMessage)
+// 的 run 在列表、SSE 与取消三个 HTTP 面都被接入, 而不是只有单 run 查询回退。
+func TestGraphRunArchiveListEventsCancel(t *testing.T) {
+	h := newStreamFakeHost()
+	h.events = []Event{{Kind: EventDelta, Text: "partial"}}
+	h.blockOn = "ctx"
+	h.entered = make(chan string, 1)
+	ts := startServer(t, h)
+
+	exec, err := NewLocalExecutor(h)
+	if err != nil {
+		t.Fatalf("NewLocalExecutor: %v", err)
+	}
+	const sid = "graph-archive-http"
+	if err := exec.Ensure(context.Background(), Spec{ID: sid}); err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	runID, err := exec.Reserve(context.Background(), sid)
+	if err != nil {
+		t.Fatalf("Reserve: %v", err)
+	}
+	type runOut struct {
+		reply string
+		err   error
+	}
+	done := make(chan runOut, 1)
+	go func() {
+		reply, runErr := exec.Run(context.Background(), runID, sid, "图侧消息", nil)
+		done <- runOut{reply, runErr}
+	}()
+	select {
+	case <-h.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("图侧 RunStream 未开始")
+	}
+
+	code, body := get(t, ts.URL+"/api/sessions/"+sid+"/runs")
+	if code != http.StatusOK {
+		t.Fatalf("列表返回 %d: %v", code, body)
+	}
+	runs, _ := body["runs"].([]any)
+	if len(runs) != 1 {
+		t.Fatalf("图侧归档 run 应出现在列表, got %d: %v", len(runs), body)
+	}
+	first, _ := runs[0].(map[string]any)
+	if first["runId"] != runID || first["status"] != string(RunRunning) {
+		t.Fatalf("列表 run 不对: %v", first)
+	}
+
+	code, cancelBody := post(t, ts.URL+"/api/sessions/"+sid+"/runs/"+runID+"/cancel", "")
+	if code != http.StatusOK || cancelBody["cancelled"] != true {
+		t.Fatalf("图侧 run 取消失败: %d %v", code, cancelBody)
+	}
+	select {
+	case got := <-done:
+		if !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("取消后 Run err = %v, want context.Canceled", got.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("取消后 Run 未返回")
+	}
+	if err := exec.Release(context.Background(), sid, runID); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	// 已终态再取消: 幂等返回 cancelled:false + 终态状态。
+	code, cancelBody = post(t, ts.URL+"/api/sessions/"+sid+"/runs/"+runID+"/cancel", "")
+	if code != http.StatusOK || cancelBody["cancelled"] != false || cancelBody["status"] != string(RunCancelled) {
+		t.Fatalf("终态取消应为 200/cancelled:false, got %d %v", code, cancelBody)
+	}
+
+	code, body = get(t, ts.URL+"/api/sessions/"+sid+"/runs/"+runID)
+	if code != http.StatusOK || body["status"] != string(RunCancelled) {
+		t.Fatalf("取消后单 run 查询 = %d %v", code, body)
+	}
+
+	// SSE 回放: delta + run_done(cancelled) 后关闭。
+	resp, err := http.Get(ts.URL + "/api/sessions/" + sid + "/runs/" + runID + "/events")
+	if err != nil {
+		t.Fatalf("GET events: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("events 返回 %d", resp.StatusCode)
+	}
+	var evs []Event
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var ev Event
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
+			t.Fatalf("解析 SSE 事件失败: %v", err)
+		}
+		evs = append(evs, ev)
+	}
+	if len(evs) != 2 || evs[0].Kind != EventDelta || evs[1].Kind != EventRunDone || evs[1].Status != string(RunCancelled) {
+		t.Fatalf("SSE 事件 = %+v, want delta + run_done(cancelled)", evs)
 	}
 }

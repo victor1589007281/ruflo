@@ -168,7 +168,10 @@ type BudgetManager struct {
 	nodeRuns int
 	perNode  map[string]int
 	tokens   int64
-	exceeded *budgetExceeded // 一旦超限就钉住第一次的原因 (后续节点同因拒绝)
+	// unknownToks 用量未知 (NodeResult.TokensUnknown) 的执行次数。
+	// 未知不是 0: 它既不入 tokens 账 (不伪造零扣减), 又必须可观测 (见 observe)。
+	unknownToks int
+	exceeded    *budgetExceeded // 一旦超限就钉住第一次的原因 (后续节点同因拒绝)
 }
 
 // NewBudgetManager 构造预算拦截器。started 为图运行起点 (墙钟预算的基准);
@@ -256,20 +259,36 @@ func (m *BudgetManager) admit(nodeID string) *budgetExceeded {
 // observe 执行后累加 token 用量 (次数已在 admit 时记过)。
 func (m *BudgetManager) observe(nodeID string, res NodeResult) {
 	m.mu.Lock()
-	m.tokens += res.Tokens
+	if res.TokensUnknown {
+		// 用量未知: 不计入 tokens (不得假装花了 0), 单独计数并在事件上标 unknown。
+		m.unknownToks++
+	} else {
+		m.tokens += res.Tokens
+	}
 	runs, tokens, total := m.perNode[nodeID], m.tokens, m.nodeRuns
 	m.mu.Unlock()
 
 	if ap := m.journal(); ap != nil {
 		d := map[string]any{"node_runs": total, "node_runs_this": runs}
 		// tokens 只在 runner 真回报时入账 —— 报 0 会让"未实现用量回报"看起来
-		// 像"这次没花 token", 两者必须可区分。
-		if res.Tokens > 0 {
+		// 像"这次没花 token", 两者必须可区分。用量未知同理: 明示 tokens_unknown
+		// 而不是把它混进"这次没花"。
+		if res.TokensUnknown {
+			d["tokens_unknown"] = true
+			d["tokens_reported"] = res.Tokens
+		} else if res.Tokens > 0 {
 			d["tokens"] = res.Tokens
 			d["tokens_total"] = tokens
 		}
 		ap(EvBudgetConsumed, nodeID, d)
 	}
+}
+
+// UnknownUsage 返回用量未知 (TokensUnknown) 的执行次数 (供调用方核对预算口径)。
+func (m *BudgetManager) UnknownUsage() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.unknownToks
 }
 
 // Spent 返回当前台账 (供调用方在 Run 返回后读取, 或测试断言)。

@@ -572,6 +572,14 @@ func (e *Engine) scheduleDAG(ctx context.Context, rc *runCtx, dr *dagRun) bool {
 						Feedback:       dr.feedback,
 						GroupIteration: dr.groupIter,
 						NodeRef:        dr.scope.evID(id),
+						RunID:          rc.runID,
+					}
+					// 当前节点的限定事件 ID 在闭包里捕获为局部变量: id 是每次循环的
+					// 局部拷贝, 且闭包不在 goroutine 间复用, 不会互相串台。附带本层
+					// scope 的 extra 字段 (map 分片/组内/子图归因), 与引擎自身记账一致。
+					emitID, emitScope := dr.scope.evID(id), dr.scope
+					in.Emit = func(typ string, data map[string]any) {
+						rc.appendEv(typ, emitID, emitScope.with(data))
 					}
 					// 派生入口 (§4.8): 只有声明了 Spawn 的节点拿到非 nil ——
 					// 授权缺失表现为"没有这个能力", 而不是调了才报错。

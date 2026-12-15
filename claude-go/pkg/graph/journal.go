@@ -313,6 +313,9 @@ type SuspendState struct {
 	// Revives 上一次运行内已用掉的唤醒次数 (仅记账与展示)。
 	// **不影响新一轮的额度** —— 见 Revival.Count 的注释。
 	Revives int
+	// Pending 会话决策等挂起的等待元数据 (从 event.Data 的 pending_* 键合并)。
+	// 没有 pending 数据的普通挂起(human/限流)保持 nil。
+	Pending *PendingState `json:"pending,omitempty"`
 }
 
 // HumanResponse 一条人工答复 (Replay 重建)。
@@ -349,6 +352,94 @@ type GroupIterState struct {
 	Terminated bool
 	// TermSignal 终止信号名 (仅记账/可观测用)。
 	TermSignal string
+}
+
+// jsonInt64 宽容地把事件 Data 里的数值转成 int64。
+// 事件从 JSON 解码后数字是 float64, 内存构造的事件可能是 int/int64/json.Number ——
+// 两种路径 (落盘 Replay 与内存 Replay) 必须得到同一结果。
+func jsonInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int8:
+		return int64(x), true
+	case int16:
+		return int64(x), true
+	case int32:
+		return int64(x), true
+	case int64:
+		return x, true
+	case uint:
+		return int64(x), true
+	case uint8:
+		return int64(x), true
+	case uint16:
+		return int64(x), true
+	case uint32:
+		return int64(x), true
+	case uint64:
+		return int64(x), true
+	case float32:
+		return int64(x), true
+	case float64:
+		return int64(x), true
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return i, true
+		}
+		if f, err := x.Float64(); err == nil {
+			return int64(f), true
+		}
+	}
+	return 0, false
+}
+
+// mergePendingData 把事件 Data 里的 pending_* 字段并入 ss.Pending (见 contract-notes
+// 订正二)。没有 pending_* 键时保持 ss.Pending 原样 (nil 仍为 nil), 避免普通 human/
+// 限流挂起凭空长出 Pending。
+func mergePendingData(ss *SuspendState, data map[string]any) {
+	if ss == nil || data == nil {
+		return
+	}
+	kind, _ := data["pending_kind"].(string)
+	reqID, _ := data["pending_request_id"].(string)
+	round, hasRound := jsonInt64(data["pending_round"])
+	deadline, hasDeadline := jsonInt64(data["pending_deadline_at"])
+	prompt := ""
+	if s, ok := data["pending_prompt"].(string); ok && s != "" {
+		prompt = s
+	} else if s, ok := data["prompt"].(string); ok && s != "" {
+		prompt = s
+	}
+	_, hasKindKey := data["pending_kind"]
+	_, hasRoundKey := data["pending_round"]
+	_, hasDeadlineKey := data["pending_deadline_at"]
+	_, hasReqKey := data["pending_request_id"]
+	if !hasKindKey && !hasRoundKey && !hasDeadlineKey && !hasReqKey {
+		// 无 pending_* 键: 不创建 Pending; 若已有 Pending 且本事件带 prompt, 补齐 prompt。
+		if ss.Pending != nil && prompt != "" {
+			ss.Pending.Prompt = prompt
+		}
+		return
+	}
+	if ss.Pending == nil {
+		ss.Pending = &PendingState{}
+	}
+	if kind != "" {
+		ss.Pending.Kind = kind
+	}
+	if reqID != "" {
+		ss.Pending.RequestID = reqID
+	}
+	if hasRound {
+		ss.Pending.Round = int(round)
+	}
+	if hasDeadline {
+		ss.Pending.DeadlineAt = deadline
+	}
+	if prompt != "" {
+		ss.Pending.Prompt = prompt
+	}
 }
 
 // Replay 重放事件序列重建 RunState。
@@ -447,11 +538,10 @@ func Replay(events []Event) *RunState {
 			if s, ok := ev.Data["prompt"].(string); ok && s != "" {
 				ss.Prompt = s
 			}
-			if f, ok := ev.Data["revives"].(float64); ok {
+			if f, ok := jsonInt64(ev.Data["revives"]); ok {
 				ss.Revives = int(f)
-			} else if i, ok := ev.Data["revives"].(int); ok {
-				ss.Revives = i
 			}
+			mergePendingData(&ss, ev.Data)
 			st.Suspended[ev.NodeID] = ss
 		case EvNodeRevived:
 			// 已被叫起来 ⇒ 不再是"上一次运行结束时还挂着"的状态。
@@ -468,6 +558,7 @@ func Replay(events []Event) *RunState {
 			if s, ok := ev.Data["prompt"].(string); ok {
 				ss.Prompt = s
 			}
+			mergePendingData(&ss, ev.Data)
 			st.Suspended[ev.NodeID] = ss
 		case EvHumanResponded:
 			if ev.NodeID == "" {
@@ -478,6 +569,9 @@ func Replay(events []Event) *RunState {
 				hr.Response = s
 			}
 			st.HumanResponses[ev.NodeID] = hr
+			// 不删除 Suspended: 答复只表示不再"待答"，节点要到 resume 执行后才
+			// 脱离挂起；其中的 Reason/Pending 仍需经 reviveInput 交回 runner。
+			// PendingHuman 会用 HumanResponses 排除已答复节点。
 		case EvSubgraphEntered:
 			if ev.NodeID == "" {
 				continue

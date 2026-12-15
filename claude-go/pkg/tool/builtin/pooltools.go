@@ -372,9 +372,11 @@ func (t *PoolSearchTool) InputSchema() json.RawMessage {
 }
 
 // IsReadOnly 恒只读: 检索不改变池状态 (写 Span 属观测, 不算副作用)。
-func (t *PoolSearchTool) IsReadOnly(_ json.RawMessage) bool        { return true }
+func (t *PoolSearchTool) IsReadOnly(_ json.RawMessage) bool { return true }
+
 // IsConcurrencySafe 恒可并发: 检索只读索引快照。
 func (t *PoolSearchTool) IsConcurrencySafe(_ json.RawMessage) bool { return true }
+
 // CheckPermissions 不附加 Deny —— 池检索本身不构成越权 (治理在 pool_load 侧把关)。
 func (t *PoolSearchTool) CheckPermissions(_ json.RawMessage, _ *tool.ToolContext) *types.PermissionResult {
 	return nil
@@ -507,9 +509,11 @@ func (t *PoolLoadTool) InputSchema() json.RawMessage {
 }
 
 // IsReadOnly 报只读: 加载只改本会话的广告面, 不写盘也不改远端状态。
-func (t *PoolLoadTool) IsReadOnly(_ json.RawMessage) bool        { return true }
+func (t *PoolLoadTool) IsReadOnly(_ json.RawMessage) bool { return true }
+
 // IsConcurrencySafe 报可并发: 加载标记与 Runner 装卸各自有锁, 不依赖调用序。
 func (t *PoolLoadTool) IsConcurrencySafe(_ json.RawMessage) bool { return true }
+
 // CheckPermissions 不附加 Deny —— 治理集外的资产由 Call 内的 pool.Governed 拒绝并回注原因。
 func (t *PoolLoadTool) CheckPermissions(_ json.RawMessage, _ *tool.ToolContext) *types.PermissionResult {
 	return nil
@@ -695,9 +699,11 @@ func (t *PoolReleaseTool) InputSchema() json.RawMessage {
 }
 
 // IsReadOnly 报只读: 释放只收广告面/卸 hook, 不动磁盘与远端。
-func (t *PoolReleaseTool) IsReadOnly(_ json.RawMessage) bool        { return true }
+func (t *PoolReleaseTool) IsReadOnly(_ json.RawMessage) bool { return true }
+
 // IsConcurrencySafe 报可并发: 释放是幂等的标记操作。
 func (t *PoolReleaseTool) IsConcurrencySafe(_ json.RawMessage) bool { return true }
+
 // CheckPermissions 不附加 Deny —— 卸载自己的加载面不需要额外授权。
 func (t *PoolReleaseTool) CheckPermissions(_ json.RawMessage, _ *tool.ToolContext) *types.PermissionResult {
 	return nil
@@ -849,7 +855,12 @@ func RegisterPoolTools(reg *tool.Registry, skillReg *skills.Registry, assets *as
 			}
 		}
 	}
-	pool.SetAlways(PoolSearchName, PoolLoadName, PoolReleaseName)
+	// CodeIntel 只读两件不参与广告懒化: 规划/调研阶段提示词明确要求先
+	// code_intel_status + code_intel_query, 但池把 CodeIntel 全部下沉后模型
+	// 根本看不到这两个工具, 提示词与真实工具面互相矛盾, 深度规划连续两轮
+	// 零调用。只把只读两件设为恒常驻 (写入/建索引入口仍留池内), schema 成本
+	// 仅 2 个工具, 换取图谱检索真实可用。
+	pool.SetAlways(PoolSearchName, PoolLoadName, PoolReleaseName, "code_intel_query", "code_intel_status")
 	// 13.7.9 池观测: 装配即登记包级最近池 (worker 心跳经 tool.ObservedPool 取数)。
 	tool.ObservePool(pool)
 

@@ -129,6 +129,9 @@ func TestPipelineRecovery_AppliesPlanningForgeBudgets(t *testing.T) {
 	if !gotDecl.RequireWebSearch {
 		t.Fatal("调研阶段的 RequireWebSearch 未送达执行器")
 	}
+	if gotDecl.FinalizeTurns <= 0 || gotDecl.FinalizeInstruction == "" {
+		t.Fatalf("调研阶段的 FinalizeTurns 未送达执行器: %+v", gotDecl)
+	}
 	if remaining < 14*time.Minute {
 		t.Fatalf("声明的 15 分钟被外层超时截断, 剩余仅 %s", remaining.Round(time.Second))
 	}
@@ -170,5 +173,24 @@ func TestPlanningForge_ResearchStageRegistersWebTools(t *testing.T) {
 		if !has(name) {
 			t.Fatalf("调研阶段白名单缺少 %s", name)
 		}
+	}
+	if !research.RequireWebSearch || !research.RequireCodeIntel {
+		t.Fatalf("调研阶段必须开启强制检索闸: webSearch=%v codeIntel=%v", research.RequireWebSearch, research.RequireCodeIntel)
+	}
+	for _, st := range def.Stages {
+		if st.FinalizeTurns <= 0 {
+			t.Fatalf("阶段 %s 必须配置 FinalizeTurns, 否则跑满 maxTurns 会以 tool_use 收尾", st.Name)
+		}
+		if strings.TrimSpace(st.FinalizeInstruction) == "" {
+			t.Fatalf("阶段 %s 必须携带 JSON 收口契约", st.Name)
+		}
+	}
+	// 调研阶段收口只能要调研 JSON: 把 design 的完整文档契约复制给它会让模型在
+	// 尾轮硬写整套设计文档 (2026-12-15 第二轮规划卡在 5min+ 超时的直接诱因)。
+	if strings.Contains(research.FinalizeInstruction, "documents 必须给出 design/") {
+		t.Fatalf("调研阶段收口契约不应索要完整设计文档: %s", research.FinalizeInstruction)
+	}
+	if !strings.Contains(research.FinalizeInstruction, "调研") {
+		t.Fatalf("调研阶段收口契约应明确只要调研 JSON: %s", research.FinalizeInstruction)
 	}
 }

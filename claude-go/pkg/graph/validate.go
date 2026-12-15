@@ -7,6 +7,7 @@ package graph
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -278,6 +279,12 @@ func validateNodeShape(n NodeSpec, vc validateCtx) error {
 		}
 	}
 	if err := validatePlacement(n.Agent.Placement, n.ID); err != nil {
+		return err
+	}
+	if err := validateSessionBinding(n); err != nil {
+		return err
+	}
+	if err := validateCommitSpec(n); err != nil {
 		return err
 	}
 	if n.Expand != nil {
@@ -562,4 +569,129 @@ func groupSinks(g GroupPolicy) []string {
 		}
 	}
 	return sinks
+}
+
+// sessionBindingIDPattern 固定会话 id 的白名单 (镜像 feishu/session_spec.go 的
+// sessionIDPattern —— 内核不能 import 宿主包, 否则循环依赖/依赖倒挂)。
+// 首字符必须是字母或数字 (因此天然禁止前导 `.`), 总长 1..64, 允许字母数字与 `_ . -`。
+var sessionBindingIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// validSessionBindingID 报告固定会话 id 是否合法 (与宿主 ValidSessionID 同一口径)。
+func validSessionBindingID(id string) bool {
+	if !sessionBindingIDPattern.MatchString(id) {
+		return false
+	}
+	if strings.HasPrefix(id, ".") {
+		return false
+	}
+	if strings.ContainsAny(id, `/\`) {
+		return false
+	}
+	return true
+}
+
+// validateSessionBinding 只校验 SessionBinding 的**形状** (design §4):
+// 枚举取值、挂起授权、固定 id 白名单、ephemeral 前缀、上限合法性。
+//
+// 刻意不解释模板名/工具清单/会话存在性 —— 那些是宿主资产与运行时语义,
+// 内核不认识 (与 Placement/Tools 同一分工)。
+func validateSessionBinding(n NodeSpec) error {
+	sb := n.Agent.Session
+	if sb == nil {
+		return nil
+	}
+	// —— 枚举 (空 = 缺省: scope=change, on_missing=fail, wait=fail_fast, decision=none) ——
+	switch sb.Scope {
+	case "", "global", "change", "run":
+	default:
+		return fmt.Errorf("graph: 节点 %q 的 session.scope=%q 未知 (支持 global|change|run, 空 = change)", n.ID, sb.Scope)
+	}
+	switch sb.OnMissing {
+	case "", "fail", "create":
+	default:
+		return fmt.Errorf("graph: 节点 %q 的 session.on_missing=%q 未知 (支持 fail|create)", n.ID, sb.OnMissing)
+	}
+	switch sb.Wait {
+	case "", "fail_fast", "retry_or_fail":
+	default:
+		return fmt.Errorf("graph: 节点 %q 的 session.wait=%q 未知 (支持 fail_fast|retry_or_fail)", n.ID, sb.Wait)
+	}
+	switch sb.Decision {
+	case "", "none", "suspend", "inject":
+	default:
+		return fmt.Errorf("graph: 节点 %q 的 session.decision=%q 未知 (支持 none|suspend|inject)", n.ID, sb.Decision)
+	}
+
+	// —— id / template / ephemeral 至少一个非空 ——
+	hasID := strings.TrimSpace(sb.ID) != ""
+	hasTemplate := strings.TrimSpace(sb.Template) != ""
+	hasEphemeral := strings.TrimSpace(sb.Ephemeral) != ""
+	if !hasID && !hasTemplate && !hasEphemeral {
+		return fmt.Errorf("graph: 节点 %q 的 session 至少需要声明 id / template / ephemeral 之一", n.ID)
+	}
+	if hasID && !validSessionBindingID(sb.ID) {
+		return fmt.Errorf("graph: 节点 %q 的 session.id=%q 非法 (须匹配 ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$, 最长 64 且不得以 . 开头)", n.ID, sb.ID)
+	}
+	if hasEphemeral {
+		if !strings.HasPrefix(sb.Ephemeral, "run:") {
+			return fmt.Errorf("graph: 节点 %q 的 session.ephemeral=%q 非法 (必须以 run: 开头, 如 run:{runId})", n.ID, sb.Ephemeral)
+		}
+		if strings.TrimSpace(strings.TrimPrefix(sb.Ephemeral, "run:")) == "" {
+			return fmt.Errorf("graph: 节点 %q 的 session.ephemeral=%q 缺少展开后的 id (格式 run:{runId})", n.ID, sb.Ephemeral)
+		}
+	}
+
+	// —— 数值上限 ——
+	if sb.MaxWaitSec < 0 {
+		return fmt.Errorf("graph: 节点 %q 的 session.max_wait_sec=%d 不得为负 (0 = 不限/缺省)", n.ID, sb.MaxWaitSec)
+	}
+	if sb.MaxDecisionRounds < 0 {
+		return fmt.Errorf("graph: 节点 %q 的 session.max_decision_rounds=%d 不得为负 (0 = 缺省 5)", n.ID, sb.MaxDecisionRounds)
+	}
+	if sb.MaxBusyRetries < 0 {
+		return fmt.Errorf("graph: 节点 %q 的 session.max_busy_retries=%d 不得为负 (0 = 取 suspend.max_revives)", n.ID, sb.MaxBusyRetries)
+	}
+
+	// —— decision=suspend 与 human 形态互斥 ——
+	// human 节点形态自带挂起且不允许声明 Suspend; 会话决策再挂起会出现两个真源。
+	if sb.Decision == "suspend" && n.Kind == NodeKindHuman {
+		return fmt.Errorf("graph: 节点 %q 是 human, 不得声明 session.decision=suspend (human 形态自带挂起, 两者并存会让挂起语义有两个真源)", n.ID)
+	}
+
+	// —— 需要挂起授权的形状: wait 非 fail_fast 或 decision=suspend ——
+	effectiveWait := sb.Wait
+	if effectiveWait == "" {
+		effectiveWait = "fail_fast"
+	}
+	if effectiveWait != "fail_fast" || sb.Decision == "suspend" {
+		if n.Suspend == nil {
+			return fmt.Errorf("graph: 节点 %q 的 session 声明了 wait=%s/decision=%s, 需要同时声明 NodeSpec.suspend (否则引擎会把挂起归一为 failed)",
+				n.ID, effectiveWait, orDefault(sb.Decision, "none"))
+		}
+	}
+
+	// —— busy 重试上限不得超过挂起唤醒额度 ——
+	// 超过会让引擎先耗尽 MaxRevives, 节点又回到终局 suspended —— busy 耗尽必须由 runner
+	// 判 failed, 所以额度必须由 Validate 期挡住 (见 contract-notes 订正一)。
+	if sb.MaxBusyRetries > 0 {
+		limit := n.Suspend.maxRevives()
+		if sb.MaxBusyRetries > limit {
+			return fmt.Errorf("graph: 节点 %q 的 session.max_busy_retries=%d 超过 suspend.max_revives=%d (max_busy_retries 不得超过有效唤醒额度)",
+				n.ID, sb.MaxBusyRetries, limit)
+		}
+	}
+	return nil
+}
+
+// validateCommitSpec commit 声明的形状校验 (design §11)。只做最小校验:
+// paths 必填与执行语义留在宿主的 CommitExecutor (内核不解释 git), 此处只拦负值。
+func validateCommitSpec(n NodeSpec) error {
+	c := n.Commit
+	if c == nil {
+		return nil
+	}
+	if c.MaxAttempts < 0 {
+		return fmt.Errorf("graph: 节点 %q 的 commit.max_attempts=%d 不得为负 (0 = 取缺省)", n.ID, c.MaxAttempts)
+	}
+	return nil
 }

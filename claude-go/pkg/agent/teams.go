@@ -733,13 +733,16 @@ func (ptm *ProductionTeamManager) submitLearn(teamName string) {
 
 // StageResult 阶段执行结果
 type StageResult struct {
-	Name     string     `json:"name"`
-	Role     string     `json:"role"`
-	Status   TaskStatus `json:"status"`
-	Input    string     `json:"input,omitempty"`
-	Output   string     `json:"output,omitempty"`
-	Error    string     `json:"error,omitempty"`
-	V2TaskID string     `json:"v2TaskId,omitempty"` // 关联的 V2 Task ID
+	Name   string     `json:"name"`
+	Role   string     `json:"role"`
+	Status TaskStatus `json:"status"`
+	Input  string     `json:"input,omitempty"`
+	Output string     `json:"output,omitempty"`
+	// Progress 失败尝试已经积累的中间文本/部分产出 (不进入 Output, 避免被当作完成产出)。
+	// 重试时由 Coordinator/WorkflowExecutor 注入下一轮提示词, 避免研究阶段从头重跑。
+	Progress string `json:"progress,omitempty"`
+	Error    string `json:"error,omitempty"`
+	V2TaskID string `json:"v2TaskId,omitempty"` // 关联的 V2 Task ID
 	// SessionID 本次阶段执行的 transcript 会话 id (空 = runner 不支持落盘)。
 	SessionID string    `json:"sessionId,omitempty"`
 	StartedAt time.Time `json:"startedAt,omitempty"`

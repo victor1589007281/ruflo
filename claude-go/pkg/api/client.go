@@ -237,6 +237,11 @@ type Client struct {
 	// 纪律: 全局强制会令模型无法 end_turn 自然收尾, 只允许在执行回合临时启用。
 	ForceToolChoiceAny bool
 
+	// requestTimeoutHard 标记 WithRequestControls 显式设置了单次尝试硬超时。
+	// 流式路径默认会移除 http.Client.Timeout 的总时长上限 (长回答不能被 5min
+	// 整包掐断), 但显式请求控制必须原样保留这份硬超时。
+	requestTimeoutHard bool
+
 	// FallbackModels 备用模型列表: 主模型不可用时按序尝试。
 	// 触发条件: 模型不支持 (400 invalid model) / 超载 (529) / 配额耗尽 (402/403)。
 	FallbackModels []string
@@ -352,6 +357,7 @@ func (c *Client) WithModel(model string) *Client {
 		PromptDebugRedact:     c.PromptDebugRedact,
 		cbThreshold:           c.cbThreshold,
 		fallbackCooldownMin:   c.fallbackCooldownMin,
+		requestTimeoutHard:    c.requestTimeoutHard,
 		Tag:                   c.Tag + ":" + model,
 		ExtraHeaders:          cloneHeader(c.ExtraHeaders),
 		CachePlan:             c.CachePlan,
@@ -400,6 +406,7 @@ func (c *Client) ConfiguredCloneFull(baseURL, apiKey, model string, fallbackMode
 		PromptDebugRedact:     c.PromptDebugRedact,
 		cbThreshold:           c.cbThreshold,
 		fallbackCooldownMin:   c.fallbackCooldownMin,
+		requestTimeoutHard:    c.requestTimeoutHard,
 		Tag:                   c.Tag,
 		ExtraHeaders:          cloneHeader(c.ExtraHeaders),
 		// 计划跨端点克隆也带过去 (与 WithModel 同理): 备用/plan 端点的缓存
@@ -424,6 +431,24 @@ func (c *Client) ConfiguredCloneFull(baseURL, apiKey, model string, fallbackMode
 		clone.FallbackAPIKey = fallbackAPIKey
 	}
 	return clone
+}
+
+// streamingHTTPClient 返回流式请求使用的 HTTP 客户端。
+//
+// http.Client.Timeout 覆盖整个响应体读取, 默认 5min 会把仍在持续输出的长流
+// (深度推理尾轮 / 完整方案 JSON) 拦腰掐断。流式路径移除这个总时长上限, 改由
+// 调用方 ctx deadline 与 StreamMessage 里的 CallTimeout 兜底; WithRequestControls
+// 显式设的硬超时不在此列, 必须保留。
+func (c *Client) streamingHTTPClient() *http.Client {
+	if c == nil || c.Client == nil {
+		return nil
+	}
+	if c.requestTimeoutHard || c.Client.Timeout <= 0 {
+		return c.Client
+	}
+	clone := *c.Client
+	clone.Timeout = 0
+	return &clone
 }
 
 // NewClient 创建 API 客户端 (内置 429/5xx 重试 + 熔断)
@@ -1512,6 +1537,11 @@ func (c *Client) StreamMessage(
 	errCh := make(chan error, 1)
 
 	go func() {
+		if _, ok := ctx.Deadline(); !ok && c.CallTimeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, c.CallTimeout)
+			defer cancel()
+		}
 		startTS := time.Now()
 		callMeta := llmMetricsFromContext(ctx)
 		var debug *promptDebugCapture
@@ -1685,6 +1715,7 @@ func (c *Client) StreamMessage(
 		// ttftSet 保证只认真正收到内容的第一帧（重试前的空流不覆盖它）。
 		var reqSentAt time.Time
 		ttftSet := false
+		streamHTTP := c.streamingHTTPClient()
 	streamRetryLoop:
 		for attempt := 0; attempt <= maxRetry; attempt++ {
 			if ctx.Err() != nil {
@@ -1709,7 +1740,7 @@ func (c *Client) StreamMessage(
 			c.applyExtraHeaders(httpReq)  // 调用方注入的会话头等 (覆盖默认头)
 
 			reqSentAt = time.Now()
-			resp, err = c.Client.Do(httpReq)
+			resp, err = streamHTTP.Do(httpReq)
 			if err != nil {
 				if attempt < maxRetry {
 					delay := c.retryDelay(attempt, 0, err)

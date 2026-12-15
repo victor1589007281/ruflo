@@ -51,6 +51,16 @@ type NodeInput struct {
 	// 记录与 journal 对齐。故分两个字段: node.ID 是语义名, NodeRef 是归因名。
 	NodeRef string
 
+	// RunID 本次图运行的 RunID (引擎注入)。会话类 runner 用它展开 ephemeral id
+	// (`run:{runId}`) 与写 journal 归因字段。
+	RunID string
+
+	// Emit 引擎注入的 journal 追加闭包: 为**当前正在执行的节点**追加一条事件
+	// (node_id 已按层作用域限定, 如 map 分片 <map>#<i>)。
+	// **nil 安全**: 直接构造 NodeInput 的调用方 (测试/离线执行) 可能不提供它,
+	// runner 调用前必须判 `if in.Emit != nil`。
+	Emit func(typ string, data map[string]any)
+
 	// Revive 本次执行是**挂起后的续跑**时非 nil (见 suspend.go)。
 	// nil = 首次执行。runner 靠它区分"第一次跑"与"上次挂起后又被叫起来" ——
 	// 这个区分跨进程也成立 (Replay 会从 journal 重建它), 否则崩溃重启后
@@ -81,6 +91,32 @@ type Revival struct {
 	Response string
 	// RespondedAt 答复时间 (unix milli, 0 = 无答复)。
 	RespondedAt int64
+	// Pending 上次挂起时持久化的等待元数据 (决策轮次/截止时间等, 见 PendingState)。
+	// 跨运行 resume 时从 journal Replay 的 SuspendState.Pending 带出, 供 runner 判断
+	// MaxDecisionRounds / DeadlineAt; 首次执行或旧 journal 无该数据时为 nil。
+	Pending *PendingState
+}
+
+// PendingWait 节点执行期间向引擎上报的"挂起等待"元数据 (design §6/§8)。
+// session runner 解析出决策请求后返回 Status=suspended + Pending; 引擎据此在
+// node.suspended 上补 human=true/prompt 并写 human.requested, 让 PendingHuman 可见。
+type PendingWait struct {
+	Kind       string `json:"kind"`                  // decision|session_release
+	Prompt     string `json:"prompt,omitempty"`      // 要问人/等待什么
+	Round      int    `json:"round,omitempty"`       // 决策轮次 (跨运行累计)
+	DeadlineAt int64  `json:"deadline_at,omitempty"` // 决策截止时间 (unix milli)
+	RequestID  string `json:"request_id,omitempty"`  // 决策请求标识
+}
+
+// PendingState 落进 journal/Replay 的挂起等待元数据 (字段与 PendingWait 同步)。
+// 必须持久化而不是只写事件 data: 跨运行 resume 时 runner 要从 Replay 读回 Round/
+// DeadlineAt 判断决策是否超轮次/过期 (见 contract-notes 订正二)。
+type PendingState struct {
+	Kind       string `json:"kind"`                  // decision|session_release
+	Prompt     string `json:"prompt,omitempty"`      // 要问人/等待什么
+	Round      int    `json:"round,omitempty"`       // 决策轮次 (跨运行累计)
+	DeadlineAt int64  `json:"deadline_at,omitempty"` // 决策截止时间 (unix milli)
+	RequestID  string `json:"request_id,omitempty"`  // 决策请求标识
 }
 
 // ShardInput map 分片的输入 (design/01 §4.2)。
@@ -122,6 +158,14 @@ type NodeResult struct {
 	// design/01 §4.10)。**0 表示"未回报"而非"没花"** —— 两者必须可区分, 否则
 	// "用量回报尚未实现"会被当成"这次免费", 预算闸形同虚设。
 	Tokens int64
+	// TokensUnknown 本次执行的 token 用量**无法取得** (例如会话 Host.Run 的 Usage
+	// 为 nil)。与 Tokens=0 的"未回报"不同: 这是明确的"未知", BudgetManager 据此
+	// 记 tokens_unknown 而不是把它当作零扣减 (design §14 预算口径)。
+	TokensUnknown bool
+
+	// Pending 节点挂起时上报的等待元数据 (决策请求等, 见 PendingWait)。
+	// Status==suspended 且节点声明了 Suspend 时由引擎写入 node.suspended/human.requested。
+	Pending *PendingWait
 
 	// Shards map 节点各分片结果 (引擎填, runner 不必理); 经 journal 往返以支持 resume。
 	Shards []ShardResult

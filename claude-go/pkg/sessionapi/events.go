@@ -36,8 +36,8 @@ import (
 // 是 error 接口), 这里是**线上协议** —— 字段全部 JSON 原生类型, 加字段向后兼容,
 // 改枚举值不会悄悄破坏下游解析器。
 type Event struct {
-	Seq    int       `json:"seq"`    // run 内单调递增, 断线重连的锚点
-	Kind   string    `json:"kind"`   // delta | thinking | tool_start | tool_done | run_done
+	Seq    int       `json:"seq"`              // run 内单调递增, 断线重连的锚点
+	Kind   string    `json:"kind"`             // delta | thinking | tool_start | tool_done | run_done
 	Text   string    `json:"text,omitempty"`   // delta/thinking 的文本片段
 	Tool   string    `json:"tool,omitempty"`   // tool_start/tool_done 的工具名
 	Input  string    `json:"input,omitempty"`  // tool_start 的输入摘要
@@ -99,24 +99,40 @@ func newEventLog() *eventLog {
 //	      占内存严重得多; 封顶保护的只是"交替刷屏"这种病态序列的条数。
 func (l *eventLog) append(ev Event) {
 	l.mu.Lock()
+	l.appendLocked(ev)
+	l.mu.Unlock()
+	l.broadcast()
+}
+
+// appendLocked 是 append 的内层实现; 调用方必须已持有 l.mu (不负责 broadcast)。
+func (l *eventLog) appendLocked(ev Event) {
 	if n := len(l.events); n > 0 {
 		last := &l.events[n-1]
 		if (ev.Kind == EventDelta || ev.Kind == EventThinking) && ev.Kind == last.Kind {
 			last.Text += ev.Text
 			last.At = ev.At
-			l.mu.Unlock()
-			l.broadcast()
 			return
 		}
 		if (ev.Kind == EventDelta || ev.Kind == EventThinking) && len(l.events) >= maxBufferedDeltaEvents {
 			last.Text += ev.Text // 条数封顶, 内容并入上一条不丢
-			l.mu.Unlock()
-			l.broadcast()
 			return
 		}
 	}
 	ev.Seq = len(l.events) + 1
 	l.events = append(l.events, ev)
+}
+
+// ensureRunDone 幂等地追加终态哨兵事件。图侧执行器与 RunArchive.Record 都可能
+// 触发终态记录, 因此必须保证同一个 run 只出现一条 run_done。
+func (l *eventLog) ensureRunDone(status, errMsg string) {
+	l.mu.Lock()
+	for _, ev := range l.events {
+		if ev.Kind == EventRunDone {
+			l.mu.Unlock()
+			return
+		}
+	}
+	l.appendLocked(Event{Kind: EventRunDone, Status: status, Error: errMsg, At: time.Now()})
 	l.mu.Unlock()
 	l.broadcast()
 }
@@ -158,9 +174,29 @@ func (l *eventLog) snapshot(after int) ([]Event, chan struct{}) {
 // 不用第三方 SSE 库: 协议本身只有两行文本, 引依赖是把"攒批/flush"的正确性
 // 交给一个没人读过的实现。Flusher 不可用时回 500 —— 静默降级成不流式是
 // 这类端点最难查的坑 (连接正常、状态 200、永远没有数据)。
-func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request, sessionID, runID string) {
-	run := s.findRun(sessionID, runID)
-	if run == nil {
+func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request, h Host, sessionID, runID string) {
+	var log *eventLog
+	if run := s.findRun(sessionID, runID); run != nil {
+		log = run.events
+	}
+	if log == nil {
+		// 图侧 LocalExecutor 的 run 不经过 postMessage: 事件与终态哨兵由
+		// Host 侧共享 RunArchive 保存。只在 Server 私有表未命中时回退。
+		if ah, ok := h.(RunArchiveHost); ok {
+			archive := ah.RunArchive()
+			if archived, found := archive.Lookup(sessionID, runID); found {
+				if archivedLog, ok := archive.Events(sessionID, runID); ok && archivedLog != nil {
+					log = archivedLog
+				} else {
+					// 兼容只有 Record(run) 没有流式事件的归档: 合成终态哨兵,
+					// 让订阅方能正常收到 run_done 而不是永久等待。
+					log = newEventLog()
+					log.append(Event{Kind: EventRunDone, Status: string(archived.Status), Error: archived.Error, At: time.Now()})
+				}
+			}
+		}
+	}
+	if log == nil {
 		writeErr(w, http.StatusNotFound, "没有这次运行: "+runID)
 		return
 	}
@@ -198,7 +234,6 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request, session
 	ka := time.NewTicker(15 * time.Second)
 	defer ka.Stop()
 
-	log := run.events
 	for {
 		batch, wait := log.snapshot(after)
 		terminal := false

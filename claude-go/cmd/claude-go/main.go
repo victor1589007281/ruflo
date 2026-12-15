@@ -2143,6 +2143,24 @@ JSON 配置文件示例:
 			}
 			botRef = bot
 
+			// 会话节点接线：把 bot 的 sessionapi Host 适配成 SessionExecutor 注入
+			// agent 图执行器（dev-flow / 会话节点用）。只在 bot 成功创建后注入；
+			// nil/构造失败时明确记录并继续（会话节点会报 session_executor_unavailable，
+			// 而不是静默回退到普通 LLM）。非 bot 模式不受影响。
+			if sm := bot.Sessions(); sm != nil {
+				if host := sm.SessionHost(); host != nil {
+					if exec, execErr := sessionapi.NewLocalExecutor(host); execErr == nil && exec != nil {
+						agent.SetDefaultSessionExecutor(exec)
+					} else {
+						log.Printf("[SessionNode] 初始化 LocalExecutor 失败（会话节点将明确失败）: %v", execErr)
+					}
+				} else {
+					log.Printf("[SessionNode] SessionHost 为空，未注入 SessionExecutor")
+				}
+			} else {
+				log.Printf("[SessionNode] bot.Sessions() 为空，未注入 SessionExecutor")
+			}
+
 			// 配置热加载: providers/models/ai 改了立即生效, 不必重启控制面。
 			// 控制面是 k8s 里长跑的 serve 进程, 重启会打断队列里在跑的任务。
 			//
@@ -5883,6 +5901,7 @@ func (r *cliAgentRunner) Execute(ctx context.Context, userPrompt string) (string
 		RestrictWritesToCwd:  r.restrictWritesToCwd,
 		CitationGate:         r.citationGate,
 		RequireWebSearch:     r.stageDecl.RequireWebSearch,
+		RequireCodeIntel:     r.stageDecl.RequireCodeIntel,
 		FinalResponse:        finalResponse,
 		NormalizeEvidence:    r.normalizeEvidence,
 		Stage:                r.stage, // H3-2 中间态身份; 空 = 身份退化为 Role+Cwd

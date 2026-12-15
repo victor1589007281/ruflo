@@ -47,12 +47,14 @@ import (
 
 // Checkpoint 阶段执行检查点。
 type Checkpoint struct {
-	StageName string    `json:"stageName"`
-	Status    string    `json:"status"` // pending, running, completed, failed
-	Attempt   int       `json:"attempt"`
-	Output    string    `json:"output,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	SavedAt   time.Time `json:"savedAt"`
+	StageName string `json:"stageName"`
+	Status    string `json:"status"` // pending, running, completed, failed
+	Attempt   int    `json:"attempt"`
+	Output    string `json:"output,omitempty"`
+	// Progress 失败尝试留下的部分进展 (供重试/重启后续作, 不会被当成已完成的 Output)。
+	Progress string    `json:"progress,omitempty"`
+	Error    string    `json:"error,omitempty"`
+	SavedAt  time.Time `json:"savedAt"`
 }
 
 // Coordinator 编排协调器。
@@ -526,6 +528,12 @@ func (c *Coordinator) executeStageWithRetry(
 	prevSignature := ""
 	escalated := false
 	stageTimeoutForRun := stageTimeout
+	// 重试续作: 失败尝试/上次进程留下的部分进展注入下一轮 objective，
+	// 避免研究阶段超时或 pod 重启后把已经读过的证据全部重跑一遍。
+	attemptObjective := objective
+	if cp := c.GetCheckpoint(stage.Name); cp != nil && cp.Status == "failed" && strings.TrimSpace(cp.Progress) != "" {
+		attemptObjective = appendStageProgressResume(objective, stage, cp.Error, cp.Progress, "")
+	}
 
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if ctx.Err() != nil {
@@ -556,7 +564,7 @@ func (c *Coordinator) executeStageWithRetry(
 		// 标记外层重试驱动: 内层 WorkflowExecutor.executeStageWithRetry 见此标记
 		// 退化为单次尝试, 消除 Coordinator(maxRetries) × 内层(3+限流) 的嵌套放大
 		// (design/01 §1.2-4)。
-		sr := executor.ExecuteSingleStage(WithOuterRetryDriven(stageCtx), stage, objective, prevResults, team)
+		sr := executor.ExecuteSingleStage(WithOuterRetryDriven(stageCtx), stage, attemptObjective, prevResults, team)
 		stageCancel()
 
 		if sr.Status == TaskCompleted {
@@ -567,7 +575,7 @@ func (c *Coordinator) executeStageWithRetry(
 		// 先落检查点再判分流: 分流的三条出口 (预算/放弃/重试耗尽) 都会直接 return,
 		// 漏掉这一句会让 checkpoint 永远停在上面那句 "running" —— 磁盘上留下的
 		// 最后一条记录说"这个阶段正在跑", 而进程早就走了。
-		c.saveCheckpoint(stage.Name, "failed", attempt, sr.Error)
+		c.saveCheckpointWithProgress(stage.Name, "failed", attempt, sr.Error, sr.Progress)
 
 		// P0-1 run 预算耗尽: 不进重试环。
 		//
@@ -602,6 +610,9 @@ func (c *Coordinator) executeStageWithRetry(
 					stage.Name, stageTimeoutForRun))
 			}
 			prevSignature = sig
+			if strings.TrimSpace(sr.Progress) != "" {
+				attemptObjective = appendStageProgressResume(objective, stage, sr.Error, sr.Progress, sr.SessionID)
+			}
 
 			base := 2 * time.Second
 			errLower := strings.ToLower(sr.Error)
@@ -879,6 +890,20 @@ func (c *Coordinator) GetCheckpoint(stageName string) *Checkpoint {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.checkpoints[stageName]
+}
+
+// saveCheckpointWithProgress 保存失败检查点的同时保留部分进展，供重试/重启续作。
+func (c *Coordinator) saveCheckpointWithProgress(stageName, status string, attempt int, output, progress string) {
+	c.saveCheckpoint(stageName, status, attempt, output)
+	if strings.TrimSpace(progress) == "" {
+		return
+	}
+	c.mu.Lock()
+	if cp, ok := c.checkpoints[stageName]; ok {
+		cp.Progress = truncateResult(progress, 12000)
+		c.persistCheckpoints()
+	}
+	c.mu.Unlock()
 }
 
 // saveCheckpoint 写入/覆盖单个阶段的检查点并立即落盘 (持 c.mu)。

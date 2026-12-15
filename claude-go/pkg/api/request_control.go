@@ -41,6 +41,7 @@ func (c *Client) WithRequestControls(timeout time.Duration, maxAttempts int) *Cl
 	clone.Client = &httpClient
 	if timeout > 0 {
 		clone.Client.Timeout = timeout
+		clone.requestTimeoutHard = true
 	}
 	if maxAttempts > 0 {
 		// RetryCount is the number of *additional* attempts. Its zero value means

@@ -1075,12 +1075,20 @@ type StageDecl struct {
 	// RequireWebSearch 本阶段必须真实调用过 WebSearch/WebFetch 才允许收口。
 	// 由引擎在收口点强制一次（见 engine.Config.RequireWebSearch）。
 	RequireWebSearch bool
+	// RequireCodeIntel 本阶段必须真实调用过 codeintel 工具才允许收口。
+	// 由引擎在收口点强制一次（见 engine.Config.RequireCodeIntel）。
+	RequireCodeIntel bool
+	// FinalizeTurns / FinalizeInstruction 最后 N 轮强制收口及交付契约。
+	// 团队阶段走主循环, 由宿主接进 engine.Config (见 session.go)。
+	FinalizeTurns       int
+	FinalizeInstruction string
 }
 
 // Declares 所有声明均为零值时返回 false。
 func (d StageDecl) Declares() bool {
 	return strings.TrimSpace(d.Model) != "" || len(d.Hooks) > 0 || len(d.Skills) > 0 ||
-		d.MaxTurns > 0 || d.MaxTokens > 0 || d.RequireWebSearch
+		d.MaxTurns > 0 || d.MaxTokens > 0 || d.RequireWebSearch || d.RequireCodeIntel ||
+		d.FinalizeTurns > 0 || strings.TrimSpace(d.FinalizeInstruction) != ""
 }
 
 type stageDeclKey struct{}

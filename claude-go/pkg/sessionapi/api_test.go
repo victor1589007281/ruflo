@@ -3,6 +3,7 @@ package sessionapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +34,7 @@ type fakeHost struct {
 	ranText  map[string]string
 	runErr   error
 	deleteN  int
+	archive  RunArchive
 
 	reserveSeq int
 
@@ -67,6 +69,28 @@ func (h *fakeHost) Ensure(sp Spec) error {
 	h.specs[sp.ID] = sp
 	return nil
 }
+
+func (h *fakeHost) CreateIfAbsent(sp Spec, expectedHash string) error {
+	_, err := h.CreateIfAbsentWithResult(sp, expectedHash)
+	return err
+}
+
+func (h *fakeHost) CreateIfAbsentWithResult(sp Spec, expectedHash string) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if existing, ok := h.specs[sp.ID]; ok {
+		if expectedHash == "" || SpecHash(existing) != expectedHash {
+			return false, fmt.Errorf("%w: session %s mismatch", ErrTemplateMismatch, sp.ID)
+		}
+		return false, nil
+	}
+	h.specs[sp.ID] = sp
+	return true, nil
+}
+
+// RunArchive 让测试中的图侧 LocalExecutor 与 HTTP Server 走和生产 Host 相同的
+// 共享归档路径, 而不是直接访问 Server 私有 runs 表摆拍查询成功。
+func (h *fakeHost) RunArchive() *RunArchive { return &h.archive }
 
 func (h *fakeHost) List() []Spec {
 	h.mu.Lock()
@@ -460,6 +484,165 @@ func TestFailedRunCarriesError(t *testing.T) {
 	}
 	if errText, _ := done["error"].(string); !strings.Contains(errText, "deadline exceeded") {
 		t.Errorf("error 文本应透出, 得到 %v", done["error"])
+	}
+}
+
+func TestLocalExecutorRunSuccessWinsOverContextDone(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout bool
+	}{
+		{name: "cancelled"},
+		{name: "deadline exceeded", timeout: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFakeHost()
+			t.Cleanup(h.release)
+			if err := h.Ensure(Spec{ID: "graph-success"}); err != nil {
+				t.Fatal(err)
+			}
+			exec, err := NewLocalExecutor(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runID, err := exec.Reserve(context.Background(), "graph-success")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx := context.Background()
+			var cancel context.CancelFunc
+			if tc.timeout {
+				ctx, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
+			} else {
+				ctx, cancel = context.WithCancel(ctx)
+			}
+			defer cancel()
+			type runResult struct {
+				reply string
+				err   error
+			}
+			done := make(chan runResult, 1)
+			go func() {
+				reply, runErr := exec.Run(ctx, runID, "graph-success", "保留这条回复", nil)
+				done <- runResult{reply: reply, err: runErr}
+			}()
+
+			// fakeHost 已进入 Run 且正等在 gate 上; 此时取消/超时一定发生在
+			// executor 的入口 ctx 检查之后、Host.Run 成功返回之前。
+			select {
+			case <-h.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("Host.Run 未进入")
+			}
+			if tc.timeout {
+				select {
+				case <-ctx.Done():
+				case <-time.After(2 * time.Second):
+					t.Fatal("等待 context 超时失败")
+				}
+			} else {
+				cancel()
+			}
+			h.release() // Host 忽略已取消 ctx, 仍然确定地成功返回 reply。
+			got := <-done
+			if got.err != nil {
+				t.Fatalf("Host.Run 已成功, 不得再返回 ctx.Err(): %v", got.err)
+			}
+			if got.reply != "回复:保留这条回复" {
+				t.Fatalf("成功 reply 被改写/丢弃: %q", got.reply)
+			}
+			if err := exec.Release(context.Background(), "graph-success", runID); err != nil {
+				t.Fatalf("Release: %v", err)
+			}
+		})
+	}
+}
+
+func TestLocalExecutorRunArchiveHTTPFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		runErr     error
+		cancel     bool
+		wantStatus RunStatus
+		wantReply  string
+		wantError  string
+	}{
+		{name: "completed", wantStatus: RunCompleted, wantReply: "回复:图侧消息"},
+		{name: "failed", runErr: errors.New("graph boom"), wantStatus: RunFailed, wantError: "graph boom"},
+		{name: "cancelled", runErr: context.Canceled, cancel: true, wantStatus: RunCancelled, wantError: "context canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFakeHost()
+			t.Cleanup(h.release)
+			h.runErr = tc.runErr
+			ts, srv := newTestServer(t, h)
+			const sessionID = "graph-archive"
+			if err := h.Ensure(Spec{ID: sessionID}); err != nil {
+				t.Fatal(err)
+			}
+			exec, err := NewLocalExecutor(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runID, err := exec.Reserve(context.Background(), sessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			type runResult struct {
+				reply string
+				err   error
+			}
+			done := make(chan runResult, 1)
+			go func() {
+				reply, runErr := exec.Run(ctx, runID, sessionID, "图侧消息", nil)
+				done <- runResult{reply: reply, err: runErr}
+			}()
+			<-h.entered
+			if tc.cancel {
+				cancel()
+			}
+			h.release()
+			got := <-done
+			if tc.runErr == nil && got.err != nil {
+				t.Fatalf("Run: %v", got.err)
+			}
+			if tc.runErr != nil && !errors.Is(got.err, tc.runErr) {
+				t.Fatalf("Run err = %v, want %v", got.err, tc.runErr)
+			}
+			if err := exec.Release(context.Background(), sessionID, runID); err != nil {
+				t.Fatalf("Release: %v", err)
+			}
+
+			// Server 自己的 HTTP 表必须仍为空; 查询成功只能来自 Host 侧归档,
+			// 这样测试不会把 postMessage 的路径误当成图侧路径。
+			if n := len(srv.runsFor(sessionID)); n != 0 {
+				t.Fatalf("图侧 Run 不应写入 Server HTTP 私有表, 得到 %d 条", n)
+			}
+			code, body := get(t, ts.URL+"/api/sessions/"+sessionID+"/runs/"+runID)
+			if code != http.StatusOK {
+				t.Fatalf("图侧 run 应可经 HTTP 查询, 得到 %d: %v", code, body)
+			}
+			if body["status"] != string(tc.wantStatus) || body["runId"] != runID || body["sessionId"] != sessionID {
+				t.Errorf("run 档案身份/状态不对: %v", body)
+			}
+			if started, _ := body["startedAt"].(string); started == "" {
+				t.Errorf("缺 startedAt: %v", body)
+			}
+			if ended, _ := body["endedAt"].(string); ended == "" {
+				t.Errorf("终态缺 endedAt: %v", body)
+			}
+			if tc.wantReply != "" && body["reply"] != tc.wantReply {
+				t.Errorf("reply = %v, want %q", body["reply"], tc.wantReply)
+			}
+			if tc.wantError != "" {
+				if msg, _ := body["error"].(string); !strings.Contains(msg, tc.wantError) {
+					t.Errorf("error = %q, want contains %q", msg, tc.wantError)
+				}
+			}
+		})
 	}
 }
 
