@@ -106,6 +106,11 @@ spec:
             # 经验库共享存储：一条经验一个 key，rollout 不再清零、多副本合并。
             - { name: CLAUDE_GO_EXPERIENCE_STORE, value: "agentdb" }
             - { name: CLAUDE_GO_EXPERIENCE_BUCKET, value: "claude-go-experience" }
+            # 共享经验库 memd：宿主 agentDB canary 经 edge-gw 暴给集群；
+            # auto = 优先 memd，不可达/失败时自动降级到本地记忆（不阻塞启动）。
+            - { name: CLAUDE_GO_MEMORY_BACKEND, value: "auto" }
+            - { name: MEMD_URL, value: "http://edge-gw.agents.svc.cluster.local:18090/memd" }
+            - { name: MEMD_OWNER_ID, value: "victor" }
           ports: [{ containerPort: 18080 }]
           readinessProbe:
             httpGet: { path: /api/health, port: 18080 }
@@ -332,6 +337,11 @@ spec:
             # 经验库共享存储：worker 状态卷按 pod 名隔离，只有共享库能跨 rollout 累积。
             - { name: CLAUDE_GO_EXPERIENCE_STORE, value: "agentdb" }
             - { name: CLAUDE_GO_EXPERIENCE_BUCKET, value: "claude-go-experience" }
+            # 共享经验库 memd：宿主 agentDB canary 经 edge-gw 暴给集群；
+            # auto = 优先 memd，不可达/失败时自动降级到本地记忆（不阻塞启动）。
+            - { name: CLAUDE_GO_MEMORY_BACKEND, value: "auto" }
+            - { name: MEMD_URL, value: "http://edge-gw.agents.svc.cluster.local:18090/memd" }
+            - { name: MEMD_OWNER_ID, value: "victor" }
           volumeMounts:
             - { name: config, mountPath: /etc/claude-go }
             - { name: state, mountPath: /data, subPathExpr: "$(POD_NAME)" }

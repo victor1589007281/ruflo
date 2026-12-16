@@ -25,6 +25,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/engine/internal_hook"
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
 	"github.com/anthropic/claude-go/pkg/hooks"
+	"github.com/anthropic/claude-go/pkg/memclient"
 	"github.com/anthropic/claude-go/pkg/memory"
 	"github.com/anthropic/claude-go/pkg/permissions"
 	"github.com/anthropic/claude-go/pkg/prompt"
@@ -155,6 +156,7 @@ type SessionManager struct {
 	skillReg        *skills.Registry
 	dreamer         *dreaming.Dreamer
 	memoryStore     *memory.TieredStore
+	memRemote       *memclient.Client // memd 共享经验库客户端 (nil = 纯本地)
 	hookConfigs     []types.HookConfig
 	taskStore       *builtin.TaskStore           // 共享 V2 Task 存储 (Teams + LLM 工具共用)
 	evolution       *agent.EvolutionEngine       // 进化引擎 (注入 agent runner hooks)
@@ -246,6 +248,11 @@ func WithStateStore(ss statestore.StateStore) SessionManagerOption {
 // 未注入 (nil) = 池里不收 hook 资产, 与改造前逐字节一致。
 func WithAssetSet(s *asset.Set) SessionManagerOption {
 	return func(sm *SessionManager) { sm.assetSet.Store(s) }
+}
+
+// WithMemClient 注入 memd 客户端：memory_search/read 优先共享库，失败按 backend 语义回退本地。
+func WithMemClient(c *memclient.Client) SessionManagerOption {
+	return func(sm *SessionManager) { sm.memRemote = c }
 }
 
 // SetAssetSet 在运行期换掉资产索引 (agent 资产被创建/删除之后, 见 Bot.DashboardReloadAssets)。
@@ -692,7 +699,7 @@ func (sm *SessionManager) newProfileRegistry(profile builtin.ToolProfile, opts r
 	//
 	// 在 profile 工具之后、治理之前注册: 与 builtin 基础工具同级, 于是 DisabledTools
 	// / AllowedTools 治理集对它们同样生效 (受限档位可以按需关掉)。
-	builtin.RegisterMemoryTools(reg, sm.memoryStore)
+	builtin.RegisterMemoryToolsWithRemote(reg, sm.memoryStore, sm.memRemote)
 
 	if opts.includeFeishuTools && opts.chatID != "" && sm.mediaSendFn != nil {
 		reg.Register(NewFeishuSendFileTool(opts.chatID, sm.mediaSendFn))

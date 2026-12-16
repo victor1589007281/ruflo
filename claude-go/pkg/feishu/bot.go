@@ -34,12 +34,14 @@ import (
 	"github.com/anthropic/claude-go/pkg/dreaming"
 	"github.com/anthropic/claude-go/pkg/dynmcp"
 	"github.com/anthropic/claude-go/pkg/edg"
+	"github.com/anthropic/claude-go/pkg/engine/internal_hook"
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
 	"github.com/anthropic/claude-go/pkg/hotreload"
 	"github.com/anthropic/claude-go/pkg/httpauth"
 	"github.com/anthropic/claude-go/pkg/llmgw"
 	"github.com/anthropic/claude-go/pkg/logging"
 	"github.com/anthropic/claude-go/pkg/mcp"
+	"github.com/anthropic/claude-go/pkg/memclient"
 	"github.com/anthropic/claude-go/pkg/memory"
 	"github.com/anthropic/claude-go/pkg/metrics"
 	"github.com/anthropic/claude-go/pkg/observability"
@@ -480,6 +482,16 @@ func NewBot(config *BotConfig) (*Bot, error) {
 	// 4b. V3 Anti-Amnesia: L2 结构化记忆
 	bot.factStore = memory.NewFactStore(bot.layout.Memory)
 
+	// 4c. memd 共享经验库 (CLAUDE_GO_MEMORY_BACKEND=memd/auto + MEMD_URL)。
+	// auto 模式在 memd 不可达时由 memclient 回退本地记忆，启动期不探测网络。
+	// serve / worker 真执行体都经 NewBot 装配，因此在这里统一接线 memory_search/read 与 cue。
+	memRemote := memclient.NewFromEnv(os.Getenv)
+	if memRemote != nil {
+		internal_hook.SetDefaultMemCue(memRemote, config.Cwd)
+		log.Printf("[memory] memd 后端已接入 (surface=feishu/serve backend=%s url=%s owner=%q): memory_search/read 优先共享库, 失败回退本地; cue 首轮注入",
+			memRemote.Backend, memRemote.BaseURL, memRemote.OwnerID)
+	}
+
 	// 5. 解析 Hook 配置
 	hookConfigs := bot.parseHookConfigs(config)
 
@@ -534,7 +546,8 @@ func NewBot(config *BotConfig) (*Bot, error) {
 		// 资产索引与 agent 查表**同一份实例** (上面 SetAgentCatalog 装入的那份):
 		// 池装配要枚举 hook 资产, 两份索引会让"agent 查得到、池里没有它"成为一条
 		// 只在一个方向上现形的差异。
-		WithAssetSet(assetSet))
+		WithAssetSet(assetSet),
+		WithMemClient(memRemote))
 	bot.sessions.SetMediaSendFn(bot.SendMediaToChat)
 
 	// 9. 创建 Agent Pool (动态扩缩, 参考 ruflo v3)
