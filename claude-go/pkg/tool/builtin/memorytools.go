@@ -1,4 +1,4 @@
-// memorytools.go —— 记忆的按需取回两件: memory_search / memory_read。
+// memorytools.go —— 记忆按需取回与使用反馈: memory_search / memory_read / memory_feedback。
 //
 // 与「把整段记忆塞进系统提示」相比, 这两件把记忆从**推送**改成**拉取**:
 //
@@ -10,8 +10,12 @@
 //
 // 两个工具的分工刻意划清:
 //
-//	memory_search  换关键词**重查**, 返回索引 (id + 标题 + 预览), 不返回正文;
-//	memory_read    按 id 取**正文**, 有未截断快照时取快照。
+//	memory_search    换关键词**重查**, 返回索引 (id + 标题 + 预览), 不返回正文;
+//	memory_read      按 id 取**正文**, 有未截断快照时取快照;
+//	memory_feedback  回传 used / wrong / stale, 维护使用计数、过期与排序。
+//
+// memory_read 成功读取远端记忆后会自动回传一次 used(可用
+// CLAUDE_GO_MEMORY_FEEDBACK=off 关闭); memory_feedback 用于显式纠错/确认。
 //
 // 为什么不合成一个带 `full bool` 的工具: 两者的代价相差一个数量级 (一次检索 vs
 // 一次读盘), 合成一个会让"只是看一眼有哪些记忆"这种廉价动作与"把 4K 正文拖进
@@ -23,8 +27,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/anthropic/claude-go/pkg/logging"
 	"github.com/anthropic/claude-go/pkg/memclient"
 	"github.com/anthropic/claude-go/pkg/memory"
 	"github.com/anthropic/claude-go/pkg/textutil"
@@ -61,6 +69,26 @@ func MemoryIndexModeEnabled(getenv func(string) string) bool {
 
 // noEnv 是 getenv 的缺省实现: 宿主没注入读环境变量的能力时一律当"未设置"。
 func noEnv(string) string { return "" }
+
+// MemoryFeedbackGetenv 控制 memory_read 成功后的自动 used 回传。
+//
+// 缺省开启(远端 memd 可用时); "0"/"false"/"off"/"no" 关闭显式自动回传,
+// 仍保留 memory_feedback 供模型主动纠错/确认。
+const MemoryFeedbackGetenv = "CLAUDE_GO_MEMORY_FEEDBACK"
+
+// MemoryFeedbackEnabled 返回是否在 memory_read 命中远端记忆后自动回传 used。
+func MemoryFeedbackEnabled(getenv func(string) string) bool {
+	if getenv == nil {
+		getenv = noEnv
+	}
+	v := strings.ToLower(strings.TrimSpace(getenv(MemoryFeedbackGetenv)))
+	switch v {
+	case "0", "false", "off", "no":
+		return false
+	default:
+		return true
+	}
+}
 
 // ---------------------------------------------------------------------------
 // memory_search
@@ -298,6 +326,8 @@ type MemoryReadTool struct {
 	store *memory.TieredStore
 	// remote 为 nil = 纯本地。非 nil 时本地未命中再查 memd (design §10.2)。
 	remote *memclient.Client
+	// autoFeedback 为真时, 远端读取成功自动回传 used(见 MemoryFeedbackGetenv)。
+	autoFeedback bool
 }
 
 // NewMemoryReadTool 构造读取工具。
@@ -307,7 +337,7 @@ func NewMemoryReadTool(store *memory.TieredStore) *MemoryReadTool {
 
 // NewMemoryReadToolWithRemote 构造带 memd 后端的读取工具。
 func NewMemoryReadToolWithRemote(store *memory.TieredStore, remote *memclient.Client) *MemoryReadTool {
-	return &MemoryReadTool{store: store, remote: remote}
+	return &MemoryReadTool{store: store, remote: remote, autoFeedback: MemoryFeedbackEnabled(os.Getenv)}
 }
 
 // Name 返回工具名 memory_read。
@@ -389,6 +419,11 @@ func (t *MemoryReadTool) Call(ctx context.Context, input json.RawMessage, _ *too
 	// 本地未命中再查共享库 (memd)。失败等价于"没取到"，仍按正常结局表述。
 	if t.remote != nil {
 		if resp, err := t.remote.Read(ctx, id, memoryReadMaxRunes); err == nil && resp != nil {
+			// 读正文是最明确的使用信号: 只上报 best-effort, 失败不影响工具结果。
+			// 走有界异步队列, 不阻塞 memory_read 关键路径, 也不受远端 RTT 影响。
+			if t.autoFeedback {
+				enqueueMemoryFeedback(t.remote, id)
+			}
 			return &tool.ToolResult{Content: formatRemoteRead(resp)}, nil
 		}
 	}
@@ -397,6 +432,47 @@ func (t *MemoryReadTool) Call(ctx context.Context, input json.RawMessage, _ *too
 	// 结局而不是故障。如实说, 并给出下一步 —— 别让模型以为是自己记错了 id
 	// 而反复重试同一个。
 	return errOnly("没有 id 为 %q 的记忆 (可能已被衰减淘汰)。用 memory_search 重新检索。", id), nil
+}
+
+// memory_read 自动 used 反馈的异步队列参数。
+const (
+	memoryFeedbackTimeout   = 1500 * time.Millisecond
+	memoryFeedbackQueueSize = 128
+)
+
+type memoryFeedbackJob struct {
+	client *memclient.Client
+	id     string
+}
+
+var (
+	memoryFeedbackOnce  sync.Once
+	memoryFeedbackQueue chan memoryFeedbackJob
+)
+
+// enqueueMemoryFeedback 把自动 used 回传投递到有界队列，投递本身不阻塞调用方。
+// 队列满或远端失败只记 debug 日志丢弃（反馈是 best-effort 旁路能力）。
+func enqueueMemoryFeedback(client *memclient.Client, id string) {
+	if client == nil || strings.TrimSpace(id) == "" {
+		return
+	}
+	memoryFeedbackOnce.Do(func() {
+		memoryFeedbackQueue = make(chan memoryFeedbackJob, memoryFeedbackQueueSize)
+		go func() {
+			for job := range memoryFeedbackQueue {
+				fbCtx, cancel := context.WithTimeout(context.Background(), memoryFeedbackTimeout)
+				if err := job.client.FeedbackWithSource(fbCtx, job.id, "used", "claude-go:memory_read"); err != nil {
+					logging.For("tool").Debug("memory_read 自动 used 反馈失败", "id", job.id, "err", err)
+				}
+				cancel()
+			}
+		}()
+	})
+	select {
+	case memoryFeedbackQueue <- memoryFeedbackJob{client: client, id: id}:
+	default:
+		logging.For("tool").Debug("memory_read 自动 used 反馈队列已满，丢弃", "id", id)
+	}
 }
 
 // formatRemoteRead 把 memd 的正文响应渲染成"正文 + 治理元信息"。
@@ -455,15 +531,94 @@ func compactJSON(raw json.RawMessage) string {
 	return s
 }
 
+// ---------------------------------------------------------------------------
+// memory_feedback
+// ---------------------------------------------------------------------------
+
+// MemoryFeedbackTool 回传一条共享记忆的使用信号: used / wrong / stale。
+//
+// memory_read 已自动上报 used; 这个工具补的是"模型/用户能明确判断记错了或
+// 过期了"的写路径。和搜索/读取一样, 失败只表述为工具结果, 不中断任务。
+type MemoryFeedbackTool struct {
+	remote *memclient.Client
+}
+
+// NewMemoryFeedbackTool 构造反馈工具 (remote 为 nil 时调用会如实报不可用)。
+func NewMemoryFeedbackTool(remote *memclient.Client) *MemoryFeedbackTool {
+	return &MemoryFeedbackTool{remote: remote}
+}
+
+// Name 返回工具名 memory_feedback。
+func (t *MemoryFeedbackTool) Name() string { return "memory_feedback" }
+
+// Description 返回给模型看的说明: used / wrong / stale 的语义与使用时机。
+func (t *MemoryFeedbackTool) Description() string {
+	return "Report usage feedback for a shared-memory id: used (the memory was helpful), wrong (factually incorrect), or stale (outdated/obsolete). Reading a memory already records used automatically; call this explicitly when the user confirms a memory is wrong/stale or when a read memory clearly helped."
+}
+
+// InputSchema 返回输入 schema: id 必填, signal 必填且只能是 used|wrong|stale。
+func (t *MemoryFeedbackTool) InputSchema() json.RawMessage {
+	return json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"id": {"type": "string", "description": "Memory id, e.g. \"mem_0123abcd\"."},
+			"signal": {"type": "string", "enum": ["used", "wrong", "stale"], "description": "Feedback signal."}
+		},
+		"required": ["id", "signal"]
+	}`)
+}
+
+// IsReadOnly 恒为 false: 反馈会更新使用计数/过期标记。
+func (t *MemoryFeedbackTool) IsReadOnly(_ json.RawMessage) bool { return false }
+
+// IsConcurrencySafe 恒为 false: 反馈是写操作, 不并行调度。
+func (t *MemoryFeedbackTool) IsConcurrencySafe(_ json.RawMessage) bool { return false }
+
+// CheckPermissions 返回 nil: 不做工具级权限判定。
+func (t *MemoryFeedbackTool) CheckPermissions(_ json.RawMessage, _ *tool.ToolContext) *types.PermissionResult {
+	return nil
+}
+
+// Call 把 id + signal 上报到 memd /v1/mem/feedback。
+func (t *MemoryFeedbackTool) Call(ctx context.Context, input json.RawMessage, _ *tool.ToolContext) (*tool.ToolResult, error) {
+	var in struct {
+		ID     string `json:"id"`
+		Signal string `json:"signal"`
+	}
+	if err := json.Unmarshal(input, &in); err != nil {
+		return errOnly("memory_feedback 输入解析失败: %v", err), nil
+	}
+	id := strings.TrimSpace(in.ID)
+	signal := strings.ToLower(strings.TrimSpace(in.Signal))
+	if id == "" {
+		return errOnly("memory_feedback 需要 id。"), nil
+	}
+	switch signal {
+	case "used", "wrong", "stale":
+	default:
+		return errOnly("memory_feedback 的 signal 必须是 used / wrong / stale，收到 %q。", in.Signal), nil
+	}
+	if t.remote == nil {
+		return errOnly("memory_feedback 不可用: 本会话未接入共享经验库 (memd)。"), nil
+	}
+	if err := t.remote.FeedbackWithSource(ctx, id, signal, "claude-go:memory_feedback"); err != nil {
+		return errOnly("memory_feedback 上报失败（id=%s signal=%s）：%v", id, signal, err), nil
+	}
+	return &tool.ToolResult{Content: fmt.Sprintf("已记录记忆反馈：id=%s signal=%s", id, signal)}, nil
+}
+
 // RegisterMemoryTools 注册记忆两件套 (store 为 nil 时也注册 —— 见各自的 Call)。
 func RegisterMemoryTools(reg *tool.Registry, store *memory.TieredStore) {
 	reg.Register(NewMemorySearchTool(store))
 	reg.Register(NewMemoryReadTool(store))
 }
 
-// RegisterMemoryToolsWithRemote 注册"本地 store + memd 远端"的记忆两件套。
-// remote 为 nil 时与 RegisterMemoryTools 完全等价（本地路径逐字节一致）。
+// RegisterMemoryToolsWithRemote 注册"本地 store + memd 远端"的搜索/读取/反馈。
+// remote 为 nil 时只注册搜索/读取（与 RegisterMemoryTools 等价，本地路径无反馈）。
 func RegisterMemoryToolsWithRemote(reg *tool.Registry, store *memory.TieredStore, remote *memclient.Client) {
 	reg.Register(NewMemorySearchToolWithRemote(store, remote))
 	reg.Register(NewMemoryReadToolWithRemote(store, remote))
+	if remote != nil {
+		reg.Register(NewMemoryFeedbackTool(remote))
+	}
 }

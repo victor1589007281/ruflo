@@ -15,6 +15,7 @@ package memclient_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -111,6 +112,83 @@ func TestCue命中注入_只追加_同run只调一次(t *testing.T) {
 	}
 	if res2 == nil || res2.SystemPrompt[len(res2.SystemPrompt)-1] != block {
 		t.Fatalf("第二个 turn 的 cue 块应逐字节复用")
+	}
+}
+
+func TestCue命中后上报注入且每run一次_只报实际渲染条目(t *testing.T) {
+	type injBody struct {
+		IDs    []string `json:"ids"`
+		Source string   `json:"source"`
+	}
+	reported := make(chan injBody, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/mem/cue":
+			items := make([]memclient.IndexItem, 0, 8)
+			for i := 0; i < 8; i++ {
+				items = append(items, memclient.IndexItem{
+					ID:      fmt.Sprintf("mem_%d", i),
+					Preview: strings.Repeat("共享经验条目内容", 20),
+					Kind:    "fact",
+					Trust:   "verified",
+					Scope:   []memclient.ScopeRef{{Kind: "system", ID: "LogDB"}},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(memclient.CueResponse{Items: items, Coverage: "covered"})
+		case "/v1/mem/injection":
+			var body injBody
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode injection: %v", err)
+			}
+			reported <- body
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	h := internal_hook.NewMemoryInjectHook(memory.NewTieredStore(), nil)
+	h.SetMemCue(&memclient.Client{BaseURL: srv.URL, Backend: memclient.BackendMemd, Timeout: time.Second})
+	h.SetCueCwd("/repo/logdb")
+
+	ctx := userCtx("LogDB WAL 重放")
+	res, err := h.Execute(ctx)
+	if err != nil || res == nil {
+		t.Fatalf("Execute: res=%v err=%v", res, err)
+	}
+	block := res.SystemPrompt[len(res.SystemPrompt)-1]
+	select {
+	case got := <-reported:
+		if got.Source != "claude-go" {
+			t.Fatalf("injection source = %q, want claude-go", got.Source)
+		}
+		if len(got.IDs) == 0 || len(got.IDs) >= 8 {
+			t.Fatalf("应只上报预算内实际渲染的条目, got %d ids: %v", len(got.IDs), got.IDs)
+		}
+		for _, id := range got.IDs {
+			if !strings.Contains(block, id) {
+				t.Fatalf("上报了未渲染的 id %q", id)
+			}
+		}
+		for i := 0; i < 8; i++ {
+			id := fmt.Sprintf("mem_%d", i)
+			if strings.Contains(block, id) && !strings.Contains(strings.Join(got.IDs, ","), id) {
+				t.Fatalf("渲染了 id %q 但未上报: %v", id, got.IDs)
+			}
+		}
+	case <-time.After(time.Second):
+		t.Fatal("未收到 injection 上报")
+	}
+
+	// 第二个 turn 复用同一块，不应再次上报。
+	if _, err := h.Execute(ctx); err != nil {
+		t.Fatalf("第二次 Execute: %v", err)
+	}
+	select {
+	case extra := <-reported:
+		t.Fatalf("同一 run 不应重复上报注入: %+v", extra)
+	case <-time.After(150 * time.Millisecond):
 	}
 }
 
@@ -242,17 +320,37 @@ func TestMemorySearch_memd成功优先且带trust与scope(t *testing.T) {
 }
 
 func TestMemoryRead_本地未命中回退memd(t *testing.T) {
+	feedbackCh := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/mem/read" || r.URL.Query().Get("id") != "mem_1" {
-			t.Errorf("read 请求 = %s?id=%s", r.URL.Path, r.URL.Query().Get("id"))
+		switch r.URL.Path {
+		case "/v1/mem/read":
+			if r.URL.Query().Get("id") != "mem_1" {
+				t.Errorf("read id = %s", r.URL.Query().Get("id"))
+			}
+			_ = json.NewEncoder(w).Encode(memclient.ReadResponse{
+				ID: "mem_1", Content: "FULL BODY FROM MEMD",
+				Trust:      "verified",
+				Scope:      []memclient.ScopeRef{{Kind: "repo", ID: "LogDBStorage"}},
+				Provenance: json.RawMessage(`{"source":"session","actor":"claude-go"}`),
+				Anchors:    json.RawMessage(`[{"repo":"LogDBStorage","path":"storage/wal.go"}]`),
+			})
+		case "/v1/mem/feedback":
+			var body struct {
+				ID     string `json:"id"`
+				Signal string `json:"signal"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.ID != "mem_1" {
+				t.Errorf("feedback id = %q", body.ID)
+			}
+			select {
+			case feedbackCh <- body.Signal:
+			default:
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			t.Errorf("unexpected request = %s", r.URL.Path)
 		}
-		_ = json.NewEncoder(w).Encode(memclient.ReadResponse{
-			ID: "mem_1", Content: "FULL BODY FROM MEMD",
-			Trust:      "verified",
-			Scope:      []memclient.ScopeRef{{Kind: "repo", ID: "LogDBStorage"}},
-			Provenance: json.RawMessage(`{"source":"session","actor":"claude-go"}`),
-			Anchors:    json.RawMessage(`[{"repo":"LogDBStorage","path":"storage/wal.go"}]`),
-		})
 	}))
 	defer srv.Close()
 
@@ -269,6 +367,42 @@ func TestMemoryRead_本地未命中回退memd(t *testing.T) {
 	} {
 		if !strings.Contains(res.Content, want) {
 			t.Fatalf("memd read 结果缺少 %q:\n%s", want, res.Content)
+		}
+	}
+	select {
+	case sig := <-feedbackCh:
+		if sig != "used" {
+			t.Fatalf("远端 read 成功应自动回传 used, got %q", sig)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("超时未收到远端 read 成功后的自动 used 回传")
+	}
+}
+
+func TestMemoryFeedback_上报三种信号(t *testing.T) {
+	var gotID, gotSignal string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/mem/feedback" {
+			t.Errorf("unexpected request = %s", r.URL.Path)
+		}
+		var body struct {
+			ID     string `json:"id"`
+			Signal string `json:"signal"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotID, gotSignal = body.ID, body.Signal
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	tl := builtin.NewMemoryFeedbackTool(&memclient.Client{BaseURL: srv.URL, Backend: memclient.BackendMemd})
+	for _, sig := range []string{"used", "wrong", "stale"} {
+		res, err := tl.Call(context.Background(), json.RawMessage(`{"id":"mem_9","signal":"`+sig+`"}`), &tool.ToolContext{})
+		if err != nil {
+			t.Fatalf("Call(%s): %v", sig, err)
+		}
+		if gotID != "mem_9" || gotSignal != sig {
+			t.Fatalf("feedback 请求 = id=%q signal=%q, want mem_9/%s (out=%s)", gotID, gotSignal, sig, res.Content)
 		}
 	}
 }

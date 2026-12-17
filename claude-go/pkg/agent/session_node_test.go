@@ -740,6 +740,7 @@ func TestSessionNode_ClassifyRunErrorPrioritizesTerminalError(t *testing.T) {
 		{name: "显式终态优先于网络子串", ctx: deadlineCtx, err: errors.New("run failed: tool reported connection refused"), want: "failed"},
 		{name: "validation 终态优先于 timeout 子串", ctx: deadlineCtx, err: errors.New("validation failed: timeout is invalid"), want: "failed"},
 		{name: "直接 canceled 错误", ctx: deadlineCtx, err: context.Canceled, want: "cancelled"},
+		{name: "webapp 显式终态取消", ctx: deadlineCtx, err: fmt.Errorf("%w: turn_id=t1", sessionapi.ErrRunCancelled), want: "cancelled"},
 		{name: "直接 deadline 错误", ctx: cancelledCtx, err: context.DeadlineExceeded, want: "ambiguous"},
 		{name: "传输错误仍是 ambiguous", ctx: cancelledCtx, err: errors.New("connection reset by peer"), want: "ambiguous"},
 		{name: "普通终态错误", ctx: context.Background(), err: errors.New("hook denied completion"), want: "failed"},
@@ -990,5 +991,63 @@ func TestSessionNode_AmbiguousRegistryOverflowFailsClosed(t *testing.T) {
 	cleanup()
 	if ambiguousRegistryBlocked() {
 		t.Fatal("清理后 overflow 标记应解除")
+	}
+}
+
+func TestSessionNode_WithExecutorSharesLockAndState(t *testing.T) {
+	f := newFakeSessionExecutor()
+	r, err := NewSessionNodeRunner(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2 := newFakeSessionExecutor()
+	view := r.withExecutor(f2)
+	if view.exec != f2 || r.exec != f {
+		t.Fatal("withExecutor 应只替换 exec 字段")
+	}
+	if view.mu != r.mu {
+		t.Fatal("withExecutor 派生视图必须与原 runner 共享同一把锁")
+	}
+	const graphRunID = "run-with-executor-shared-state"
+	t.Cleanup(func() { r.ClearAmbiguous(graphRunID) })
+	view.markAmbiguous(graphRunID, sessionAmbiguousKey(graphRunID, "verify"), "ambiguous", "sid", "rid", "verify", 1)
+	r.mu.Lock()
+	_, ok := r.ambiguous[sessionAmbiguousKey(graphRunID, "verify")]
+	r.mu.Unlock()
+	if !ok {
+		t.Fatal("派生视图写入的 ambiguous 状态应落在原 runner 共享的 map 中")
+	}
+}
+
+type turnKeyFakeExecutor struct {
+	*fakeSessionExecutor
+	mu   sync.Mutex
+	keys []string
+}
+
+func (f *turnKeyFakeExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id, text string, obs sessionapi.RunObserver) (string, error) {
+	f.mu.Lock()
+	f.keys = append(f.keys, turnKey)
+	f.mu.Unlock()
+	return f.fakeSessionExecutor.Run(ctx, runID, id, text, obs)
+}
+
+func TestSessionNode_PassesStableTurnKeyToTurnKeyedExecutor(t *testing.T) {
+	const sid = "turnkey-stable"
+	f := &turnKeyFakeExecutor{fakeSessionExecutor: newFakeSessionExecutor()}
+	f.specs[sid] = sessionapi.Spec{ID: sid}
+	r, err := NewSessionNodeRunner(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := sessionTestNode(&graph.SessionBinding{ID: sid}, nil)
+	res := r.RunNode(context.Background(), node, sessionTestInput("graph-run-stable", nil))
+	if res.Status != graph.NodeStatusCompleted {
+		t.Fatalf("RunNode failed: %+v", res)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.keys) != 1 || f.keys[0] != "graph-run-stable:verify:1" {
+		t.Fatalf("turnKey = %v, want [graph-run-stable:verify:1]", f.keys)
 	}
 }

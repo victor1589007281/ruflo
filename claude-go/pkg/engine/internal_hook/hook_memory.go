@@ -131,6 +131,10 @@ type MemoryInjectHook struct {
 	cueCoverage string
 	// cueInjected 记录本 run 已注入的 id, 只用于同一 run 的重试/重渲染去重。
 	cueInjected map[string]struct{}
+	// cueRenderedIDs 是最近一次渲染实际写入提示词块的 memd 条目 id。
+	cueRenderedIDs []string
+	// cueReported 标记本 run 是否已向 memd 上报注入事件，确保每个 run 只报一次。
+	cueReported bool
 }
 
 // MemoryMetricsRecorder 是记忆检索遥测的最小落点接口。
@@ -211,6 +215,8 @@ func (h *MemoryInjectHook) ResetRun(runKey string) {
 	h.cueItems = nil
 	h.cueCoverage = ""
 	h.cueInjected = nil
+	h.cueRenderedIDs = nil
+	h.cueReported = false
 }
 
 // Execute 检索 L1/L2 记忆并追加到 system prompt。
@@ -233,6 +239,16 @@ func (h *MemoryInjectHook) Execute(ctx *HookContext) (*HookResult, error) {
 	}
 	if h.cachedIn == "" {
 		return nil, nil
+	}
+
+	// 只有真正有 cue 条目被写入提示词块时才上报注入；每个 run 只报一次，
+	// 避免后续 turn 复用同一块被重复计数。上报异步执行，不阻塞首 token。
+	if !h.cueReported && len(h.cueRenderedIDs) > 0 && h.memCue != nil {
+		h.cueReported = true
+		ids := append([]string(nil), h.cueRenderedIDs...)
+		go func() {
+			_ = h.memCue.ReportInjection(context.Background(), ids)
+		}()
 	}
 
 	// 追加到末尾而不是插进中间: 末尾块的变动不影响它前面的前缀。
@@ -364,7 +380,9 @@ func (h *MemoryInjectHook) render() string {
 	}
 	// memd cue 块与本地块独立：本地没命中时 cue 仍可注入；cue 没命中时不产生空块。
 	// 固定追加在最后，保证同一 run 内此前的前缀逐字节不变。
-	memPrompt += renderCueBlock(h.cueItems)
+	cueBlock, cueIDs := renderCueBlock(h.cueItems)
+	memPrompt += cueBlock
+	h.cueRenderedIDs = cueIDs
 
 	// 注入字符数记在**渲染之后** —— 形态切换才在账本上可见 (索引比正文短一个量级,
 	// 这正是要量的东西)。命中数不在这里记, 见 recordRetrieval 的分工说明。
@@ -387,9 +405,9 @@ func (h *MemoryInjectHook) render() string {
 //   - 无命中返回空串（**不注入空块**）;
 //   - stale 条目标注 stale，但仍在块内（设计 §8.5: stale 降权不删除）;
 //   - 只做追加，绝不改写系统提示或历史消息。
-func renderCueBlock(items []memclient.IndexItem) string {
+func renderCueBlock(items []memclient.IndexItem) (string, []string) {
 	if len(items) == 0 {
-		return ""
+		return "", nil
 	}
 
 	scopeAttr := cueScopeAttr(items)
@@ -398,13 +416,13 @@ func renderCueBlock(items []memclient.IndexItem) string {
 
 	budget := cueBlockMaxChars - runeLen(header) - runeLen(footer)
 	if budget <= 0 {
-		return ""
+		return "", nil
 	}
 
 	var sb strings.Builder
 	sb.WriteString(header)
 	used := 0
-	wrote := 0
+	ids := make([]string, 0, len(items))
 	for _, it := range items {
 		line := fmt.Sprintf("- [%s] %s · %s · %s\n",
 			cueTrustLabel(it), it.ID, cueScopeLabel(it), cuePreview(it.Preview))
@@ -414,13 +432,13 @@ func renderCueBlock(items []memclient.IndexItem) string {
 		}
 		sb.WriteString(line)
 		used += n
-		wrote++
+		ids = append(ids, it.ID)
 	}
-	if wrote == 0 {
-		return ""
+	if len(ids) == 0 {
+		return "", nil
 	}
 	sb.WriteString(footer)
-	return sb.String()
+	return sb.String(), ids
 }
 
 // cueScopeAttr 取块级 scope 属性：所有条目同域时写该域，否则写 "mixed"。

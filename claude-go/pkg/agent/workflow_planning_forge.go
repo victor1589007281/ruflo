@@ -196,7 +196,7 @@ const planningForgeOutputContract = `
   "documents":[{
     "path":"design/product-design.md",
     "title":"文档标题",
-    "kind":"research|product|performance|architecture",
+    "kind":"research|product|performance|architecture|testing",
     "markdown":"完整 Markdown 正文，换行用 \n 转义"
   }],
   "requirements":[{
@@ -211,6 +211,28 @@ const planningForgeOutputContract = `
     "measurement":"测量方法、环境、采样与统计口径","notes":"不能外推的边界"
   }],
   "risks":[{"risk":"风险","impact":"high|medium|low","likelihood":"high|medium|low","mitigation":"缓解措施","requirement_ids":["R1"]}],
+  "integration_tests":{
+    "environment":{"name":"环境名","topology":"拓扑与组件","dependencies":["依赖"],"fixtures":["测试数据/fixture"],"cleanup":"数据清理策略","notes":"边界"},
+    "entry_criteria":["进入集成测试的前置条件"],
+    "exit_criteria":["必须全部满足的退出条件"],
+    "gaps":["无法自动化或本期不覆盖的缺口及理由"]
+  },
+  "test_scenarios":[{
+    "id":"TS1","requirement_ids":["R1"],"acceptance_refs":["R1:1"],
+    "title":"场景标题","priority":"P0|P1|P2","risk":"high|medium|low",
+    "level":"unit|contract|integration|e2e|manual",
+    "preconditions":["前置条件"],"steps":["操作步骤"],"expected":"可判定预期结果",
+    "command":"可在仓库根目录执行的测试命令","test_path":"真实存在的测试文件/目录路径",
+    "automated":true,"negative":false,"contract_id":"C1","manual_reason":""
+  }],
+  "contracts":[{
+    "id":"C1","name":"接口/数据契约名","kind":"http|grpc|event|schema|database|cli|other",
+    "path":"契约涉及路径","definition":"请求/响应字段、状态码、类型与兼容约束","description":"适用范围"
+  }],
+  "implementation_scope":{
+    "allowed_paths":["允许改动的仓库相对路径或 glob"],"forbidden_paths":["禁止改动的路径"],
+    "modules":["涉及模块"],"notes":"范围说明"
+  },
   "sources":[{"title":"来源","url":"https://...","note":"用于哪条结论"}],
   "changes":[{"kind":"added|changed|removed","target":"R3 / M2 / design/product-design.md","summary":"本轮改了什么","reason":"对应哪条审核意见"}],
   "warnings":["未核实、未覆盖或无法联网取得的范围"]
@@ -218,9 +240,9 @@ const planningForgeOutputContract = `
 
 const planningForgeResearchFinalizeInstruction = `只输出一个严格 JSON 对象，严格遵守上方调研输出契约：title/summary/research（scope/questions/landscape/best_practices/code_evidence/sources/warnings 等按契约给出），documents/requirements/milestones/performance_targets 可以为空数组。调研阶段不要写 design/ 设计文档，不要 Markdown 围栏或解释文字；未核实内容写入 warnings，不得编造。`
 
-const planningForgeFinalizeInstruction = `只输出一个严格 JSON 对象，严格遵守上方输出契约的字段（title/summary/research/documents/requirements/milestones/performance_targets/risks/sources/warnings），不要 Markdown 围栏或解释文字；documents 必须给出 design/ 下的完整 Markdown 正文；未核实内容写入 warnings，不得编造。`
+const planningForgeFinalizeInstruction = `只输出一个严格 JSON 对象，严格遵守上方输出契约的字段（title/summary/research/documents/requirements/milestones/performance_targets/risks/integration_tests/test_scenarios/contracts/implementation_scope/sources/warnings），不要 Markdown 围栏或解释文字；documents 必须包含 design/integration-test-plan.md 与其余 design/ 完整 Markdown 正文；test_scenarios 每个自动化场景必须给出可执行 command 与 test_path；未核实内容写入 warnings，不得编造。`
 
-const planningForgePatchFinalizeInstruction = `只输出一个严格 JSON 局部修订对象（patch），严格遵守上方局部修订契约（requirements/milestones/performance_targets/risks/documents/sources 的 op/id 等），不要输出完整方案，不要 Markdown 围栏或解释文字；未受影响条目一律省略。`
+const planningForgePatchFinalizeInstruction = `只输出一个严格 JSON 局部修订对象（patch），严格遵守上方局部修订契约（requirements/milestones/performance_targets/risks/integration_tests/test_scenarios/contracts/implementation_scope/documents/sources 的 op/id 等），不要输出完整方案，不要 Markdown 围栏或解释文字；未受影响条目一律省略。`
 
 const planningForgePatchContract = `
 复核阶段只输出一个严格 JSON **局部修订对象**（patch），不要 Markdown 围栏或解释文字。只列出需要修改的条目，未受影响内容一律省略：
@@ -232,7 +254,11 @@ const planningForgePatchContract = `
   "milestones":[{"op":"upsert|remove","id":"M1","name":"...","scope":"...","exit_criteria":["..."],"depends_on":[]}],
   "performance_targets":[{"op":"upsert|remove","metric":"唯一指标名","target":"...","measurement":"环境/数据量/采样/统计口径","notes":"边界"}],
   "risks":[{"op":"upsert|remove","risk":"唯一风险描述","impact":"high|medium|low","likelihood":"high|medium|low","mitigation":"...","requirement_ids":["R1"]}],
-  "documents":[{"op":"upsert|remove","path":"design/product.md","title":"...","kind":"research|product|performance|architecture","markdown":"upsert 时必须给该文档完整正文"}],
+  "integration_tests":{"environment":{"name":"...","topology":"...","dependencies":[],"fixtures":[],"cleanup":"...","notes":""},"entry_criteria":[],"exit_criteria":[],"gaps":[]},
+  "test_scenarios":[{"op":"upsert|remove","id":"TS1","requirement_ids":["R1"],"acceptance_refs":["R1:1"],"title":"...","priority":"P0|P1|P2","risk":"high|medium|low","level":"unit|contract|integration|e2e|manual","preconditions":[],"steps":[],"expected":"...","command":"...","test_path":"...","automated":true,"negative":false,"contract_id":"C1","manual_reason":""}],
+  "contracts":[{"op":"upsert|remove","id":"C1","name":"...","kind":"http|grpc|event|schema|database|cli|other","path":"...","definition":"...","description":"..."}],
+  "implementation_scope":{"allowed_paths":["..."],"forbidden_paths":["..."],"modules":["..."],"notes":"..."},
+  "documents":[{"op":"upsert|remove","path":"design/product.md","title":"...","kind":"research|product|performance|architecture|testing","markdown":"upsert 时必须给该文档完整正文"}],
   "sources":[{"op":"upsert|remove","title":"...","url":"https://...","note":"..."}],
   "changes":[{"target":"R1","reason":"对应哪条审核意见"}],
   "warnings":["仍无法裁决的问题"]
@@ -273,6 +299,13 @@ const planningForgeRules = `
 6. 设计要覆盖需求中的功能、边界、失败路径、兼容性与运维约束；偏离或不做的地方必须写明理由。
 7. 来源、风险与未决问题不得省略；没有证据支撑的判断必须降级为假设并写入 warnings。
 8. 不粘贴密钥、令牌或隐私数据；不把第三方网页的长段原文抄进设计文档。
+9. 必须产出集成测试规划报告：documents 中必须包含 design/integration-test-plan.md（kind="testing"），写清测试范围、环境拓扑与依赖、数据/fixture 与清理、入口/退出条件、需求→验收→场景追溯、正向与负向边界、可执行命令与测试路径、未覆盖缺口。
+10. test_scenarios 必须可执行、可判定：P0/P1 场景必须 automated=true 且给出真实可运行的 command 与仓库内 test_path，不得出现待填占位；P0 必须包含 integration/e2e/contract 层场景；P0 与高风险需求必须有 negative 场景；manual 必须写 manual_reason。
+11. 涉及跨模块/接口/数据结构/数据库/CLI 变更时必须给出 contracts（请求/响应字段、类型、状态码与兼容性约束），相关 test_scenarios 关联 contract_id。
+12. 必须给出 implementation_scope（allowed_paths 为具体相对路径或 glob，不得放宽为 . 或 *；forbidden_paths 不得与 allowed_paths 重叠），供开发与提交门禁做确定性范围检查。
+13. 每条 acceptance 至少要有一个 test_scenario 引用（acceptance_refs 形如 R1:1），保证需求→验收→场景→测试可追溯。
+14. 按风险分配测试：P0/高风险场景覆盖正向、负向、边界与失败路径；性能目标给出可测量口径，不用“高性能”等不可验证表述。
+15. 测试命令必须与仓库现有测试框架一致且不依赖未声明的外部服务；若依赖服务，在 integration_tests.environment 写清启动/清理方式或标为 gaps。
 `
 
 // planningForgeResearchTools 允许调研阶段联网；设计与复核阶段仍只读仓库。
@@ -337,7 +370,7 @@ func planningForgeWorkflow() *WorkflowDef {
 {prev_result}
 
 把调研结论转成可执行的规划：
-- documents 至少 1 份，路径必须位于 design/ 下；通常包含产品/功能设计与性能规划。
+- documents 必须包含 design/integration-test-plan.md（kind="testing"）以及产品/功能设计、性能规划，路径均位于 design/ 下；必须给出 integration_tests/test_scenarios/contracts/implementation_scope。
 - requirements 逐条覆盖需求，每条都有可验证 acceptance；milestones 给出依赖与退出条件。
 - performance_targets 写清目标、测量方法和环境；risks 给出影响、概率与缓解。
 - research 字段保留并精炼上游调研结论与 sources，不要丢弃来源。

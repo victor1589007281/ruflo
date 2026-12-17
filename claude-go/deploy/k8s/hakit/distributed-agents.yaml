@@ -100,6 +100,9 @@ spec:
             - { name: CLAUDE_GO_AGENTDB_URL, value: "http://agentdb:9090" }
             - { name: CLAUDE_GO_TOOLS_POOL, value: "1" }
             - { name: HOME, value: "/tmp" }
+            # 镜像 ENV 写死 /data/.claude-go，但 control 把 state 卷挂在 /mnt/data/claude-go；
+            # 不覆盖会让 CommitExecutor 写幂等记录/锁时 mkdir /data permission denied。
+            - { name: CLAUDE_GO_STATE_DIR, value: "/mnt/data/claude-go" }
             - { name: SEARCH_STATE_DIR, value: "/mnt/data/claude-go/search" }
             - { name: GIT_SSH_COMMAND, value: "ssh -i /home/victor/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/home/victor/.ssh/known_hosts" }
             - { name: CLAUDE_GO_DECISION_URL, value: "http://172.18.0.1:11435" }
@@ -111,6 +114,14 @@ spec:
             - { name: CLAUDE_GO_MEMORY_BACKEND, value: "auto" }
             - { name: MEMD_URL, value: "http://edge-gw.agents.svc.cluster.local:18090/memd" }
             - { name: MEMD_OWNER_ID, value: "victor" }
+            # 宿主 webapp 内部 Claude 会话服务（经 edge-gw）
+            - { name: CLAUDE_AGENT_WEBAPP_URL, value: "http://edge-gw.agents.svc.cluster.local:18090/webapp" }
+            # 服务间认证 token 由 out-of-band Secret 注入（git 里不放凭据）:
+            #   kubectl -n agents create secret generic claude-agent-webapp --from-literal=token=<rand>
+            # 未配置时 WebappExecutor 会明确拒绝调用 webapp 会话服务。
+            - name: CLAUDE_AGENT_WEBAPP_TOKEN
+              valueFrom:
+                secretKeyRef: { name: claude-agent-webapp, key: token, optional: true }
           ports: [{ containerPort: 18080 }]
           readinessProbe:
             httpGet: { path: /api/health, port: 18080 }
@@ -342,6 +353,14 @@ spec:
             - { name: CLAUDE_GO_MEMORY_BACKEND, value: "auto" }
             - { name: MEMD_URL, value: "http://edge-gw.agents.svc.cluster.local:18090/memd" }
             - { name: MEMD_OWNER_ID, value: "victor" }
+            # 宿主 webapp 内部 Claude 会话服务（经 edge-gw）
+            - { name: CLAUDE_AGENT_WEBAPP_URL, value: "http://edge-gw.agents.svc.cluster.local:18090/webapp" }
+            # 服务间认证 token 由 out-of-band Secret 注入（git 里不放凭据）:
+            #   kubectl -n agents create secret generic claude-agent-webapp --from-literal=token=<rand>
+            # 未配置时 WebappExecutor 会明确拒绝调用 webapp 会话服务。
+            - name: CLAUDE_AGENT_WEBAPP_TOKEN
+              valueFrom:
+                secretKeyRef: { name: claude-agent-webapp, key: token, optional: true }
           volumeMounts:
             - { name: config, mountPath: /etc/claude-go }
             - { name: state, mountPath: /data, subPathExpr: "$(POD_NAME)" }

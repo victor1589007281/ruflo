@@ -127,3 +127,27 @@ func TestH03_VendorGoFilesDoNotUnlockGate(t *testing.T) {
 		t.Fatal("仅 vendor/.git/testdata 下有 .go 变动就触发门禁 —— 那些不是本 run 的产出")
 	}
 }
+
+// 守卫 6: dev-flow 的仓库在外部路径，图内已有 review/verify/commit 门禁；
+// 不得在团队 Cwd 上跑全局 Go 门禁，否则无 go.mod 的工作区会触发 remediation 循环。
+func TestH03_DevFlowDoesNotRunGlobalCodeGate(t *testing.T) {
+	dir := t.TempDir()
+	writeFileMtime(t, filepath.Join(dir, "go.mod"), time.Now().Add(-time.Hour))
+	ptm := &ProductionTeamManager{}
+	if ptm.gateApplies(newGateTeam(dir, "dev-flow", time.Now())) {
+		t.Fatal("dev-flow 不应触发全局 Go 门禁")
+	}
+}
+
+// dev-flow 的代码如果确实写在 team.Cwd 内（Go module 且本次写了 .go），
+// 不得因工作流名被一刀切跳过全局门禁。
+func TestH03_DevFlowInCwdGoWriteIsGated(t *testing.T) {
+	dir := t.TempDir()
+	started := time.Now()
+	writeFileMtime(t, filepath.Join(dir, "go.mod"), started.Add(-time.Hour))
+	writeFileMtime(t, filepath.Join(dir, "pkg", "main.go"), started.Add(time.Minute))
+	ptm := &ProductionTeamManager{}
+	if !ptm.gateApplies(newGateTeam(dir, "dev-flow", started)) {
+		t.Fatal("dev-flow 在 team.Cwd 内写了 .go 文件时仍应跑全局 Go 门禁")
+	}
+}

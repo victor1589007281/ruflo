@@ -55,6 +55,13 @@ type RunStateReader interface {
 	LookupRun(sessionID, runID string) (Run, bool)
 }
 
+// TurnKeyedExecutor 是 SessionExecutor 的可选能力：调用方在 Run 之外提供稳定的
+// 发送意图键（例如 graphRunID:nodeID:attempt），供外部会话服务按 key 幂等去重。
+// 未实现的执行器继续走 Run，行为不变。
+type TurnKeyedExecutor interface {
+	RunWithTurnKey(ctx context.Context, runID, turnKey, id, text string, obs RunObserver) (string, error)
+}
+
 // LocalExecutor 包装进程内 Host。单飞仅在本进程 (单副本) 内成立。
 type LocalExecutor struct {
 	host Host

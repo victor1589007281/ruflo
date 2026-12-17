@@ -393,6 +393,7 @@ type AgentSpec struct {
 type SessionBinding struct {
 	ID                string `json:"id,omitempty"`         // 固定会话 id (场景 A, 或 scope=change 的实例键)
 	Template          string `json:"template,omitempty"`   // 创建模板名
+	Backend           string `json:"backend,omitempty"`    // 会话后端: ""|sessionapi 本地 | webapp-claude 真实 webapp Claude 会话
 	Scope             string `json:"scope,omitempty"`      // global|change|run, 默认 change
 	OnMissing         string `json:"on_missing,omitempty"` // fail|create
 	Ephemeral         string `json:"ephemeral,omitempty"`  // 一次性会话: run:{runId}

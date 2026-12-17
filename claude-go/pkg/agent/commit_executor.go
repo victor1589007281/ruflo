@@ -90,6 +90,13 @@ func (r *commitNodeRunner) RunNode(ctx context.Context, node graph.NodeSpec, in 
 		return commitFailed(in, node, err.Error(), "")
 	}
 
+	// 方案执行契约：存在 plan_id/契约参数时，契约缺失、哈希不匹配、verify/review
+	// 结构化结论不合规、测试未真实存在/执行、范围越界，全部在提交前 fail-closed。
+	contract, contractErr := loadPlanContractFromInput(in)
+	if contractErr != nil {
+		return commitFailed(in, node, "commit_contract_gate_failed: "+contractErr.Error(), "")
+	}
+
 	verifyOutput := ""
 	if in.PrevOutputs != nil {
 		verifyOutput = strings.TrimSpace(in.PrevOutputs["verify"])
@@ -97,11 +104,20 @@ func (r *commitNodeRunner) RunNode(ctx context.Context, node graph.NodeSpec, in 
 	if verifyOutput == "" {
 		return commitFailed(in, node, "commit_verify_required: 前置 verify 阶段产出缺失或为空", "")
 	}
-	switch commitVerifyOutputVerdict(verifyOutput) {
-	case "":
-		return commitFailed(in, node, "commit_verify_verdict_missing: verify 产出必须包含明确的 PASS 或 FAIL 判定词", "")
-	case "FAIL":
-		return commitFailed(in, node, "commit_verify_failed: verify 阶段结论为 FAIL，拒绝提交", "")
+	if err := validateVerifyAgainstContract(verifyOutput, contract); err != nil {
+		return commitFailed(in, node, err.Error(), "")
+	}
+	reviewOutput := ""
+	if in.PrevOutputs != nil {
+		reviewOutput = strings.TrimSpace(in.PrevOutputs["review"])
+	}
+	if contract != nil && reviewOutput == "" {
+		return commitFailed(in, node, "commit_review_required: 已绑定方案契约时必须先经过独立 review 阶段且产出非空", "")
+	}
+	if reviewOutput != "" {
+		if err := reviewOutputFailed(reviewOutput); err != nil {
+			return commitFailed(in, node, err.Error(), "")
+		}
 	}
 
 	if reason := commitUnresolvedAmbiguous(in, node); reason != "" {
@@ -130,6 +146,26 @@ func (r *commitNodeRunner) RunNode(ctx context.Context, node graph.NodeSpec, in 
 		}
 		commitAmbiguousResolved(runID, node.ID)
 		return r.completeFromRecord(in, node, rec, true)
+	}
+
+	// 契约中的自动化测试命令必须真实存在测试文件并在提交工作树内执行成功。
+	var testGate PlanTestGateReport
+	if contract != nil {
+		testGate = runPlanTestGate(ctx, worktree, contract)
+		emitSessionEvent(in, "node.commit.test_gate", withNodeID(node.ID, map[string]any{
+			"ok":      testGate.OK,
+			"total":   testGate.Total,
+			"passed":  testGate.Passed,
+			"errors":  testGate.Errors,
+			"summary": planTestGateSummary(testGate),
+		}))
+		if !testGate.OK {
+			reason := strings.Join(testGate.Errors, "；")
+			if reason == "" {
+				reason = "规划测试命令门禁未通过"
+			}
+			return commitFailed(in, node, "commit_test_gate_failed: "+reason, planTestGateSummary(testGate))
+		}
 	}
 
 	approver := ""
@@ -205,8 +241,25 @@ func (r *commitNodeRunner) RunNode(ctx context.Context, node graph.NodeSpec, in 
 		reason := fmt.Sprintf("commit_scope_violation: 改动超出 Paths 白名单: %s", strings.Join(disallowed, ", "))
 		return commitFailed(in, node, reason, "")
 	}
+	if contract != nil {
+		violations := contract.ScopeViolations(changed)
+		emitSessionEvent(in, "node.commit.scope_check", withNodeID(node.ID, map[string]any{
+			"ok":               len(violations) == 0,
+			"scope_violations": violations,
+			"changed_files":    changed,
+			"allowed_paths":    contract.ImplementationScope.AllowedPaths,
+			"forbidden_paths":  contract.ImplementationScope.ForbiddenPaths,
+		}))
+		if len(violations) > 0 {
+			return commitFailed(in, node, "commit_scope_violation: "+formatScopeViolations(violations), "")
+		}
+	}
 
-	message := renderCommitMessage(spec.MessageTemplate, runID, node.ID, verifyOutput)
+	commitEvidence := verifyOutput
+	if contract != nil {
+		commitEvidence += "\n\n" + planTestGateSummary(testGate)
+	}
+	message := renderCommitMessage(spec.MessageTemplate, runID, node.ID, commitEvidence)
 	maxAttempts := spec.MaxAttempts
 	if maxAttempts <= 0 {
 		maxAttempts = 1

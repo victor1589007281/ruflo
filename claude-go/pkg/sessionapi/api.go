@@ -43,8 +43,15 @@ import (
 // "会话即员工": 名字、人格、工具白名单、工作目录、模型都在这里定。**不是**全局配置 ——
 // 这正是一个会话与另一个会话之间的区别所在。
 type Spec struct {
-	ID           string `json:"id"`
-	Name         string `json:"name,omitempty"`         // 展示名 (轨迹分组用); 空则回落成 ID
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"` // 展示名 (轨迹分组用); 空则回落成 ID
+	// 外部 harness 会话后端选择（webapp-claude = 真实 webapp Claude 会话服务）。
+	// 未设置时保持既有 sessionapi 本地会话语义；这些字段不参与 SpecHash（本地模板
+	// 漂移语义不变，外部模板由服务侧 hash 校验）。
+	Backend      string `json:"backend,omitempty"`
+	Template     string `json:"template,omitempty"`
+	OwnerID      string `json:"ownerId,omitempty"`
+	ChangeKey    string `json:"changeKey,omitempty"`
 	SystemPrompt string `json:"systemPrompt,omitempty"` // 人格
 	Cwd          string `json:"cwd,omitempty"`
 	ModelAlias   string `json:"modelAlias,omitempty"`

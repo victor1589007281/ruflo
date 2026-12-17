@@ -594,6 +594,9 @@ type StageDef struct {
 	Condition string `json:"condition,omitempty"`
 	// EdgeConditions 精确到上游阶段名的入边条件, 优先于 Condition。
 	EdgeConditions map[string]string `json:"edgeConditions,omitempty"`
+	// Join 本阶段汇聚语义 (or|and), 空沿用图级默认。门禁式下游（如 dev-flow commit
+	// 同时依赖独立 review 与 verify）需要 and 才能避免任一分支完成即放行。
+	Join string `json:"join,omitempty"`
 	// Retry 节点级重试策略。
 	Retry *graph.RetryPolicy `json:"retry,omitempty"`
 	// TimeoutSec 节点总预算 (0=按 agent 推导, 见 graphNodeBudgetSec)。

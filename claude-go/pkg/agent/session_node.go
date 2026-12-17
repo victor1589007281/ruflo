@@ -113,6 +113,34 @@ func ambiguousRegistryBlocked() bool {
 	return ambiguousRegistryOverflow.Load()
 }
 
+func isWebappSessionBackend(backend string) bool {
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case "webapp", "webapp-claude", "webapp_claude":
+		return true
+	default:
+		return false
+	}
+}
+
+var (
+	webappSessionExecMu sync.RWMutex
+	webappSessionExec   sessionapi.SessionExecutor
+)
+
+// SetWebappSessionExecutor 由宿主注入真实 webapp Claude 会话执行器；节点通过
+// SessionBinding.Backend=webapp-claude 显式选择它，未声明后端时行为不变。
+func SetWebappSessionExecutor(exec sessionapi.SessionExecutor) {
+	webappSessionExecMu.Lock()
+	webappSessionExec = exec
+	webappSessionExecMu.Unlock()
+}
+
+func WebappSessionExecutor() sessionapi.SessionExecutor {
+	webappSessionExecMu.RLock()
+	defer webappSessionExecMu.RUnlock()
+	return webappSessionExec
+}
+
 // sessionNodeRunner 实现 graph.NodeRunner，由 sessionapi.SessionExecutor 驱动。
 type sessionNodeRunner struct {
 	exec sessionapi.SessionExecutor
@@ -120,7 +148,10 @@ type sessionNodeRunner struct {
 	// now 可在测试中注入固定时钟（默认 time.Now）。
 	now func() time.Time
 
-	mu           sync.Mutex
+	// mu 与三个 map 由同 runner 派生出的 exec 视图共享（见 withExecutor）。
+	// 用 *sync.Mutex 而不是值类型：结构体拷贝会让副本拿到不同的锁却共用同一批 map，
+	// 造成 concurrent map writes / data race，也会触发 go vet copylocks。
+	mu           *sync.Mutex
 	ambiguous    map[string]ambiguousSendRecord  // graph run + node → unresolved ambiguous_send 记录
 	sendAttempts map[string]int                  // graph run + node → 已发发送意图次数
 	active       map[string]*sessionInjectTarget // session runID → 当前执行的节点归因目标
@@ -147,9 +178,26 @@ func newSessionNodeRunner(exec sessionapi.SessionExecutor) *sessionNodeRunner {
 	return &sessionNodeRunner{
 		exec:         exec,
 		now:          time.Now,
+		mu:           &sync.Mutex{},
 		ambiguous:    map[string]ambiguousSendRecord{},
 		sendAttempts: map[string]int{},
 		active:       map[string]*sessionInjectTarget{},
+	}
+}
+
+// withExecutor 返回只替换 exec、与 r 共享同一把锁和同一批状态 map 的 runner 视图。
+// 不能用 `cp := *r`：那会复制锁值并让两个 runner 各持一把锁写同一批 map。
+func (r *sessionNodeRunner) withExecutor(exec sessionapi.SessionExecutor) *sessionNodeRunner {
+	if r == nil {
+		return nil
+	}
+	return &sessionNodeRunner{
+		exec:         exec,
+		now:          r.now,
+		mu:           r.mu,
+		ambiguous:    r.ambiguous,
+		sendAttempts: r.sendAttempts,
+		active:       r.active,
 	}
 }
 
@@ -481,6 +529,21 @@ func (r *sessionNodeRunner) RunNode(ctx context.Context, node graph.NodeSpec, in
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// 外部真实 webapp Claude 会话后端：用同一份执行逻辑，换掉底层 SessionExecutor。
+	// 缺执行器时明确失败，绝不以本地 sessionapi 会话冒充外部 Claude 会话。
+	if isWebappSessionBackend(sb.Backend) {
+		we := WebappSessionExecutor()
+		if we == nil {
+			return failedSessionNode("session_executor_unavailable: webapp-claude 后端未注入 WebappSessionExecutor")
+		}
+		if we != r.exec {
+			return r.withExecutor(we).RunNode(ctx, node, in)
+		}
+	}
+	// 方案契约必须在占用会话/发送前完成校验；缺失或哈希不匹配直接失败。
+	if _, cerr := loadPlanContractFromInput(in); cerr != nil {
+		return failedSessionNode(cerr.Error())
+	}
 
 	stateKey := r.stateKey(in, node.ID)
 	graphRunID := sessionGraphRunID(in)
@@ -612,7 +675,19 @@ func (r *sessionNodeRunner) RunNode(ctx context.Context, node graph.NodeSpec, in
 	unregister := r.registerActive(runID, &sessionInjectTarget{
 		nodeID: node.ID, graphRunID: graphRunID, sessionID: sessionID, runID: runID, emit: obs.emit,
 	})
-	reply, runErr := r.exec.Run(ctx, runID, sessionID, text, obs)
+	// 外部执行器支持时传入稳定的发送意图键（graphRunID:nodeID:attempt），
+	// 使 ambiguous/重试后的重发仍能按同一意图键去重，而不是每次 Reserve 都换新 key。
+	turnKey := clientKey
+	if graphRunID == "" {
+		turnKey = fmt.Sprintf("%s:%s:%d", sessionID, node.ID, attempt)
+	}
+	var reply string
+	var runErr error
+	if tk, ok := r.exec.(sessionapi.TurnKeyedExecutor); ok {
+		reply, runErr = tk.RunWithTurnKey(ctx, runID, turnKey, sessionID, text, obs)
+	} else {
+		reply, runErr = r.exec.Run(ctx, runID, sessionID, text, obs)
+	}
 	unregister()
 
 	if runErr != nil {
@@ -991,8 +1066,29 @@ func buildSessionCreateSpec(node graph.NodeSpec, in graph.NodeInput, sb *graph.S
 		override.App = sessionInternalApp
 	}
 
-	var spec sessionapi.Spec
 	templateName := strings.TrimSpace(sb.Template)
+	if isWebappSessionBackend(sb.Backend) {
+		// 外部 webapp Claude 模板由 webapp 服务侧定义与校验 hash；claude-go 只传
+		// 身份/仓库/owner/change 绑定。这里只填 Get 也会回传的字段，保证 SpecHash
+		// 漂移检测比对的是同一套最小投影。
+		if templateName == "" {
+			return sessionapi.Spec{}, fmt.Errorf("session_template_required: webapp-claude 后端必须声明 session.template")
+		}
+		owner := firstParam(in, "owner_id", "user_id", "session.owner_id")
+		change := firstParam(in, "change_key", "changeKey", "review_id", "pr_id", "session.change_key")
+		cwd := firstParam(in, "session.cwd", "cwd", "worktree", "repo_path")
+		return sessionapi.Spec{
+			ID:        sessionID,
+			Name:      sessionID,
+			Backend:   "webapp-claude",
+			Template:  templateName,
+			OwnerID:   owner,
+			ChangeKey: change,
+			Cwd:       cwd,
+		}, nil
+	}
+
+	var spec sessionapi.Spec
 	if templateName == "" {
 		spec = override
 	} else {
@@ -1184,6 +1280,9 @@ func renderSessionNodePrompt(node graph.NodeSpec, in graph.NodeInput) string {
 	}
 	rendered = strings.ReplaceAll(rendered, "{runId}", runID)
 	rendered = strings.ReplaceAll(rendered, "{run_id}", runID)
+	if planCtx := appendPlanContextForNode(in, node.ID); planCtx != "" {
+		rendered += planCtx
+	}
 	return rendered
 }
 
@@ -1318,6 +1417,10 @@ func firstParamOK(in graph.NodeInput, keys ...string) (string, bool) {
 func classifySessionRunError(_ context.Context, err error) string {
 	if err == nil {
 		return ""
+	}
+	// 外部会话服务明确回报的终态取消：与本地 ctx 取消/超时区分，分类为 cancelled。
+	if errors.Is(err, sessionapi.ErrRunCancelled) {
+		return "cancelled"
 	}
 	lower := strings.ToLower(err.Error())
 	isContextErr := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)

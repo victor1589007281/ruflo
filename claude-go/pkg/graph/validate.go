@@ -606,6 +606,11 @@ func validateSessionBinding(n NodeSpec) error {
 	default:
 		return fmt.Errorf("graph: 节点 %q 的 session.scope=%q 未知 (支持 global|change|run, 空 = change)", n.ID, sb.Scope)
 	}
+	switch strings.ToLower(strings.TrimSpace(sb.Backend)) {
+	case "", "sessionapi", "local", "webapp-claude", "webapp":
+	default:
+		return fmt.Errorf("graph: 节点 %q 的 session.backend=%q 未知 (支持 sessionapi|webapp-claude, 空 = sessionapi)", n.ID, sb.Backend)
+	}
 	switch sb.OnMissing {
 	case "", "fail", "create":
 	default:

@@ -498,8 +498,14 @@ func TestDevFlow_BuiltinAuditAndTranslation(t *testing.T) {
 	if com.Suspend == nil || com.Suspend.MaxRevives < 1 {
 		t.Fatalf("默认 RequireApproval=true 应自动补 Suspend: %+v", com.Suspend)
 	}
-	if byID["review"].Kind != graph.NodeKindGate {
-		t.Fatalf("review kind = %q, want gate", byID["review"].Kind)
+	if byID["review"].Kind != graph.NodeKindAgent {
+		t.Fatalf("review kind = %q, want agent (独立审核会话)", byID["review"].Kind)
+	}
+	if byID["review"].Agent.Session == nil || byID["review"].Agent.Session.Template != "dev.reviewer" {
+		t.Fatalf("review Session = %+v", byID["review"].Agent.Session)
+	}
+	if byID["commit"].Join != graph.JoinAnd {
+		t.Fatalf("commit join = %q, want and", byID["commit"].Join)
 	}
 
 	edgeConds := map[string]string{}

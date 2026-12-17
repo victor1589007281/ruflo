@@ -156,6 +156,8 @@ type StageGraphOverride struct {
 	// 典型用法: {"compile-gate": "score >= 75"} 与 {"compile-gate": "score < 75"}
 	// 分挂在"继续交付"与"返工"两个下游阶段上, 形成评分路由。
 	EdgeConditions map[string]string `json:"edgeConditions,omitempty"`
+	// Join 节点汇聚语义 (or|and); 空=沿用图级默认。
+	Join string `json:"join,omitempty"`
 	// Retry 节点级重试策略 (覆盖图级 DefaultRetry)。
 	Retry *graph.RetryPolicy `json:"retry,omitempty"`
 	// TimeoutSec 节点总预算 (0=按角色推导, 见 graphNodeBudgetSec)。
@@ -498,6 +500,7 @@ func stageDeclaredOverride(st StageDef) StageGraphOverride {
 	// (Deterministic 这类布尔字段的语义正是靠它)。
 	out.Kind = st.Kind
 	out.Condition = st.Condition
+	out.Join = st.Join
 	if len(st.EdgeConditions) > 0 {
 		// 复制: 与下面 Allow 同一条理由, 这份 map 会被就地改。
 		m := make(map[string]string, len(st.EdgeConditions))
@@ -554,6 +557,9 @@ func mergeStageOverride(decl, ov StageGraphOverride) StageGraphOverride {
 	}
 	if ov.Condition != "" {
 		out.Condition = ov.Condition
+	}
+	if ov.Join != "" {
+		out.Join = ov.Join
 	}
 	if len(ov.EdgeConditions) > 0 || len(decl.EdgeConditions) > 0 {
 		merged := make(map[string]string, len(decl.EdgeConditions)+len(ov.EdgeConditions))
@@ -674,6 +680,9 @@ func mergeSessionBinding(decl, ov *graph.SessionBinding) *graph.SessionBinding {
 	}
 	if ov.Template != "" {
 		out.Template = ov.Template
+	}
+	if ov.Backend != "" {
+		out.Backend = ov.Backend
 	}
 	if ov.Scope != "" {
 		out.Scope = ov.Scope
@@ -860,6 +869,7 @@ func TranslateWorkflow(wf *WorkflowDef) (graph.GraphSpec, error) {
 			Subgraph:   so.Subgraph,
 			Suspend:    suspend,
 			Commit:     cloneCommitSpec(so.Commit),
+			Join:       so.Join,
 		})
 		for _, dep := range st.DependsOn {
 			cond := so.Condition
@@ -1245,6 +1255,14 @@ func (r *stageNodeRunner) RunNode(ctx context.Context, node graph.NodeSpec, in g
 	// reduce (runner 策略): 把各分片产出按序摆给聚合者。
 	if node.Kind == graph.NodeKindReduce && len(in.Shards) > 0 {
 		fmt.Fprintf(&extraCtx, "\n\n## 待聚合的分片产出\n%s", formatShardsForPrompt(in.Shards))
+	}
+	// 方案执行契约（冻结基线）注入：dev-flow 的普通节点同样必须看到契约与真实 diff；
+	// 契约声明缺失/哈希不匹配时 fail-closed，绝不按旧的无契约路径继续。
+	if _, cerr := loadPlanContractFromInput(in); cerr != nil {
+		return graph.NodeResult{Status: graph.NodeStatusFailed, Err: cerr.Error()}
+	}
+	if planCtx := appendPlanContextForNode(in, node.ID); planCtx != "" {
+		extraCtx.WriteString(planCtx)
 	}
 	objective := r.objective
 	if s := extraCtx.String(); s != "" {
@@ -2193,6 +2211,9 @@ func devFlowObjectiveParams(objective string) map[string]string {
 		"repo_path": true, "branch": true, "worktree": true, "change_key": true,
 		"plan_id": true, "task_id": true, "review_id": true, "trace_id": true,
 		"current_stage": true, "require_approval": true, "commit_paths": true,
+		"owner_id":         true,
+		"plan_baseline_id": true, "plan_hash": true, "plan_contract_path": true,
+		"plan_contract_b64": true,
 	}
 	inHeader := false
 	for _, line := range strings.Split(objective, "\n") {

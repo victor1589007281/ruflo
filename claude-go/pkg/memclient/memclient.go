@@ -10,7 +10,8 @@
 //	                       confirmed_scope?,allow_unknown_scope?}
 //	POST /v1/mem/cue      {prompt,cwd,owner_id,session_id,systems,repos,
 //	                       injected_ids,max_items}
-//	POST /v1/mem/feedback {id,signal}
+//	POST /v1/mem/feedback {id,signal,source?}
+//	POST /v1/mem/injection {ids,source?}
 //	GET  /v1/mem/entity   ?name=
 //	POST /v1/mem/promote  {id?,target_scope?,write_id?,actor?,action?,
 //	                       candidate_id?,note?}
@@ -48,10 +49,11 @@ import (
 // 默认超时。cue 必须足够短：它跑在会话首轮的 PhasePreRequest 上，超过 150ms
 // 就该放弃而不是拖慢首 token。
 const (
-	DefaultCueTimeout    = 150 * time.Millisecond
-	DefaultReadTimeout   = 2 * time.Second
-	DefaultSearchTimeout = 2 * time.Second
-	DefaultWriteTimeout  = 5 * time.Second
+	DefaultCueTimeout       = 150 * time.Millisecond
+	DefaultInjectionTimeout = 300 * time.Millisecond
+	DefaultReadTimeout      = 2 * time.Second
+	DefaultSearchTimeout    = 2 * time.Second
+	DefaultWriteTimeout     = 5 * time.Second
 	// 晋升/复现是显式管理操作，服务端可能同步做 embedding 与复现校验，
 	// 不能用读路径的 2s；给 30s 但仍远小于 HTTP 默认无超时。
 	DefaultPromoteTimeout = 30 * time.Second
@@ -272,6 +274,13 @@ type CueResponse struct {
 	Coverage string      `json:"coverage"`
 }
 
+// InjectionRequest 对应 POST /v1/mem/injection 的请求体：宿主在确实把检索结果
+// 拼进模型上下文后上报，只累计注入指标，不写记录。
+type InjectionRequest struct {
+	IDs    []string `json:"ids"`
+	Source string   `json:"source,omitempty"`
+}
+
 // EntityResponse 对应 GET /v1/mem/entity 的响应体。
 // 注册表里没有该系统时 Known=false（服务端也可能以 404/unknown 表达，见 EntityResolve）。
 type EntityResponse struct {
@@ -433,6 +442,11 @@ func (c *Client) timeoutFor(op string) time.Duration {
 			return c.Timeout
 		}
 		return DefaultCueTimeout
+	case "injection":
+		if c.Timeout > 0 && c.Timeout < DefaultInjectionTimeout {
+			return c.Timeout
+		}
+		return DefaultInjectionTimeout
 	case "write":
 		if c.Timeout > 0 {
 			return c.Timeout
@@ -728,16 +742,63 @@ func (c *Client) Cue(ctx context.Context, req CueRequest) (*CueResponse, error) 
 }
 
 // Feedback 上报使用信号（used|wrong|stale）。成功不要求响应体。
+// 来源默认记为 claude-go；需要区分读后自动/显式纠错时用 FeedbackWithSource。
+// ReportInjection 上报本次确实注入上下文的条目，默认来源记为 claude-go。
+// 只用于观测“已注入”，不代表命中被采用；采用信号仍走 Feedback。
+func (c *Client) ReportInjection(ctx context.Context, ids []string) error {
+	return c.ReportInjectionWithSource(ctx, ids, "claude-go")
+}
+
+// ReportInjectionWithSource 与 ReportInjection 相同，并附带来源标识。
+func (c *Client) ReportInjectionWithSource(ctx context.Context, ids []string, source string) error {
+	cleaned := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		cleaned = append(cleaned, id)
+	}
+	source = strings.TrimSpace(source)
+	if source == "" {
+		source = "claude-go"
+	}
+	if len(cleaned) == 0 {
+		return fmt.Errorf("memclient injection: ids 不能为空: %w", ErrInvalidArg)
+	}
+	body := InjectionRequest{IDs: cleaned, Source: source}
+	if err := c.do(ctx, "injection", http.MethodPost, "/v1/mem/injection", nil, body, nil); err != nil {
+		c.noteFailure("injection", err)
+		return err
+	}
+	return nil
+}
+
 func (c *Client) Feedback(ctx context.Context, id, signal string) error {
+	return c.FeedbackWithSource(ctx, id, signal, "claude-go")
+}
+
+// FeedbackWithSource 与 Feedback 相同，并附带引用方来源标识（供 memd 归类分析）。
+func (c *Client) FeedbackWithSource(ctx context.Context, id, signal, source string) error {
 	id = strings.TrimSpace(id)
 	signal = strings.TrimSpace(signal)
+	source = strings.TrimSpace(source)
+	if source == "" {
+		source = "claude-go"
+	}
 	if id == "" || signal == "" {
 		return fmt.Errorf("memclient feedback: id/signal 不能为空: %w", ErrInvalidArg)
 	}
 	body := struct {
 		ID     string `json:"id"`
 		Signal string `json:"signal"`
-	}{ID: id, Signal: signal}
+		Source string `json:"source,omitempty"`
+	}{ID: id, Signal: signal, Source: source}
 	if err := c.do(ctx, "feedback", http.MethodPost, "/v1/mem/feedback", nil, body, nil); err != nil {
 		c.noteFailure("feedback", err)
 		return err

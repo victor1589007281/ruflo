@@ -2143,6 +2143,10 @@ JSON 配置文件示例:
 			}
 			botRef = bot
 
+			// 真实 webapp Claude 会话节点接线：SessionBinding.Backend=webapp-claude 的
+			// 节点走 WebappExecutor 调用 webapp 内部会话服务（真实 sessions 行 + RC 进程）。
+			agent.SetWebappSessionExecutor(sessionapi.NewWebappExecutor())
+
 			// 会话节点接线：把 bot 的 sessionapi Host 适配成 SessionExecutor 注入
 			// agent 图执行器（dev-flow / 会话节点用）。只在 bot 成功创建后注入；
 			// nil/构造失败时明确记录并继续（会话节点会报 session_executor_unavailable，

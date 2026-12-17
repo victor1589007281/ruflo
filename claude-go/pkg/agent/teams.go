@@ -1475,6 +1475,21 @@ func (ptm *ProductionTeamManager) gateApplies(team *ProductionTeam) bool {
 	if team == nil || team.Cwd == "" {
 		return false
 	}
+	// dev-flow 的代码变更通常发生在调用方指定的外部仓库（commit 节点经
+	// CommitExecutor 提交），而不是团队 Cwd；工作流图内已有 review/verify/commit
+	// 门禁。此前因其 ProducesCode=true 绕过 go.mod 守卫，导致在 control 的
+	// /workspace 上跑全局 go test 必然失败，并触发 25 分钟的 remediation 修复循环
+	// （实测 run 卡在 running）。
+	//
+	// 但不能按工作流名一刀切跳过：如果 dev-flow 确实在 team.Cwd（Go module）内写了
+	// .go 文件，仍应走全局门禁。这里不采用 ProducesCode 捷径，只保留“有 go.mod 且
+	// 本次真的写了 .go”的一手证据判据；外部仓库场景下 Cwd 未写文件，自然不触发。
+	if strings.EqualFold(strings.TrimSpace(team.Workflow), "dev-flow") {
+		if !hasGoModule(team.Cwd) {
+			return false
+		}
+		return wroteGoFileSince(team.Cwd, team.StartedAt)
+	}
 	if WorkflowGateMetaByName(team.Workflow).ProducesCode {
 		return true
 	}
