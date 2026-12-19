@@ -37,6 +37,10 @@ spec:
           env:
             - { name: HOME, value: "/tmp" }
             - { name: SEARCH_STATE_DIR, value: "/mnt/data/claude-go/search" }
+            # 特性遥测：与宿主网关共用 stateDir 但各写自己的进程分片
+            # （gateway + instance），跨进程无共享文件竞态。
+            - { name: CLAUDE_GO_STATE_DIR, value: "/mnt/data/claude-go" }
+            - { name: CLAUDE_GO_GATEWAY_ID, value: "k8s" }
             # Jev 决策层：pod 内 127.0.0.1 不是宿主，改走 kind 网桥网关。
             - { name: CLAUDE_GO_DECISION_URL, value: "http://172.18.0.1:11435" }
           ports: [{ containerPort: 18081 }]
@@ -46,9 +50,16 @@ spec:
             periodSeconds: 5
           volumeMounts:
             - { name: config, mountPath: /etc/claude-go }
+            - { name: state, mountPath: /mnt/data/claude-go }
       volumes:
         - name: config
           configMap: { name: agents-config }
+        # 共享 hostPath：与宿主 /home/victor/.claude-go 指向同一份数据；type: Directory
+        # 保证路径写错时 Pod 启动即失败，而不是静默建空目录。
+        - name: state
+          hostPath:
+            path: /mnt/data/claude-go
+            type: Directory
 ---
 apiVersion: v1
 kind: Service
@@ -76,7 +87,7 @@ spec:
       securityContext: { runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000 }
       containers:
         - name: control
-          image: claude-go:agents-20261213-1830
+          image: claude-go:agents-20261218-100502
           imagePullPolicy: Never
           args:
             - "serve"
@@ -114,6 +125,13 @@ spec:
             - { name: CLAUDE_GO_MEMORY_BACKEND, value: "auto" }
             - { name: MEMD_URL, value: "http://edge-gw.agents.svc.cluster.local:18090/memd" }
             - { name: MEMD_OWNER_ID, value: "victor" }
+            # memd 认证 token 由 out-of-band Secret 注入（git 里不放凭据）:
+            #   kubectl -n agents create secret generic claude-go-memd-auth \
+            #     --from-file=token=/home/victor/.config/memd/token
+            # MEMD_TOKEN 在联网前由 memclient/memauth 读取并 trim，不写日志；缺失则 Pod 不启动。
+            - name: MEMD_TOKEN
+              valueFrom:
+                secretKeyRef: { name: claude-go-memd-auth, key: token }
             # 宿主 webapp 内部 Claude 会话服务（经 edge-gw）
             - { name: CLAUDE_AGENT_WEBAPP_URL, value: "http://edge-gw.agents.svc.cluster.local:18090/webapp" }
             # 服务间认证 token 由 out-of-band Secret 注入（git 里不放凭据）:
@@ -304,7 +322,7 @@ spec:
               valueFrom: { fieldRef: { fieldPath: metadata.name } }
       containers:
         - name: worker
-          image: claude-go:agents-20261213-1830
+          image: claude-go:agents-20261219-0019
           imagePullPolicy: Never
           command: ["/usr/local/bin/claude-go-worker"]
           args:
@@ -341,6 +359,9 @@ spec:
             - { name: SEARCH_STATE_DIR, value: "/mnt/data/claude-go/search" }
             - { name: CLAUDE_GO_TOOLS_POOL, value: "1" }
             - { name: CLAUDE_GO_DECISION_URL, value: "http://172.18.0.1:11435" }
+            # 慢档 Jev（按需加载）：后台质量观察走 jevk5:4b，短续租空闲自动卸载。
+            - { name: CLAUDE_GO_DECISION_QUALITY_MODEL, value: "jevk5:4b" }
+            - { name: CLAUDE_GO_DECISION_DEEP_KEEP_ALIVE, value: "5m" }
             # 宿主上的 DiagramForge（海报流水线 poster-kit 的默认是 127.0.0.1:4900，
             # 在 Pod 里指向 Pod 自己）。走 selector-less Service + EndpointSlice
             # 指向宿主在 docker 网桥上的 172.18.0.1，Pod 侧不出现裸 IP。
@@ -353,6 +374,13 @@ spec:
             - { name: CLAUDE_GO_MEMORY_BACKEND, value: "auto" }
             - { name: MEMD_URL, value: "http://edge-gw.agents.svc.cluster.local:18090/memd" }
             - { name: MEMD_OWNER_ID, value: "victor" }
+            # memd 认证 token 由 out-of-band Secret 注入（git 里不放凭据）:
+            #   kubectl -n agents create secret generic claude-go-memd-auth \
+            #     --from-file=token=/home/victor/.config/memd/token
+            # MEMD_TOKEN 在联网前由 memclient/memauth 读取并 trim，不写日志；缺失则 Pod 不启动。
+            - name: MEMD_TOKEN
+              valueFrom:
+                secretKeyRef: { name: claude-go-memd-auth, key: token }
             # 宿主 webapp 内部 Claude 会话服务（经 edge-gw）
             - { name: CLAUDE_AGENT_WEBAPP_URL, value: "http://edge-gw.agents.svc.cluster.local:18090/webapp" }
             # 服务间认证 token 由 out-of-band Secret 注入（git 里不放凭据）:

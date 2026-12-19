@@ -13,6 +13,8 @@
 package modelconfig
 
 import (
+	"fmt"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -29,6 +31,15 @@ type ProviderConfig struct {
 // 注意: 别名本身已经编码了 provider 和实际模型名 (格式 "provider:modelName")，
 // 因此 ModelConfig 不再包含 Alias 和 ProviderName 字段。
 type ModelConfig struct {
+	// AliasOf 把一个模型条目声明为**另一个模型条目的别名**（不是新模型）。
+	//
+	// 值形如 "opencode:deepseek-v4.1-flash"（也接受同 provider 的裸模型名）。
+	// 别名条目本身不指向独立的上游模型：它继承目标的 BaseURL/凭据/元数据与
+	// 实际模型名（出站仍发目标的裸模型名），本条目里非零的字段作为覆盖叠加在
+	// 继承结果上。典型用途是灰度/AB：为目标模型新增一个别名条目，只覆盖
+	// gatewayProtocol:"openai-responses-ws"，让客户端显式选别名即可走新传输，
+	// 而不改变目标模型本身的行为。
+	AliasOf         string `json:"aliasOf,omitempty"`
 	MaxTokens       int    `json:"maxTokens,omitempty"`       // 默认 max_tokens
 	MaxTurns        int    `json:"maxTurns,omitempty"`        // 默认 max_turns
 	PromptCacheMode string `json:"promptCacheMode,omitempty"` // "auto" / "on" / "off"
@@ -55,6 +66,13 @@ type ModelConfig struct {
 	// 网关据此拼 /embeddings 与 /systemone, 见 cmd/anthropic-gateway。
 	UpstreamBaseURL string `json:"upstreamBaseUrl,omitempty"`
 	ContextWindow   int    `json:"contextWindow,omitempty"` // 上下文窗口长度
+	// Vision / PDF / Video 是模型输入能力标注, 与 webapp modelCapabilities.ts
+	// 共读同一份 config.json。网关据此决定视觉/视频块如何承载:
+	//   Video: "native" 原生视频块, "frames" 抽帧为「时间戳+图像」序列, "none" 拒绝。
+	// 字段留空 = 未标注 (保守视为不支持), 行为与改造前一致。
+	Vision bool   `json:"vision,omitempty"`
+	PDF    bool   `json:"pdf,omitempty"`
+	Video  string `json:"video,omitempty"`
 	// ReasoningPlayback 出站回传上一轮推理的字段名 —— 只对 protocol:"openai" 有意义。
 	//
 	//    ""                    = 不回传 (默认, 与改造前逐字节相同)
@@ -190,8 +208,10 @@ type PlanConfig struct {
 
 // ResolvedConfig 解析后的最终配置，供 api.Client / engine.Config 使用。
 type ResolvedConfig struct {
-	Alias           string   // 模型别名 (如 "dashscope:qwen3.6-plus")
-	ProviderName    string   // 厂商实际模型名 (如 "qwen3.6-plus")
+	Alias        string // 模型别名 (如 "dashscope:qwen3.6-plus")；别名条目时是别名本身
+	ProviderName string // 厂商实际模型名 (如 "qwen3.6-plus")；别名条目继承目标的实际模型名
+	// AliasOf 非空表示当前 Alias 是一条别名（灰度/AB 等），值为它指向的目标 alias。
+	AliasOf         string
 	Provider        string   // provider 名称 (如 "dashscope")
 	BaseURL         string   // API endpoint
 	APIKey          string   // API key
@@ -210,6 +230,9 @@ type ResolvedConfig struct {
 	// "" = 不回传。指向 api.Client.ReasoningPlayback。
 	ReasoningPlayback string
 	ContextWindow     int
+	Vision            bool
+	PDF               bool
+	Video             string
 	Proxy             string // 出站 HTTP 代理 URL, 仅配置了 proxy 的模型走代理 (见 ModelConfig.Proxy)
 	// 模型专属限流参数 (0 = 使用全局默认值)
 	RPM         int
@@ -259,23 +282,44 @@ type ConfigJSON struct {
 // ProviderRegistry 管理所有 provider 和模型的注册表。
 type ProviderRegistry struct {
 	providers map[string]*ProviderConfig // key=provider name
-	models    map[string]*ModelEntry     // key=alias ("provider:modelName")
-	mu        sync.RWMutex
+	// rawModels 保存原始（未解析 aliasOf）的模型条目，models 是解析后的有效索引。
+	// 保留 raw 是为了跨 provider 的 aliasOf 目标晚于别名注册时仍能在下一次
+	// RegisterProvider/Reload 后重算，以及识别悬空/循环别名。
+	rawModels      map[string]rawModelEntry
+	models         map[string]*ModelEntry // key=alias ("provider:modelName")，含已解析别名
+	invalidAliases map[string]string      // alias -> 无法解析的原因
+	mu             sync.RWMutex
+}
+
+type rawModelEntry struct {
+	alias        string
+	declaredName string
+	provider     *ProviderConfig
+	params       ModelConfig
 }
 
 // ModelEntry 内部索引结构，保存 alias -> (ProviderName + Provider + Params)。
 type ModelEntry struct {
-	Alias        string
-	ProviderName string // 实际模型名（alias 后半段）
-	Provider     *ProviderConfig
-	Params       ModelConfig
+	Alias string
+	// ProviderName 实际发给上游的模型名：普通条目是 alias 后半段；别名条目继承
+	// aliasOf 目标的实际模型名（不是别名自己的后缀）。
+	ProviderName string
+	// DeclaredName 是该条目在配置里的键后半段（别名就是别名自己的名字）。
+	// LookupAliasByModelName 用它支持按裸别名反查，而 ProviderName 用于出站。
+	DeclaredName string
+	// AliasOf 非空表示这是一条指向另一模型的别名（已解析后的直接目标 alias）。
+	AliasOf  string
+	Provider *ProviderConfig
+	Params   ModelConfig
 }
 
 // NewProviderRegistry 创建空注册表。
 func NewProviderRegistry() *ProviderRegistry {
 	return &ProviderRegistry{
-		providers: make(map[string]*ProviderConfig),
-		models:    make(map[string]*ModelEntry),
+		providers:      make(map[string]*ProviderConfig),
+		rawModels:      make(map[string]rawModelEntry),
+		models:         make(map[string]*ModelEntry),
+		invalidAliases: make(map[string]string),
 	}
 }
 
@@ -286,19 +330,179 @@ func (r *ProviderRegistry) RegisterProvider(p ProviderConfig) {
 
 	pcopy := p
 	r.providers[p.Name] = &pcopy
-
 	for alias, mc := range p.Models {
 		provider, modelName := splitAlias(alias)
 		if provider == "" || modelName == "" {
 			continue // 格式非法，跳过
 		}
-		r.models[alias] = &ModelEntry{
-			Alias:        alias,
-			ProviderName: modelName,
-			Provider:     r.providers[p.Name],
-			Params:       mc,
+		r.rawModels[alias] = rawModelEntry{
+			alias:        alias,
+			declaredName: modelName,
+			provider:     r.providers[p.Name],
+			params:       mc,
 		}
 	}
+	r.rebuildLocked()
+}
+
+// rebuildLocked 从 rawModels 重建有效索引，解析 aliasOf 继承关系。
+func (r *ProviderRegistry) rebuildLocked() {
+	r.models = make(map[string]*ModelEntry, len(r.rawModels))
+	r.invalidAliases = make(map[string]string)
+
+	pending := make(map[string]rawModelEntry)
+	for alias, raw := range r.rawModels {
+		if strings.TrimSpace(raw.params.AliasOf) == "" {
+			r.models[alias] = &ModelEntry{
+				Alias:        alias,
+				ProviderName: raw.declaredName,
+				DeclaredName: raw.declaredName,
+				Provider:     raw.provider,
+				Params:       raw.params,
+			}
+			continue
+		}
+		pending[alias] = raw
+	}
+
+	// 逐轮解析别名链；直到没有新进展。剩余项要么目标不存在，要么形成环。
+	for len(pending) > 0 {
+		progress := false
+		for alias, raw := range pending {
+			target := resolveAliasTarget(raw.params.AliasOf, raw.alias)
+			targetEntry := r.models[target]
+			if targetEntry == nil {
+				continue
+			}
+			r.models[alias] = &ModelEntry{
+				Alias:        alias,
+				ProviderName: targetEntry.ProviderName,
+				DeclaredName: raw.declaredName,
+				AliasOf:      target,
+				Provider:     targetEntry.Provider,
+				Params:       mergeModelConfig(targetEntry.Params, raw.params),
+			}
+			delete(pending, alias)
+			progress = true
+		}
+		if !progress {
+			break
+		}
+	}
+	for alias, raw := range pending {
+		target := resolveAliasTarget(raw.params.AliasOf, raw.alias)
+		if _, ok := r.rawModels[target]; !ok {
+			r.invalidAliases[alias] = fmt.Sprintf("aliasOf 目标 %q 未注册", target)
+		} else {
+			r.invalidAliases[alias] = fmt.Sprintf("aliasOf 形成循环引用（%s -> %s）", alias, target)
+		}
+	}
+}
+
+// resolveAliasTarget 把 aliasOf 的值解析成完整 alias 键。
+// 裸模型名按别名自身所在 provider 补全（opencode:xxx 的别名写 aliasOf:"xxx"）。
+func resolveAliasTarget(target, aliasKey string) string {
+	target = strings.TrimSpace(target)
+	if strings.Contains(target, ":") {
+		return target
+	}
+	provider, _ := splitAlias(aliasKey)
+	if provider == "" {
+		return target
+	}
+	return provider + ":" + target
+}
+
+// mergeModelConfig 把别名条目上的非零字段覆盖到目标模型配置之上。
+//
+// ModelConfig 的字段都是值类型，零值同时表示"未声明"；因此别名条目只支持
+// 正向覆盖（非零值生效，false/0/空串视为继承目标）。这覆盖了别名最需要的
+// 场景（例如只打开 gatewayProtocol、调整 proxy/limit），也避免把目标模型里
+// 已有的 true 意外关掉。
+func mergeModelConfig(base, override ModelConfig) ModelConfig {
+	out := base
+	out.AliasOf = ""
+	if v := strings.TrimSpace(override.AliasOf); v != "" {
+		out.AliasOf = v
+	}
+	if override.MaxTokens != 0 {
+		out.MaxTokens = override.MaxTokens
+	}
+	if override.MaxTurns != 0 {
+		out.MaxTurns = override.MaxTurns
+	}
+	if override.PromptCacheMode != "" {
+		out.PromptCacheMode = override.PromptCacheMode
+	}
+	if override.Protocol != "" {
+		out.Protocol = override.Protocol
+	}
+	if override.GatewayProtocol != "" {
+		out.GatewayProtocol = override.GatewayProtocol
+	}
+	if override.UpstreamBaseURL != "" {
+		out.UpstreamBaseURL = override.UpstreamBaseURL
+	}
+	if override.ContextWindow != 0 {
+		out.ContextWindow = override.ContextWindow
+	}
+	if override.Vision {
+		out.Vision = true
+	}
+	if override.PDF {
+		out.PDF = true
+	}
+	if override.Video != "" {
+		out.Video = override.Video
+	}
+	if override.ReasoningPlayback != "" {
+		out.ReasoningPlayback = override.ReasoningPlayback
+	}
+	if override.Proxy != "" {
+		out.Proxy = override.Proxy
+	}
+	if override.RPM != 0 {
+		out.RPM = override.RPM
+	}
+	if override.MaxParallel != 0 {
+		out.MaxParallel = override.MaxParallel
+	}
+	if override.MinParallel != 0 {
+		out.MinParallel = override.MinParallel
+	}
+	if override.FirstTokenTimeoutSec != 0 {
+		out.FirstTokenTimeoutSec = override.FirstTokenTimeoutSec
+	}
+	if override.CallTimeoutSec != 0 {
+		out.CallTimeoutSec = override.CallTimeoutSec
+	}
+	if override.DeadlineRetryBaseSec != 0 {
+		out.DeadlineRetryBaseSec = override.DeadlineRetryBaseSec
+	}
+	if override.RetryCount != 0 {
+		out.RetryCount = override.RetryCount
+	}
+	if override.RetryBaseSec != 0 {
+		out.RetryBaseSec = override.RetryBaseSec
+	}
+	if override.RetryMaxSec != 0 {
+		out.RetryMaxSec = override.RetryMaxSec
+	}
+	if len(override.RetryStatuses) > 0 {
+		out.RetryStatuses = append([]int(nil), override.RetryStatuses...)
+	}
+	return out
+}
+
+// InvalidAliases 返回无法解析的别名及原因（悬空目标或循环引用）。
+func (r *ProviderRegistry) InvalidAliases() map[string]string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]string, len(r.invalidAliases))
+	for alias, reason := range r.invalidAliases {
+		out[alias] = reason
+	}
+	return out
 }
 
 // GetProvider 按名称获取 provider。
@@ -381,8 +585,23 @@ func (r *ProviderRegistry) LookupAliasByModelName(rawModel string) string {
 	if e := r.models[rawModel]; e != nil {
 		return rawModel
 	}
-	for alias, entry := range r.models {
-		if entry.ProviderName == rawModel {
+	aliases := make([]string, 0, len(r.models))
+	for alias := range r.models {
+		aliases = append(aliases, alias)
+	}
+	sort.Strings(aliases)
+	// 先查真实模型条目：别名条目的 ProviderName 继承自目标模型，若先命中别名，
+	// 裸模型名会被随机路由到某个灰度别名上（例如 WS 别名会吞掉基线的裸名请求）。
+	for _, alias := range aliases {
+		entry := r.models[alias]
+		if entry.AliasOf == "" && (entry.DeclaredName == rawModel || entry.ProviderName == rawModel) {
+			return alias
+		}
+	}
+	// 再按裸别名反查（客户端发的可能是别名后半段而非完整 provider:alias）。
+	for _, alias := range aliases {
+		entry := r.models[alias]
+		if entry.AliasOf != "" && entry.DeclaredName == rawModel {
 			return alias
 		}
 	}
@@ -405,7 +624,7 @@ func (r *ProviderRegistry) Reload(providers []ProviderConfig) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.providers = make(map[string]*ProviderConfig, len(providers))
-	r.models = make(map[string]*ModelEntry)
+	r.rawModels = make(map[string]rawModelEntry)
 	for _, p := range providers {
 		pcopy := p
 		r.providers[p.Name] = &pcopy
@@ -414,14 +633,15 @@ func (r *ProviderRegistry) Reload(providers []ProviderConfig) {
 			if provider == "" || modelName == "" {
 				continue
 			}
-			r.models[alias] = &ModelEntry{
-				Alias:        alias,
-				ProviderName: modelName,
-				Provider:     r.providers[p.Name],
-				Params:       mc,
+			r.rawModels[alias] = rawModelEntry{
+				alias:        alias,
+				declaredName: modelName,
+				provider:     r.providers[p.Name],
+				params:       mc,
 			}
 		}
 	}
+	r.rebuildLocked()
 }
 
 // splitAlias 将 "provider:modelName" 拆分为 provider 和 modelName。

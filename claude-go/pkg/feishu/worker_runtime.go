@@ -13,6 +13,8 @@ package feishu
 // "远程执行与本地执行是同一条执行路径"; 自己再拼一套只会得到第二种行为。
 
 import (
+	"sort"
+
 	"github.com/anthropic/claude-go/pkg/agent"
 	"github.com/anthropic/claude-go/pkg/agent/modelconfig"
 )
@@ -24,6 +26,18 @@ func (b *Bot) AgentModelResolver() *modelconfig.ConfigResolver {
 		return nil
 	}
 	return b.modelResolver
+}
+
+// AvailableModelAliases 返回**当前**模型注册表里的全部 alias（字典序）。
+// ReloadModelConfig 会原地热更新注册表，因此调用方每次调用拿到的都是热加载后的
+// 清单；不要改用启动时的 config 快照枚举，否则热删模型后 /api/models 仍会返回旧项。
+func (b *Bot) AvailableModelAliases() []string {
+	if b == nil || b.modelRegistry == nil {
+		return nil
+	}
+	aliases := b.modelRegistry.AllAliases()
+	sort.Strings(aliases)
+	return aliases
 }
 
 // AgentFactory 返回 agent 执行工厂 (即 SessionManager.CreateAgentRunner)。

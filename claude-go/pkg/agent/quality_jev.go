@@ -5,34 +5,51 @@
 //	conf = 0.5 + 长度>200?0.1 + 长度>500?0.1 + 非平凡artifact?0.2 + 有结构?0.1
 //
 // 一份又长又错的答案拿 0.9，一份又短又对的拿 0.5。这不是判断，是长度。
-// 本文件在不改变现有行为的前提下，并行用决策模型（jeb:4b）打一次真分数，
+// 本文件在不改变现有行为的前提下，并行用决策模型打一次真分数，
 // 两个值都写进 agentDB 流水，攒数据后用 ConformalCalibrator 标定真阈值再切换。
+// 默认使用慢档高精度模型 jevk5:4b（按需加载、短 keep_alive 自动释放），
+// 可在 60s 后台预算内跑更长上下文；用 CLAUDE_GO_DECISION_QUALITY_MODEL 可覆盖。
 //
 // 纪律（与 recall.go 一致）：
-//   - 双跑默认：jeb:4b 的分数只进流水，不影响 Confidence/Degraded；
+//   - 双跑默认：决策模型分数只进流水，不影响 Confidence/Degraded；
 //   - fail-open：决策模型超时/失败，qualityGate 行为完全不变；
-//   - 本函数立即返回，决策调用在后台执行：jeb:4b 是本机 CPU 推理，实测
-//     p50 5.6s / p95 33.8s，绝不能同步压在 qualityGate 主路径上。
+//   - 本函数立即返回，决策调用在后台执行：本机 4B 推理输出较长时可达秒级，
+//     绝不能同步压在 qualityGate 主路径上。
 package agent
 
 import (
 	"context"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/decision"
 )
 
 // qualityJevTimeout 是后台决策打分的超时上限。
-// 无 GPU 机器上 jeb:4b CPU 推理随子任务输出规模上升：实测输出 6–13KB 时单次 >8s，
+// 无 GPU 机器上 4B CPU 推理随子任务输出规模上升：实测输出 6–13KB 时单次 >8s，
 // 20s 也不够（一次 6KB 输出实测 18s 拿到真分数、13KB 超过 20s 超时）。
-// 观察已移到后台，这里保留 60s 换真数据；配合 MaxRetries=-1，最坏只占一个
-// 后台槽位 60s，不再出现 3×60s 的串行重试。
+// 慢档模型还可能按需冷加载，这里保留 60s 换真数据；配合 MaxRetries=-1，
+// 最坏只占一个后台槽位 60s，不再出现 3×60s 的串行重试。
 const qualityJevTimeout = 60 * time.Second
 
-// qualityObserverConcurrency 限制后台打分并发。jeb:4b 与 snap:2b 共用同一台
-// CPU，观察满载时必须丢数据而不是排队。
+// qualityObserverConcurrency 限制后台打分并发。4B 慢档与 snap:2b 共用同一台
+// 设备，观察满载时必须丢数据而不是排队。
 const qualityObserverConcurrency = 2
+
+// qualityJevModel 返回后台质量打分使用的模型。默认慢档 jevk5:4b。
+func qualityJevModel() string {
+	if m := strings.TrimSpace(os.Getenv("CLAUDE_GO_DECISION_QUALITY_MODEL")); m != "" {
+		return m
+	}
+	return decision.ModelDeep
+}
+
+// qualityJevKeepAlive 返回慢档请求的续租时长。默认 5m：按需加载后空闲即卸载；
+// 若要长期驻留可设为 24h。
+func qualityJevKeepAlive() string {
+	return getenvDefault("CLAUDE_GO_DECISION_DEEP_KEEP_ALIVE", "5m")
+}
 
 var qualityObserverSlots = make(chan struct{}, qualityObserverConcurrency)
 
@@ -72,9 +89,10 @@ func (s *SwarmOrchestrator) jevScoreOutput(sr StageResult, task SubTask, lengthC
 // scoreOutputQuality 是后台质量打分的实际执行体。参数按值传入，避免与调用方
 // 后续对 StageResult / SubTask 的修改产生数据竞争。
 func scoreOutputQuality(logURL, taskID, role, output string, lengthConf float64) {
+	model := qualityJevModel()
 	rec := decision.Record{
 		Kind:  "quality_gate",
-		Model: decision.ModelScore,
+		Model: model,
 		Extra: map[string]any{
 			"task_id":     taskID,
 			"role":        role,
@@ -97,6 +115,7 @@ func scoreOutputQuality(logURL, taskID, role, output string, lengthConf float64)
 		BaseURL:    getenvDefault("CLAUDE_GO_DECISION_URL", decision.DefaultBaseURL),
 		Timeout:    qualityJevTimeout,
 		MaxRetries: -1,
+		KeepAlive:  qualityJevKeepAlive(),
 	}
 	// Score 原语：0..4 有序量表，判输出质量。
 	state := "子任务角色: " + role + "\n子任务输出（截断）:\n" + truncateResult(output, 1500)
@@ -107,7 +126,7 @@ func scoreOutputQuality(logURL, taskID, role, output string, lengthConf float64)
 		Legend:       []string{"空洞/跑题/不可用", "单薄/部分相关", "基本可用", "良好/有实质内容", "优秀/切题且深入"},
 	}}
 
-	resp, err := client.Decide(ctx, decision.ModelScore, state, qs)
+	resp, err := client.Decide(ctx, model, state, qs)
 	if err != nil {
 		rec.FellBack = true
 		rec.Extra["error"] = err.Error()
@@ -119,7 +138,7 @@ func scoreOutputQuality(logURL, taskID, role, output string, lengthConf float64)
 		rec.Extra["reason"] = "no_answer"
 		return
 	}
-	// jeb:4b 的 score 是 0..4 的期望值（Σ i·pᵢ），归一化到 0..1 与 length_conf 同口径。
+	// score 是 0..4 的期望值（Σ i·pᵢ），归一化到 0..1 与 length_conf 同口径。
 	rec.Extra["jev_score_raw"] = ans.Score
 	rec.Extra["jev_conf"] = ans.Score / 4.0
 	rec.Extra["jev_confidence"] = ans.Confidence

@@ -1,7 +1,8 @@
 // jev_insights.go 在 /api/jev/stats 的基础聚合之上，补三件确定性的事：
 //
-//  1. 分时间窗聚合（24h / 7d / 30d / all）——窗口必须基于全量流水算，不能拿
+//  1. 分时间窗聚合（今天 / 7d / 30d / all）——窗口必须基于全量流水算，不能拿
 //     recent（最多 5000 条）在客户端过滤，否则「近 7 天」会被最近的几百条截断。
+//     保留 24h 只为兼容旧前端；面板按「今天（本地零点）/ 7 天 / 30 天 / 全部」读。
 //  2. 失败归因分类——把 decision_error 里的连接拒绝/超时/上下文溢出/schema
 //     分开。这里刻意先判连接与超时，再判 "context"，避免把
 //     "context deadline exceeded" 误算成上下文溢出（2026-12-08 的实际教训）。
@@ -54,8 +55,11 @@ type JevWindowStats struct {
 	Recall      JevRecallStats     `json:"recall"`
 	QualityGate JevQualityStats    `json:"quality_gate"`
 
-	// Daily 只在 7d/30d/all 窗口返回，按 UTC 日期升序。
+	// Daily 在 today/7d/30d/all 窗口返回，按 UTC 日期升序。
 	Daily []JevDailyPoint `json:"daily,omitempty"`
+
+	// Diagnosis 是按该窗口单独计算的确定性诊断（不混入历史存量）。
+	Diagnosis []JevFinding `json:"diagnosis,omitempty"`
 }
 
 // JevRoleStats 是单个角色的样本与失败切片。
@@ -158,6 +162,7 @@ func enrichJevStats(out *JevStatsResponse, recs []jevRecord, now time.Time) {
 		key string
 		dur time.Duration
 	}{
+		{"today", 0},
 		{"24h", 24 * time.Hour},
 		{"7d", 7 * 24 * time.Hour},
 		{"30d", 30 * 24 * time.Hour},
@@ -165,10 +170,15 @@ func enrichJevStats(out *JevStatsResponse, recs []jevRecord, now time.Time) {
 	}
 	for _, w := range windows {
 		var since time.Time
-		if w.dur > 0 {
-			since = now.Add(-w.dur)
+		switch w.key {
+		case "today":
+			since = jevTodayStart(now)
+		default:
+			if w.dur > 0 {
+				since = now.Add(-w.dur)
+			}
 		}
-		withDaily := w.key == "7d" || w.key == "30d" || w.key == "all"
+		withDaily := w.key != "24h"
 		out.Windows[w.key] = summarizeWindow(w.key, recs, since, now, withDaily)
 	}
 
@@ -290,7 +300,11 @@ func summarizeWindow(key string, recs []jevRecord, since, now time.Time, withDai
 		}
 
 		if withDaily {
+			// 「今天」按本地日界线分桶，避免 CST 凌晨的流水被拆到 UTC 昨天。
 			date := t.UTC().Format("2006-01-02")
+			if key == "today" {
+				date = t.In(jevLocalZone).Format("2006-01-02")
+			}
 			d := daily[date]
 			if d == nil {
 				d = &JevDailyPoint{Date: date, ByKind: map[string]int{}, Taxonomy: map[string]int{}}
@@ -881,6 +895,225 @@ func diagnoseJev(out *JevStatsResponse, now time.Time) []JevFinding {
 			"继续观察；历史高回退请看时间窗，不要按全窗口读数判断当前状态。", nil)
 	}
 
+	return sortFindings(fs)
+}
+
+// jevLocalZone 是本地面板「今天」的日界线：宿主 / Engine 面板都按中国本地零点
+// 计算，dashboard Pod 默认 UTC，不能直接用 time.Local（否则会把今天算成 UTC 日）。
+var jevLocalZone = time.FixedZone("CST", 8*60*60)
+
+func jevTodayStart(now time.Time) time.Time {
+	local := now.In(jevLocalZone)
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, jevLocalZone).UTC()
+}
+
+func jevWindowLabel(key string) string {
+	switch key {
+	case "today":
+		return "今天"
+	case "24h":
+		return "近 24 小时"
+	case "7d":
+		return "近 7 天"
+	case "30d":
+		return "近 30 天"
+	default:
+		return "全部"
+	}
+}
+
+// diagnoseJevWindow 只基于所选窗口的聚合给出确定性诊断，避免把全量历史
+// 存量（7 天前的一次性超时等）套到「今天」窗口的结论上。服务探测是实时
+// 状态，不属于时间窗统计。
+func diagnoseJevWindow(out *JevStatsResponse, key string, now time.Time) []JevFinding {
+	w, ok := out.Windows[key]
+	if !ok {
+		return nil
+	}
+	var fs []JevFinding
+	add := func(sev, code, title, detail, action string, filter *JevFilter) {
+		fs = append(fs, JevFinding{
+			Severity: sev, Code: code, Title: title,
+			Detail: detail, Action: action, Filter: filter,
+		})
+	}
+	label := jevWindowLabel(key)
+
+	// 1. 服务与模型（实时状态）
+	switch {
+	case out.Service == nil:
+		add("info", "service_unknown", "未探测到 Ollaya 状态",
+			"dashboard 没有返回服务探测结果。", "检查 dashboard 的 CLAUDE_GO_DECISION_URL 与网络。", nil)
+	case !out.Service.Reachable:
+		add("bad", "service_unreachable", "Ollaya 决策服务不可达",
+			fmt.Sprintf("探测 %s 失败：%s", out.Service.URL, out.Service.Error),
+			"检查 ollaya.service 是否 active、宿主防火墙是否放行、以及 Pod 到 172.18.0.1 的连通性。", nil)
+	case len(out.Service.MissingModels) > 0:
+		add("warn", "model_missing", "决策模型未驻留",
+			fmt.Sprintf("服务可达，但 /api/ps 里缺少 %s。", strings.Join(out.Service.MissingModels, ", ")),
+			"触发一次对应模型的调用或检查 Ollaya 的模型加载日志；模型未驻留时首次调用会明显变慢。", nil)
+	}
+
+	all := out.Windows["all"]
+	if all.Total == 0 {
+		add("warn", "no_data", "没有决策流水",
+			"当前 agentDB decision 日志为空，无法评估。", "确认 CLAUDE_GO_AGENTDB_URL 与 decision logger 配置。", nil)
+		return sortFindings(fs)
+	}
+	if w.Total == 0 {
+		add("info", "window_no_data", fmt.Sprintf("%s没有决策流水", label),
+			fmt.Sprintf("%s窗口内没有 decision 记录；全窗口共 %d 条。", label, all.Total),
+			"切到「30 天」或「全部」查看历史；如果当前仍有调用，确认 decision logger 是否在写。", nil)
+		return sortFindings(fs)
+	}
+
+	// 2. 当前窗口的真实回退率（recall 主路径，不含预算/空候选跳过）
+	n := w.ByKind["recall"]
+	fb := w.FellBackReal["recall"]
+	rate := ratio(fb, n)
+	if n >= 10 && rate > 0.20 {
+		add("bad", "fallback_rate_bad", fmt.Sprintf("%s召回真实回退率过高", label),
+			fmt.Sprintf("recall %d 次，真实回退 %d 次（%.1f%%）。", n, fb, rate*100),
+			"先看下方失败归因：超时查 Ollaya 负载/驻留，拒连查各 Pod 的 CLAUDE_GO_DECISION_URL。",
+			&JevFilter{Kind: "recall", OnlyFailures: true})
+	} else if n >= 10 && rate > 0.05 {
+		add("warn", "fallback_rate_warn", fmt.Sprintf("%s召回真实回退率偏高", label),
+			fmt.Sprintf("recall %d 次，真实回退 %d 次（%.1f%%）。", n, fb, rate*100),
+			"观察是否为短时抖动；持续偏高时按失败归因排查。",
+			&JevFilter{Kind: "recall", OnlyFailures: true})
+	}
+
+	// 3. 失败归因（只统计当前窗口）
+	realFails := func(tax map[string]int) int {
+		total := 0
+		for k, v := range tax {
+			if !skippedFallback(k) {
+				total += v
+			}
+		}
+		return total
+	}
+	rf := realFails(w.Taxonomy)
+	if t := w.Taxonomy["timeout"]; t > 0 {
+		if rf >= 5 && float64(t)/float64(rf) > 0.5 {
+			add("warn", "timeout_dominant", "超时是主要失败原因",
+				fmt.Sprintf("%s真实失败 %d 条，其中超时 %d 条（%.1f%%）。", label, rf, t, float64(t)/float64(rf)*100),
+				"检查 Ollaya 是否被长任务占满、模型是否驻留；单机单模型时把观察并发降到 1，或缩短 prompt。",
+				&JevFilter{Reason: "timeout", OnlyFailures: true})
+		} else {
+			last := w.LastTaxonomyAt["timeout"]
+			if ts, ok := parseJevTime(last); ok {
+				last = ts.UTC().Format("2006-01-02 15:04")
+			}
+			add("info", "timeout_sporadic", "存在零星超时",
+				fmt.Sprintf("%s超时 %d 条（真实失败 %d 条）；最后一次在 %s。", label, t, rf, last),
+				"占比不高时可观察；若继续增长，先看服务卡片的模型驻留/ctx，再把观察并发降到 1 或缩短 prompt。",
+				&JevFilter{Reason: "timeout", OnlyFailures: true})
+		}
+	}
+	if n := w.Taxonomy["connection_refused"]; n > 0 {
+		add("warn", "connection_refused", fmt.Sprintf("%s出现决策地址拒连", label),
+			fmt.Sprintf("%s connection refused %d 条。", label, n),
+			"检查对应 Deployment 的 CLAUDE_GO_DECISION_URL；Pod 内 127.0.0.1 不是宿主。",
+			&JevFilter{Reason: "connection_refused", OnlyFailures: true})
+	}
+	if n := w.Taxonomy["objective_over_budget"]; n > 0 {
+		add("info", "objective_over_budget", "长目标主动跳过 Jev 精判",
+			fmt.Sprintf("%s %d 条 recall 的 objective 在压缩后仍丢掉八成以上内容，已直接走 BM25（不计入真实失败率）。", label, n),
+			"这是有意的 fail-open：snap:2b 只有 8192 上下文，压缩到 5k 后判断质量不如 BM25。",
+			&JevFilter{Reason: "objective_over_budget", OnlyFailures: true})
+	}
+	if n := w.Taxonomy["objective_constraints_over_budget"]; n > 0 {
+		add("info", "objective_constraints_over_budget", "约束行装不下，跳过 Jev 精判",
+			fmt.Sprintf("%s %d 条 recall 的硬性约束行在 5k 预算内放不下，已直接走 BM25（不计入真实失败率）。", label, n),
+			"缺约束的判断比 BM25 更差，所以不硬判；确实是任务描述本身超预算时，应换更大上下文的决策模型。",
+			&JevFilter{Reason: "objective_constraints_over_budget", OnlyFailures: true})
+	}
+	if n := w.Taxonomy["context_overflow"]; n > 0 {
+		add("warn", "context_overflow", fmt.Sprintf("%s出现 prompt 超上下文", label),
+			fmt.Sprintf("%s上下文溢出 %d 条。", label, n),
+			"在调用前按模型上下文截断 objective/候选描述；snap:2b 只有 8192。",
+			&JevFilter{Reason: "context_overflow", OnlyFailures: true})
+	}
+	if n := w.Taxonomy["schema"]; n > 0 {
+		add("warn", "schema_error", fmt.Sprintf("%s出现请求 schema 错误", label),
+			fmt.Sprintf("%s schema 校验失败 %d 条。", label, n),
+			"检查候选数是否 <2 或选项字典是否为空；这类应在调用前短路，不应打到模型。",
+			&JevFilter{Reason: "schema", OnlyFailures: true})
+	}
+
+	// 4. 延迟余量（当前窗口）
+	budgetMS := int64(15000)
+	if out.Mode == "enabled" {
+		budgetMS = 8000
+	}
+	if lat := w.LatencyOK["recall"]; lat.Count >= 10 && lat.P95 > budgetMS*6/10 {
+		add("warn", "latency_near_budget", "召回决策延迟接近超时预算",
+			fmt.Sprintf("%s成功调用 P95=%dms，预算 %dms。", label, lat.P95, budgetMS),
+			"模型常驻/降低并发；生效模式下 8s 超时会直接回退 BM25。", nil)
+	}
+	if lat := w.LatencyOK["quality_gate"]; lat.Count >= 5 && lat.P95 > 45000 {
+		add("info", "quality_latency_high", "质量门单次打分很慢",
+			fmt.Sprintf("%s质量门成功调用 P95=%dms（n=%d）。", label, lat.P95, lat.Count),
+			"jeb:4b 不适合同步门禁；保持后台观察或换更小模型。", nil)
+	}
+
+	// 5. 质量门可用性（当前窗口；窗口内无样本只说明这段时间没跑团队任务）
+	if w.QualityGate.Count == 0 {
+		add("info", "quality_gate_absent", fmt.Sprintf("%s没有质量门样本", label),
+			fmt.Sprintf("%s窗口内没有 quality_gate；它只在团队/swarm 任务抽样写入，普通会话不会写。全窗口共 %d 条。", label, all.QualityGate.Count),
+			"不是故障；需要看历史样本时切到「30 天」或「全部」。", nil)
+	} else {
+		if w.QualityGate.WithJevScore < 30 {
+			add("info", "quality_gate_low_n", "质量门样本不足",
+				fmt.Sprintf("%s拿到 Jev 真分数 %d 条，低于 30 条的评估门槛。", label, w.QualityGate.WithJevScore),
+				"继续攒样本，或明确质量门只做抽样观察、不用于切换决策。", nil)
+		}
+		if w.QualityGate.WithJevScore >= 4 && w.QualityGate.DistinctScores < w.QualityGate.WithJevScore/2 {
+			add("info", "quality_gate_duplicate", "质量门样本不独立",
+				fmt.Sprintf("%s有分数 %d 条，但只有 %d 组不同的 (role,length,jev) 组合。", label,
+					w.QualityGate.WithJevScore, w.QualityGate.DistinctScores),
+				"重复 payload 会让均值/分歧虚高；评估时按去重后的样本数看。", nil)
+		}
+	}
+
+	// 6. 双跑观察质量（当前窗口）
+	if succ := w.ByKind["recall"] - w.FellBack["recall"]; succ >= 20 {
+		if cov := ratio(w.RecallDual.Count, succ); cov < 0.8 {
+			add("warn", "dual_observer_drop", "双跑观察样本有丢失",
+				fmt.Sprintf("%s recall 成功 %d 次，但只有 %d 条 recall_dual（覆盖 %.0f%%）。", label, succ, w.RecallDual.Count, cov*100),
+				"后台观察槽只有 2 个，满载会丢弃观察；不影响检索，但会影响对照样本量。", nil)
+		}
+	}
+	if n > 0 {
+		if er := ratio(w.Recall.EmptyCandidates, n); er > 0.05 {
+			add("info", "empty_candidates", "空候选比例偏高",
+				fmt.Sprintf("%s recall %d 次，其中空候选 %d 次（%.1f%%）。", label, n, w.Recall.EmptyCandidates, er*100),
+				"说明经验库对该类任务覆盖不足；低置信更可能是没货，不是模型不行。",
+				&JevFilter{Kind: "recall", Reason: "no_candidates", OnlyFailures: true})
+		}
+	}
+
+	// 7. 模式说明（始终给出，避免把观察模式当生效模式读）
+	if out.Mode == "dual" {
+		add("info", "mode_dual", "当前是双跑观察模式",
+			"CLAUDE_GO_DECISION_RECALL 未设为 1，Jev 只记录判断，不改变 BM25 返回；回退不影响召回主链。",
+			"要用 Jev 生效，先看 Top1/Jaccard 与下游真值，再切 CLAUDE_GO_DECISION_RECALL=1。", nil)
+	}
+
+	// 8. 当前窗口全绿
+	hasProblem := false
+	for _, f := range fs {
+		if f.Severity == "bad" || f.Severity == "warn" {
+			hasProblem = true
+			break
+		}
+	}
+	if !hasProblem {
+		add("ok", "all_ok", fmt.Sprintf("%s未发现需要处理的异常", label),
+			fmt.Sprintf("%s流水 %d 条，recall %d 次、真实回退 %d 次（%.1f%%）。", label, w.Total, n, fb, rate*100),
+			"继续观察；切换时间窗可分别查看今天、7 天、30 天与全部。", nil)
+	}
 	return sortFindings(fs)
 }
 

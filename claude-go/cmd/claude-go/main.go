@@ -2114,8 +2114,14 @@ JSON 配置文件示例:
 							return nil
 						})
 						// 可用模型别名清单 (providers 注册的 alias), 供 /api/models →
-						// webapp cron 面板的任务模型下拉。配置进程内本就持有, 只做只读枚举。
+						// webapp cron 面板的任务模型下拉。请求期从 Bot 的实时注册表读，
+						// 这样配置热加载增删模型后清单立即同步，不会停在启动快照。
 						dsrv.SetModelLister(func() []string {
+							if botRef != nil {
+								if aliases := botRef.AvailableModelAliases(); len(aliases) > 0 {
+									return aliases
+								}
+							}
 							aliases := make([]string, 0, 16)
 							for _, p := range config.Providers {
 								for alias := range p.Models {
@@ -2847,8 +2853,15 @@ func llmGatewayCmd() *cobra.Command {
 			}
 			// 抽成闭包: 启动与热加载共用同一段构建逻辑, 免得两处漂移
 			buildRoutes := func(cfg *feishu.BotConfig) ([]llmgw.Route, string) {
+				// 先用 modelconfig 注册表解析 aliasOf 继承链（与 anthropic-gateway
+				// 共用同一份解析语义：别名继承目标 provider/实际模型名/参数，
+				// 非零字段覆盖；悬空/循环别名被丢弃，不参与路由）。
+				reg := modelconfig.NewProviderRegistry()
+				for _, pc := range feishu.BotConfigToModelConfigJSON(cfg).Providers {
+					reg.RegisterProvider(pc)
+				}
 				var routes []llmgw.Route
-				for name, p := range cfg.Providers {
+				for _, p := range cfg.Providers {
 					// 同一 provider 下按 proxy 分组: 配置了 proxy 的模型 (如 muse-spark)
 					// 拆成独立 route, 其余保持直连组 —— 保证"没配置代理的模型绝不走代理"。
 					type grp struct {
@@ -2856,8 +2869,16 @@ func llmGatewayCmd() *cobra.Command {
 						key string
 					}
 					var groups []grp
-					for alias, mc := range p.Models {
-						// 分组键 = 代理 + 重试配置 + 网关传输协议 + 有效出站 base。
+					for alias := range p.Models {
+						entry := reg.GetModel(alias)
+						if entry == nil {
+							continue // 无效别名（悬空/循环）或格式非法，不建路由
+						}
+						// 有效配置 = 目标继承 + 本人覆盖（已由注册表合并）。
+						mc := entry.Params
+						pname := entry.Provider.Name
+						apiKey := entry.Provider.APIKey
+						// 分组键 = 有效 provider + 代理 + 重试配置 + 网关传输协议 + 有效出站 base。
 						// 每一项都是模型级设置, 一条 route 只能承载一份; 只按 Proxy
 						// 分组会让同组内后一个模型的配置悄悄覆盖前一个
 						// (或反过来, 谁都以为自己的配置生效了)。
@@ -2866,11 +2887,11 @@ func llmGatewayCmd() *cobra.Command {
 						// (opencode 对话 /zen/go/v1、向量 /inference/go/openai/v1),
 						// 同 provider 的两个模型可能指向不同 base, 合并成一条 route
 						// 会把请求发错端点。
-						base := p.BaseURL
+						base := entry.Provider.BaseURL
 						if mc.UpstreamBaseURL != "" {
 							base = mc.UpstreamBaseURL
 						}
-						key := fmt.Sprintf("%s\x00%d\x00%d\x00%d\x00%v\x00%s\x00%s", mc.Proxy,
+						key := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%v\x00%s\x00%s", pname, mc.Proxy,
 							mc.RetryCount, mc.RetryBaseSec, mc.RetryMaxSec, mc.RetryStatuses,
 							mc.GatewayProtocol, base)
 						var found *llmgw.Route
@@ -2882,17 +2903,31 @@ func llmGatewayCmd() *cobra.Command {
 						}
 						if found == nil {
 							rt := llmgw.Route{
-								Provider: name, BaseURL: base, APIKey: p.APIKey, Proxy: mc.Proxy,
+								Provider: pname, BaseURL: base, APIKey: apiKey, Proxy: mc.Proxy,
 								Protocol:   mc.GatewayProtocol,
 								RetryCount: mc.RetryCount, RetryBaseSec: mc.RetryBaseSec,
 								RetryMaxSec: mc.RetryMaxSec, RetryStatuses: mc.RetryStatuses,
 							}
 							// 环境变量覆盖 key (K8s Secret 注入形态): <PROVIDER>_API_KEY
-							if env := os.Getenv(strings.ToUpper(name) + "_API_KEY"); env != "" {
+							if env := os.Getenv(strings.ToUpper(pname) + "_API_KEY"); env != "" {
 								rt.APIKey = env
 							}
 							groups = append(groups, grp{rt: &rt, key: key})
 							found = &rt
+						}
+						if entry.AliasOf != "" {
+							// 别名不是新模型：只登记 ModelAliases（完整键 + 裸键），
+							// 出站改写回继承到的目标裸模型名。
+							if found.ModelAliases == nil {
+								found.ModelAliases = make(map[string]string)
+							}
+							found.ModelAliases[alias] = entry.ProviderName
+							if i := strings.IndexByte(alias, ':'); i >= 0 {
+								found.ModelAliases[alias[i+1:]] = entry.ProviderName
+							} else {
+								found.ModelAliases[alias] = entry.ProviderName
+							}
+							continue
 						}
 						// 别名 "provider:model" → 裸模型名入路由表
 						if i := strings.IndexByte(alias, ':'); i >= 0 {

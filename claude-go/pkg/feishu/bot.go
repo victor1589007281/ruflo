@@ -4226,6 +4226,11 @@ func syncAdapterFor(cfg claudesync.Config, source string) (claudesync.Adapter, e
 	}
 }
 
+// BotConfigToModelConfigJSON 导出给独立网关等复用同一份 BotConfig→modelconfig 映射。
+func BotConfigToModelConfigJSON(cfg *BotConfig) modelconfig.ConfigJSON {
+	return buildModelConfigJSON(cfg)
+}
+
 // buildModelConfigJSON 将 BotConfig 转换为 modelconfig.ConfigJSON。
 func buildModelConfigJSON(cfg *BotConfig) modelconfig.ConfigJSON {
 	var out modelconfig.ConfigJSON
@@ -4234,10 +4239,14 @@ func buildModelConfigJSON(cfg *BotConfig) modelconfig.ConfigJSON {
 		models := make(map[string]modelconfig.ModelConfig, len(p.Models))
 		for alias, mc := range p.Models {
 			models[alias] = modelconfig.ModelConfig{
+				AliasOf:         mc.AliasOf,
 				MaxTokens:       mc.MaxTokens,
 				MaxTurns:        mc.MaxTurns,
 				PromptCacheMode: mc.PromptCacheMode,
 				ContextWindow:   mc.ContextWindow,
+				Vision:          mc.Vision,
+				PDF:             mc.PDF,
+				Video:           mc.Video,
 				Protocol:        mc.Protocol,
 				GatewayProtocol: mc.GatewayProtocol,
 				UpstreamBaseURL: mc.UpstreamBaseURL,

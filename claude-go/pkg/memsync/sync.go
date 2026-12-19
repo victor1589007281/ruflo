@@ -161,6 +161,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if client == nil && !opts.DryRun {
 		client = NewClientFromEnv()
 	}
+	if client != nil && client.CredentialErr != nil && !opts.DryRun {
+		return res, client.CredentialErr
+	}
 
 	for _, path := range paths {
 		mf, err := Load(path)

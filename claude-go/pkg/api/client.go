@@ -60,6 +60,27 @@ func (e *OverloadedError) Error() string { return e.Message }
 // eventType: "retry", "circuit_open", "circuit_close", "fatal"
 type LLMEventFunc func(eventType, detail string)
 
+// ResponsesWSObservation 是一次 Responses WebSocket 调用实际发生的传输观测。
+//
+// 它只描述 WS 这一层: 是否成功用 WS 完成、是否回退到 HTTP /responses、本轮
+// 是否走增量、发送/节省的 item 数、WS 内部重试次数等。网关据此判断特性是否
+// 真正生效，并把回退/失败原因归因到具体请求。失败轮也会带值（Attempts 可能
+// 为 0，表示握手阶段就失败）。
+type ResponsesWSObservation struct {
+	UsedWS         bool   // 最终由 WS 成功完成（未回退 HTTP）
+	FallbackHTTP   bool   // 已尝试回退到 HTTP /responses（成功与否看调用 Status）
+	FallbackReason string // 触发回退的 WS 错误（截断）
+	Delta          bool   // 本轮实际只发送了增量 input
+	Ephemeral      bool   // 本轮未复用池内会话（新建连接）
+	Attempts       int    // WS 内部实际发往上游的回合数
+	SentItems      int    // 本轮实际发送的 input item 数
+	TotalItems     int    // 客户端回显的完整 input item 数
+	DeltaItems     int    // 省掉的 item 数
+	SessionID      string // 实际使用的 Console 会话键
+	ResponseID     string // 成功轮 response.completed 的 id
+	UpstreamStatus string // 上游收尾状态: completed | incomplete | failed ...
+}
+
 // LLMCallRecord 单次 LLM 调用的可观测数据, 用于采集 token / 延迟 / 成败。
 type LLMCallRecord struct {
 	Model       string
@@ -67,6 +88,12 @@ type LLMCallRecord struct {
 	Status      string // "success" | "error" | "retry_success"
 	Stream      bool
 	DurationSec float64
+	// Transport 是本次调用实际完成的传输通道（anthropic / openai /
+	// openai-responses / openai-responses-ws / openai-responses-http）。
+	// 仅在路径能明确判定时填充；为空时由调用方按配置补齐。
+	Transport string
+	// ResponsesWS 仅 Responses WebSocket 路径填充，记录 WS 传输层观测。
+	ResponsesWS *ResponsesWSObservation
 	// TTFTMs: 请求发出 → 首个正文/思考/工具入参增量的毫秒数（仅流式有意义）。
 	// 与 DurationSec 是两个口径：DurationSec 含准入等待与整段生成，TTFTMs 只量
 	// "第一块可见产出什么时候到"。0 = 没有采集到（非流式 / 一帧内容都没有）。
@@ -1200,6 +1227,50 @@ func (c *Client) applyExtraHeaders(httpReq *http.Request) {
 // 的分片键, 每次请求换一个等于把命中率钉死在 0 (见 OpencodeSessionID 注释)。
 // 同一客户端实例的 BaseURL/Model 在一次进程内稳定, 因此同一模型的连续请求
 // 落在同一会话上。ExtraHeaders 里显式给了值时不覆盖。
+// responsesSessionID 取 Client 路径用于提示缓存分片的会话键。
+//
+// 顺序与 applyOpencodeSessionHeader / WS 分支一致: 显式 WSSessionID →
+// ExtraHeaders 的 x-opencode-session → 直连 opencode 时按 BaseURL+Model
+// 派生的稳定会话 ID → 空 (交给 responsesPromptCacheKey 退化到对话指纹)。
+
+// extraHeaderValue 从 ExtraHeaders 读取指定头, 兼容调用方用非规范键名
+// (如直接写 http.Header{"x-opencode-session": ...}) 构造的 map:
+// Header.Get 会把参数规范成 X-Opencode-Session 后查 map, 小写键永远查不到,
+// 曾导致会话 ID 退回指纹、缓存分片与 WS 会话被拆散。这里先试规范查表,
+// 再按大小写不敏感回退扫描。
+func extraHeaderValue(h http.Header, name string) string {
+	if h == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(h.Get(name)); v != "" {
+		return v
+	}
+	for k, vs := range h {
+		if strings.EqualFold(k, name) && len(vs) > 0 {
+			if v := strings.TrimSpace(vs[0]); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func (c *Client) responsesSessionID() string {
+	if c == nil {
+		return ""
+	}
+	if c.WSSessionID != "" {
+		return c.WSSessionID
+	}
+	if v := extraHeaderValue(c.ExtraHeaders, OpencodeSessionHeader); v != "" {
+		return v
+	}
+	if IsOpenCodeUpstream("", c.BaseURL) {
+		return OpencodeSessionID(nil, "direct\n"+c.BaseURL+"\n"+c.Model)
+	}
+	return ""
+}
+
 func (c *Client) applyOpencodeSessionHeader(httpReq *http.Request) {
 	if c == nil || httpReq == nil {
 		return
@@ -1532,6 +1603,7 @@ func (c *Client) StreamMessage(
 	systemPrompt []string,
 	tools []types.APITool,
 	maxTokens int,
+	opts ...types.RequestOptions,
 ) (<-chan types.StreamDelta, <-chan error) {
 	eventCh := make(chan types.StreamDelta, 100)
 	errCh := make(chan error, 1)
@@ -1657,6 +1729,9 @@ func (c *Client) StreamMessage(
 			MaxTokens: maxTokens,
 			Stream:    true,
 		}
+		for _, o := range opts {
+			o.ApplyTo(&req)
+		}
 		if len(tools) > 0 {
 			req.Tools = tools
 			if c.ForceToolChoiceAny {
@@ -1736,6 +1811,9 @@ func (c *Client) StreamMessage(
 			httpReq.Header.Set("x-api-key", effectiveAPIKey)
 			httpReq.Header.Set("anthropic-version", "2023-06-01")
 			httpReq.Header.Set("Authorization", "Bearer "+effectiveAPIKey)
+			if c.isOpenAIResponses() || c.isOpenAIResponsesWS() {
+				httpReq.Header.Set(responsesBetaHeaderKey, responsesBetaHeaderValue)
+			}
 			setTraceHeaders(httpReq, ctx) // trace 四元组 (见 trace.go); 未设置时无副作用
 			c.applyExtraHeaders(httpReq)  // 调用方注入的会话头等 (覆盖默认头)
 
@@ -2232,10 +2310,11 @@ func (c *Client) SendMessage(
 	systemPrompt []string,
 	tools []types.APITool,
 	maxTokens int,
+	opts ...types.RequestOptions,
 ) (*types.APIResponse, error) {
 	ics := c.callChain()
 	if len(ics) == 0 {
-		return c.sendMessageDirect(ctx, messages, systemPrompt, tools, maxTokens)
+		return c.sendMessageDirect(ctx, messages, systemPrompt, tools, maxTokens, opts...)
 	}
 	if err := ValidateCallInterceptors(ics); err != nil {
 		// 链装不起来 = 观测/治理设施坏了。fail-closed: 不偷偷绕过链去发请求。
@@ -2248,7 +2327,7 @@ func (c *Client) SendMessage(
 	}
 	exec := func(ctx context.Context, cl LLMCall) (LLMResult, error) {
 		sinkCtx, sink := withRecordSink(ctx)
-		resp, err := c.sendMessageDirect(sinkCtx, cl.Messages, cl.SystemPrompt, cl.Tools, cl.MaxTokens)
+		resp, err := c.sendMessageDirect(sinkCtx, cl.Messages, cl.SystemPrompt, cl.Tools, cl.MaxTokens, opts...)
 		return LLMResult{Response: resp, Record: sink.snapshot()}, err
 	}
 	res, err := chainCall(ics, exec)(ctx, call)
@@ -2262,6 +2341,7 @@ func (c *Client) sendMessageDirect(
 	systemPrompt []string,
 	tools []types.APITool,
 	maxTokens int,
+	opts ...types.RequestOptions,
 ) (*types.APIResponse, error) {
 	callMeta := llmMetricsFromContext(ctx)
 	traceIDs := trace.From(ctx)
@@ -2349,6 +2429,9 @@ func (c *Client) sendMessageDirect(
 		MaxTokens: maxTokens,
 		Stream:    false,
 	}
+	for _, o := range opts {
+		o.ApplyTo(&req)
+	}
 	if len(tools) > 0 {
 		req.Tools = tools
 	}
@@ -2406,6 +2489,9 @@ func (c *Client) sendMessageDirect(
 		httpReq.Header.Set("x-api-key", effectiveAPIKey)
 		httpReq.Header.Set("anthropic-version", "2023-06-01")
 		httpReq.Header.Set("Authorization", "Bearer "+effectiveAPIKey)
+		if c.isOpenAIResponses() || c.isOpenAIResponsesWS() {
+			httpReq.Header.Set(responsesBetaHeaderKey, responsesBetaHeaderValue)
+		}
 		setTraceHeaders(httpReq, ctx) // trace 四元组 (见 trace.go); 未设置时无副作用
 		c.applyExtraHeaders(httpReq)  // 调用方注入的会话头等 (覆盖默认头)
 
@@ -2686,6 +2772,9 @@ func (c *Client) sendMessageDirect(
 			httpReq.Header.Set("x-api-key", fbAPIKey)
 			httpReq.Header.Set("anthropic-version", "2023-06-01")
 			httpReq.Header.Set("Authorization", "Bearer "+fbAPIKey)
+			if c.isOpenAIResponses() || c.isOpenAIResponsesWS() {
+				httpReq.Header.Set(responsesBetaHeaderKey, responsesBetaHeaderValue)
+			}
 			setTraceHeaders(httpReq, ctx) // 降级路径同样带 trace, 否则 fallback 的调用在网关侧对不上账
 			c.applyExtraHeaders(httpReq)  // 降级路径保持同一会话头
 			resp, err := c.Client.Do(httpReq)

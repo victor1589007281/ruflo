@@ -44,6 +44,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/anthropic/claude-go/pkg/memauth"
 )
 
 // 默认超时。cue 必须足够短：它跑在会话首轮的 PhasePreRequest 上，超过 150ms
@@ -376,6 +378,13 @@ type Client struct {
 	// Backend 记录灰度来源，仅用于"失败告警一次"的语义。空值按 memd 处理。
 	Backend Backend
 
+	// Token 是可选的裸 bearer token；不会进入日志、错误或响应体。
+	Token string
+
+	// CredentialErr 保存显式 token-file 的配置错误。do 会在联网前返回它；
+	// auto 调用方仍按普通 memd 读失败回退本地，宿主进程不在构造期退出。
+	CredentialErr error
+
 	warnOnce sync.Once
 }
 
@@ -414,10 +423,13 @@ func NewFromEnv(getenv func(string) string) *Client {
 	if base == "" {
 		return nil
 	}
+	token, credentialErr := memauth.LoadFromEnv(getenv)
 	return &Client{
-		BaseURL: base,
-		OwnerID: strings.TrimSpace(getenv(EnvMemdOwnerID)),
-		Backend: backend,
+		BaseURL:       base,
+		OwnerID:       strings.TrimSpace(getenv(EnvMemdOwnerID)),
+		Backend:       backend,
+		Token:         token,
+		CredentialErr: credentialErr,
 	}
 }
 
@@ -484,6 +496,9 @@ func (c *Client) do(ctx context.Context, op, method, path string, query url.Valu
 	if base == "" {
 		return fmt.Errorf("memclient %s: %w", op, ErrNotConfigured)
 	}
+	if c.CredentialErr != nil {
+		return fmt.Errorf("memclient %s: %w", op, c.CredentialErr)
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -514,6 +529,9 @@ func (c *Client) do(ctx context.Context, op, method, path string, query url.Valu
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
+	if token := strings.TrimSpace(c.Token); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

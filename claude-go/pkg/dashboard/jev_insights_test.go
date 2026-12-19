@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -177,6 +178,79 @@ func TestDiagnosisTimeoutHistoricalNotWarn(t *testing.T) {
 	}
 	if got := out.Windows["all"].LastTaxonomyAt["timeout"]; got == "" {
 		t.Errorf("LastTaxonomyAt[timeout] empty, want last occurrence")
+	}
+}
+
+func TestTodayWindowUsesLocalMidnight(t *testing.T) {
+	// 2026-12-18 14:00 CST = 06:00 UTC；本地零点 = 2026-12-17 16:00 UTC。
+	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	recs := []jevRecord{
+		mkRecAt("recall", "qa", "2026-12-17T15:59:00Z", 1000, false, nil), // 23:59 CST 昨天
+		mkRecAt("recall", "qa", "2026-12-17T16:01:00Z", 1000, false, nil), // 00:01 CST 今天
+		mkRecAt("recall", "qa", "2026-12-18T05:30:00Z", 1000, false, nil), // 13:30 CST 今天
+	}
+	out := aggregateJevStats(recs, 10)
+	enrichJevStats(out, recs, now)
+	if got := out.Windows["today"].Total; got != 2 {
+		t.Fatalf("today total=%d, want 2", got)
+	}
+	if got := out.Windows["24h"].Total; got != 3 {
+		t.Fatalf("24h total=%d, want 3 (rolling window still compatible)", got)
+	}
+	if len(out.Windows["today"].Daily) != 1 {
+		t.Fatalf("today daily=%+v, want 1 point", out.Windows["today"].Daily)
+	}
+}
+
+func TestDiagnosisPerWindowIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC) // 14:00 CST
+	recs := []jevRecord{
+		// 今天：10 次 recall 全成功。
+		mkRecAt("recall", "qa", "2026-12-18T05:00:00Z", 1000, false, nil),
+		mkRecAt("recall", "qa", "2026-12-18T05:01:00Z", 1000, false, nil),
+		mkRecAt("recall", "qa", "2026-12-18T05:02:00Z", 1000, false, nil),
+		mkRecAt("recall", "qa", "2026-12-18T05:03:00Z", 1000, false, nil),
+		mkRecAt("recall", "qa", "2026-12-18T05:04:00Z", 1000, false, nil),
+		mkRecAt("recall", "qa", "2026-12-18T05:05:00Z", 1000, false, nil),
+		mkRecAt("recall", "qa", "2026-12-18T05:06:00Z", 1000, false, nil),
+		mkRecAt("recall", "qa", "2026-12-18T05:07:00Z", 1000, false, nil),
+		mkRecAt("recall", "qa", "2026-12-18T05:08:00Z", 1000, false, nil),
+		mkRecAt("recall", "qa", "2026-12-18T05:09:00Z", 1000, false, nil),
+		// 昨天：10 次 recall 全超时（今天窗口不应被染红）。
+		mkRecAt("recall", "qa", "2026-12-17T14:00:00Z", 15000, true, map[string]interface{}{"error": "context deadline exceeded"}),
+		mkRecAt("recall", "qa", "2026-12-17T14:01:00Z", 15000, true, map[string]interface{}{"error": "context deadline exceeded"}),
+		mkRecAt("recall", "qa", "2026-12-17T14:02:00Z", 15000, true, map[string]interface{}{"error": "context deadline exceeded"}),
+		mkRecAt("recall", "qa", "2026-12-17T14:03:00Z", 15000, true, map[string]interface{}{"error": "context deadline exceeded"}),
+		mkRecAt("recall", "qa", "2026-12-17T14:04:00Z", 15000, true, map[string]interface{}{"error": "context deadline exceeded"}),
+		mkRecAt("recall", "qa", "2026-12-17T14:05:00Z", 15000, true, map[string]interface{}{"error": "context deadline exceeded"}),
+		mkRecAt("recall", "qa", "2026-12-17T14:06:00Z", 15000, true, map[string]interface{}{"error": "context deadline exceeded"}),
+		mkRecAt("recall", "qa", "2026-12-17T14:07:00Z", 15000, true, map[string]interface{}{"error": "context deadline exceeded"}),
+		mkRecAt("recall", "qa", "2026-12-17T14:08:00Z", 15000, true, map[string]interface{}{"error": "context deadline exceeded"}),
+		mkRecAt("recall", "qa", "2026-12-17T14:09:00Z", 15000, true, map[string]interface{}{"error": "context deadline exceeded"}),
+	}
+	out := aggregateJevStats(recs, 50)
+	enrichJevStats(out, recs, now)
+	out.Service = &JevServiceStatus{Reachable: true, ModelsKnown: true}
+	today := diagnoseJevWindow(out, "today", now)
+	today7 := diagnoseJevWindow(out, "7d", now)
+	has := func(fs []JevFinding, code, sev string) bool {
+		for _, f := range fs {
+			if f.Code == code && f.Severity == sev {
+				return true
+			}
+		}
+		return false
+	}
+	if has(today, "timeout_dominant", "warn") || has(today, "fallback_rate_bad", "bad") {
+		t.Fatalf("today should be clean, got %+v", today)
+	}
+	if !has(today7, "timeout_dominant", "warn") {
+		t.Fatalf("7d should surface yesterday's timeout spike, got %+v", today7)
+	}
+	for _, f := range today {
+		if strings.Contains(f.Detail, "近 7 天") {
+			t.Errorf("today diagnosis leaked 7d wording: %+v", f)
+		}
 	}
 }
 

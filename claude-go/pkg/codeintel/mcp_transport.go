@@ -6,17 +6,19 @@
 //   - sse:    Server-Sent Events 流式推送
 //
 // 启动方式:
-//   claude-go codeintel-mcp-server --repo /path/to/repo
+//
+//	claude-go codeintel-mcp-server --repo /path/to/repo
 //
 // Claude Desktop 配置 (stdio):
-//   {
-//     "mcpServers": {
-//       "code-intel": {
-//         "command": "claude-go",
-//         "args": ["codeintel-mcp-server", "--repo", "/path/to/repo"]
-//       }
-//     }
-//   }
+//
+//	{
+//	  "mcpServers": {
+//	    "code-intel": {
+//	      "command": "claude-go",
+//	      "args": ["codeintel-mcp-server", "--repo", "/path/to/repo"]
+//	    }
+//	  }
+//	}
 package codeintel
 
 import (
@@ -559,12 +561,12 @@ func (s *MCPServerV2) toolsList() []mcpTool {
 		{
 			Name:        "code_intel_init",
 			Description: "Initialize code intelligence for a repository by running GitNexus analyze and Graphify update. Zero LLM tokens consumed during indexing.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"repo_path":{"type":"string","description":"Absolute path to the git repository to index."}},"required":["repo_path"]}`),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"repo_path":{"type":"string","description":"Absolute path to the git repository to index."},"force":{"type":"boolean","description":"Force a full rebuild (gitnexus analyze --force). Use to repair a corrupted graph store/FTS index (invalid UTF-8, inconsistent FTS, WAL damage)."}},"required":["repo_path"]}`),
 		},
 		{
 			Name:        "code_intel_update",
 			Description: "Incrementally update the code intelligence index by re-running GitNexus analyze and Graphify update. Zero LLM tokens consumed.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"repo_path":{"type":"string","description":"Absolute path to the indexed repository."}},"required":["repo_path"]}`),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"repo_path":{"type":"string","description":"Absolute path to the indexed repository."},"force":{"type":"boolean","description":"Force a full rebuild (gitnexus analyze --force). Use to repair a corrupted graph store/FTS index (invalid UTF-8, inconsistent FTS, WAL damage)."}},"required":["repo_path"]}`),
 		},
 		{
 			Name:        "code_intel_status",
@@ -728,7 +730,10 @@ func (s *MCPServerV2) withRepoLock(repoPath string) (func(), error) {
 // 注意：整段执行被 withRepoLock 串行化, 且锁的粒度是「同一仓库」而不是全局 ——
 // 多实例共享 PV 时, 不同仓库可并行, 同仓库只能有一个索引进程。
 func (s *MCPServerV2) toolInit(args json.RawMessage) (string, bool) {
-	var in struct{ RepoPath string `json:"repo_path"` }
+	var in struct {
+		RepoPath string `json:"repo_path"`
+		Force    bool   `json:"force"`
+	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return fmt.Sprintf("parse error: %v", err), true
 	}
@@ -742,6 +747,7 @@ func (s *MCPServerV2) toolInit(args json.RawMessage) (string, bool) {
 	gn.IndexBaseDir = s.IndexBaseDir
 	gn.MaxHeapMB = calcHeapMB(in.RepoPath, s.GitNexusCfg)
 	gn.IndexTimeout = indexTimeout(s.GitNexusCfg)
+	gn.Force = in.Force
 	gf := NewGraphify(in.RepoPath)
 	gf.IndexBaseDir = s.IndexBaseDir
 
@@ -749,6 +755,7 @@ func (s *MCPServerV2) toolInit(args json.RawMessage) (string, bool) {
 	result := map[string]interface{}{
 		"status":         o.StatusOr("initialized"),
 		"repo_path":      in.RepoPath,
+		"force":          in.Force,
 		"gitnexus":       safeMCPResult(o.GitNexus),
 		"gitnexus_error": errMCPString(o.GNErr),
 		"graphify":       safeMCPResult(o.Graphify),
@@ -763,7 +770,10 @@ func (s *MCPServerV2) toolInit(args json.RawMessage) (string, bool) {
 // 注意：GitNexus/Graphify 的 analyze 本身是增量语义, 所以这里没有单独的「增量」实现,
 // 差异仅在返回给模型的 status 文案 (initialized / updated)。
 func (s *MCPServerV2) toolUpdate(args json.RawMessage) (string, bool) {
-	var in struct{ RepoPath string `json:"repo_path"` }
+	var in struct {
+		RepoPath string `json:"repo_path"`
+		Force    bool   `json:"force"`
+	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return fmt.Sprintf("parse error: %v", err), true
 	}
@@ -777,6 +787,7 @@ func (s *MCPServerV2) toolUpdate(args json.RawMessage) (string, bool) {
 	gn.IndexBaseDir = s.IndexBaseDir
 	gn.MaxHeapMB = calcHeapMB(in.RepoPath, s.GitNexusCfg)
 	gn.IndexTimeout = indexTimeout(s.GitNexusCfg)
+	gn.Force = in.Force
 	gf := NewGraphify(in.RepoPath)
 	gf.IndexBaseDir = s.IndexBaseDir
 
@@ -784,6 +795,7 @@ func (s *MCPServerV2) toolUpdate(args json.RawMessage) (string, bool) {
 	result := map[string]interface{}{
 		"status":         o.StatusOr("updated"),
 		"repo_path":      in.RepoPath,
+		"force":          in.Force,
 		"gitnexus":       safeMCPResult(o.GitNexus),
 		"gitnexus_error": errMCPString(o.GNErr),
 		"graphify":       safeMCPResult(o.Graphify),
@@ -795,7 +807,9 @@ func (s *MCPServerV2) toolUpdate(args json.RawMessage) (string, bool) {
 
 // toolStatus 查询索引状态; 固定查 "main" 分支 (GitNexus/Graphify 的索引不做分支隔离)。
 func (s *MCPServerV2) toolStatus(args json.RawMessage) (string, bool) {
-	var in struct{ RepoPath string `json:"repo_path"` }
+	var in struct {
+		RepoPath string `json:"repo_path"`
+	}
 	if err := json.Unmarshal(args, &in); err != nil {
 		return fmt.Sprintf("parse error: %v", err), true
 	}

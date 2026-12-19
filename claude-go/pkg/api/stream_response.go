@@ -23,8 +23,9 @@ func (c *Client) SendMessageStream(
 	systemPrompt []string,
 	tools []types.APITool,
 	maxTokens int,
+	opts ...types.RequestOptions,
 ) (*types.APIResponse, error) {
-	eventCh, errCh := c.StreamMessage(ctx, messages, systemPrompt, tools, maxTokens)
+	eventCh, errCh := c.StreamMessage(ctx, messages, systemPrompt, tools, maxTokens, opts...)
 	acc := newStreamResponseAccumulator()
 	for event := range eventCh {
 		acc.add(event)

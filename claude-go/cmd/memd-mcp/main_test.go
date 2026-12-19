@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -94,7 +95,7 @@ func TestInitializeAndToolsList(t *testing.T) {
 
 	list := m["2"]["result"].(map[string]any)
 	tools, _ := list["tools"].([]any)
-	if len(tools) != 7 {
+	if len(tools) != 8 {
 		t.Fatalf("tools = %d", len(tools))
 	}
 	names := map[string]bool{}
@@ -106,7 +107,7 @@ func TestInitializeAndToolsList(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"memory_search", "memory_read", "memory_write", "entity_resolve",
+		"memory_search", "memory_read", "memory_feedback", "memory_write", "entity_resolve",
 		"memory_promote", "memory_evaluate", "memory_forget",
 	} {
 		if !names[want] {
@@ -118,6 +119,7 @@ func TestInitializeAndToolsList(t *testing.T) {
 func TestToolCallSearchAndRead(t *testing.T) {
 	var mu sync.Mutex
 	var searchBody map[string]any
+	readFeedback := make(chan map[string]string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/mem/search":
@@ -130,6 +132,11 @@ func TestToolCallSearchAndRead(t *testing.T) {
 				t.Errorf("read query = %s", r.URL.RawQuery)
 			}
 			_, _ = w.Write([]byte(`{"id":"mem_1","content":"hello body","trust":"observed"}`))
+		case "/v1/mem/feedback":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			readFeedback <- body
+			_, _ = w.Write([]byte(`{"ok":true}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -167,6 +174,156 @@ func TestToolCallSearchAndRead(t *testing.T) {
 	rtext := read["content"].([]any)[0].(map[string]any)["text"].(string)
 	if !strings.Contains(rtext, "hello body") || !strings.Contains(rtext, "observed") {
 		t.Errorf("read text = %q", rtext)
+	}
+	select {
+	case feedback := <-readFeedback:
+		if feedback["id"] != "mem_1" || feedback["signal"] != "used" || feedback["source"] != memoryReadFeedbackSource {
+			t.Errorf("automatic read feedback = %#v", feedback)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for automatic memory_read feedback")
+	}
+}
+
+func TestToolCallFeedback(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/mem/feedback" || r.Method != http.MethodPost {
+			t.Errorf("feedback request = %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "signal": body["signal"]})
+	}))
+	defer srv.Close()
+
+	responses := runServer(t, memsync.NewClient(srv.URL), "claude-code", "claude-code", []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_feedback","arguments":{"id":"mem_1","signal":"used"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_feedback","arguments":{"id":"mem_2","signal":"WRONG"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_feedback","arguments":{"id":"mem_3","signal":"stale"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_feedback","arguments":{"id":"mem_4","signal":"maybe"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"memory_feedback","arguments":{"signal":"used"}}}`,
+	})
+	m := byID(t, responses)
+	for i, signal := range []string{"used", "wrong", "stale"} {
+		result := m[fmt.Sprint(i+1)]["result"].(map[string]any)
+		if isErr, _ := result["isError"].(bool); isErr {
+			t.Fatalf("feedback %s isError: %#v", signal, result)
+		}
+		text := result["content"].([]any)[0].(map[string]any)["text"].(string)
+		if !strings.Contains(text, signal) {
+			t.Errorf("feedback %s response = %q", signal, text)
+		}
+	}
+	for _, id := range []string{"4", "5"} {
+		result := m[id]["result"].(map[string]any)
+		if isErr, _ := result["isError"].(bool); !isErr {
+			t.Errorf("invalid feedback id=%s must be isError: %#v", id, result)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 3 {
+		t.Fatalf("feedback requests = %d, invalid calls must not use HTTP", len(bodies))
+	}
+	for i, signal := range []string{"used", "wrong", "stale"} {
+		if bodies[i]["signal"] != signal || bodies[i]["source"] != memoryFeedbackSource {
+			t.Errorf("feedback body %d = %#v", i, bodies[i])
+		}
+	}
+}
+
+func TestMemsyncBearerTokenFromEnv(t *testing.T) {
+	const token = "test-only-token"
+	// Never let this test read or print the developer's canonical token file.
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MEMD_TOKEN_FILE", "")
+	var mu sync.Mutex
+	var authorized []bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		authorized = append(authorized, r.Header.Get("Authorization") == "Bearer "+token)
+		mu.Unlock()
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("MEMD_URL", srv.URL)
+	t.Setenv("MEMD_TOKEN", "  "+token+"  ")
+	client := memsync.NewClientFromEnv()
+	_, err := client.Search(context.Background(), memsync.SearchRequest{QueryText: "WAL"})
+	if err == nil {
+		t.Fatal("401 response must return an error")
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("error leaked bearer token: %v", err)
+	}
+
+	t.Setenv("MEMD_TOKEN", "")
+	client = memsync.NewClientFromEnv()
+	_, _ = client.Search(context.Background(), memsync.SearchRequest{QueryText: "WAL"})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(authorized) != 2 || !authorized[0] || authorized[1] {
+		t.Errorf("Authorization presence = %#v, want [true false]", authorized)
+	}
+}
+
+func TestManagementToolsForwardBearerToken(t *testing.T) {
+	const token = "test-only-management-token"
+	var mu sync.Mutex
+	var paths []string
+	var authorized []bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		authorized = append(authorized, r.Header.Get("Authorization") == "Bearer "+token)
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/v1/mem/promote", "/v1/mem/evaluate":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidate_id": "cand_1", "status": "evaluating", "source_id": "mem_1",
+				"target_scope":  []map[string]string{{"kind": "system", "id": "LogDB"}},
+				"reproductions": []any{}, "required": 2,
+			})
+		case "/v1/mem/record":
+			_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true, "id": "mem_1"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := memsync.NewClient(srv.URL)
+	client.Token = token
+	responses := runServer(t, client, "claude-code", "victor", []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_promote","arguments":{"action":"status","candidate_id":"cand_1"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_evaluate","arguments":{"candidate_id":"cand_1","actor":"eval1","result":"pass","session_id":"s-1"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_forget","arguments":{"id":"mem_1"}}}`,
+	})
+	for id, response := range byID(t, responses) {
+		result := response["result"].(map[string]any)
+		if isErr, _ := result["isError"].(bool); isErr {
+			t.Errorf("management tool %s returned error: %#v", id, result)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	wantPaths := []string{"/v1/mem/promote", "/v1/mem/evaluate", "/v1/mem/record"}
+	if len(paths) != len(wantPaths) {
+		t.Fatalf("management request count = %d, want %d", len(paths), len(wantPaths))
+	}
+	for i := range wantPaths {
+		if paths[i] != wantPaths[i] || !authorized[i] {
+			t.Errorf("request %d path/authorized = %q/%v", i, paths[i], authorized[i])
+		}
 	}
 }
 

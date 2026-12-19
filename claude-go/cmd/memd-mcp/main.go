@@ -25,6 +25,8 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/anthropic/claude-go/pkg/memclient"
 	"github.com/anthropic/claude-go/pkg/memsync"
@@ -36,15 +38,24 @@ const (
 	serverVersion   = "0.1.0"
 
 	maxLineBytes = 16 << 20 // 16MB，足够整条记忆正文
+
+	memoryFeedbackSource     = "claude-code:memory_feedback"
+	memoryReadFeedbackSource = "claude-code:memory_read"
+	memoryFeedbackTimeout    = 1500 * time.Millisecond
+	memoryFeedbackQueueSize  = 128
 )
 
 func main() {
 	client := memsync.NewClientFromEnv()
+	if client.CredentialErr != nil {
+		fmt.Fprintf(os.Stderr, "memd-mcp: %v\n", client.CredentialErr)
+		os.Exit(1)
+	}
 	srv := &server{
 		client: client,
-		// 晋升/复现需要类型化响应与 30s 超时，走 memclient；与 memsync
-		// 共用 MEMD_URL（memsync 已补默认值）。
-		mem:   &memclient.Client{BaseURL: client.BaseURL},
+		// 晋升/复现/删除需要类型化响应与较长超时，走 memclient；
+		// 与 memsync 共用 MEMD_URL 和同一套凭据。
+		mem:   newMemClient(client),
 		actor: defaultActor(),
 		owner: defaultOwner(),
 	}
@@ -82,17 +93,25 @@ type server struct {
 	owner string
 }
 
-// memClient 返回晋升/复现客户端。测试或旧构造路径只给了 memsync.Client
-// 时，按同一 BaseURL 惰性派生，保证两套工具打的是同一个 memd。
+// memClient 返回晋升/复现/删除客户端。测试或旧构造路径只给了 memsync.Client
+// 时，按同一 BaseURL 与凭据惰性派生，保证两套工具打的是同一个 memd。
 func (s *server) memClient() *memclient.Client {
 	if s.mem != nil {
 		return s.mem
 	}
-	if s.client == nil {
+	s.mem = newMemClient(s.client)
+	return s.mem
+}
+
+func newMemClient(client *memsync.Client) *memclient.Client {
+	if client == nil {
 		return &memclient.Client{}
 	}
-	s.mem = &memclient.Client{BaseURL: s.client.BaseURL}
-	return s.mem
+	return &memclient.Client{
+		BaseURL:       client.BaseURL,
+		Token:         client.Token,
+		CredentialErr: client.CredentialErr,
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -254,7 +273,7 @@ func toolDefinitions() []toolDef {
 		},
 		{
 			Name:        "memory_read",
-			Description: "按 id 读取一条记忆的正文与元数据。",
+			Description: "按 id 读取一条记忆的正文与元数据。成功读取会自动上报 used（source=claude-code:memory_read），与回答中的引用反馈区分。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -262,6 +281,20 @@ func toolDefinitions() []toolDef {
 					"max_chars": map[string]any{"type": "integer", "minimum": 1, "description": "正文最大字符数"},
 				},
 				"required": []string{"id"},
+			},
+		},
+		{
+			Name:        "memory_feedback",
+			Description: "回传一条共享记忆的使用信号：used=确有帮助，wrong=内容错误，stale=已经过时。读取会自动记 used；此工具用于显式确认或纠错。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id": map[string]any{"type": "string", "description": "记忆 id"},
+					"signal": map[string]any{
+						"type": "string", "enum": []string{"used", "wrong", "stale"}, "description": "反馈信号",
+					},
+				},
+				"required": []string{"id", "signal"},
 			},
 		},
 		{
@@ -452,6 +485,8 @@ func (s *server) handleToolCall(params json.RawMessage) (any, *rpcError) {
 		return s.callSearch(args), nil
 	case "memory_read":
 		return s.callRead(args), nil
+	case "memory_feedback":
+		return s.callFeedback(args), nil
 	case "memory_write":
 		return s.callWrite(args), nil
 	case "entity_resolve":
@@ -519,7 +554,66 @@ func (s *server) callRead(args json.RawMessage) toolResult {
 	if err != nil {
 		return errorResult("memory_read failed: " + err.Error())
 	}
+	// 与内置 memory_read 一致：成功读正文即自动上报 used，但反馈是
+	// best-effort 旁路，不延长读取关键路径，也不影响正文返回。
+	enqueueMemoryReadFeedback(s.client, a.ID)
 	return textResult(formatRead(raw))
+}
+
+type memoryFeedbackJob struct {
+	client *memsync.Client
+	id     string
+}
+
+var (
+	memoryFeedbackOnce  sync.Once
+	memoryFeedbackQueue chan memoryFeedbackJob
+)
+
+// enqueueMemoryReadFeedback 投递到有界队列；队列满时丢弃，反馈永不阻塞读取。
+func enqueueMemoryReadFeedback(client *memsync.Client, id string) {
+	if client == nil || strings.TrimSpace(id) == "" {
+		return
+	}
+	memoryFeedbackOnce.Do(func() {
+		memoryFeedbackQueue = make(chan memoryFeedbackJob, memoryFeedbackQueueSize)
+		go func() {
+			for job := range memoryFeedbackQueue {
+				ctx, cancel := context.WithTimeout(context.Background(), memoryFeedbackTimeout)
+				_, _ = job.client.FeedbackWithSource(ctx, job.id, "used", memoryReadFeedbackSource)
+				cancel()
+			}
+		}()
+	})
+	select {
+	case memoryFeedbackQueue <- memoryFeedbackJob{client: client, id: id}:
+	default:
+	}
+}
+
+func (s *server) callFeedback(args json.RawMessage) toolResult {
+	var a struct {
+		ID     string `json:"id"`
+		Signal string `json:"signal"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil {
+		return errorResult("memory_feedback: invalid arguments: " + err.Error())
+	}
+	a.ID = strings.TrimSpace(a.ID)
+	a.Signal = strings.ToLower(strings.TrimSpace(a.Signal))
+	if a.ID == "" {
+		return errorResult("memory_feedback: id is required")
+	}
+	switch a.Signal {
+	case "used", "wrong", "stale":
+	default:
+		return errorResult("memory_feedback: signal must be used, wrong or stale")
+	}
+	raw, err := s.client.FeedbackWithSource(context.Background(), a.ID, a.Signal, memoryFeedbackSource)
+	if err != nil {
+		return errorResult("memory_feedback failed: " + err.Error())
+	}
+	return textResult(prettyJSON(raw))
 }
 
 func (s *server) callWrite(args json.RawMessage) toolResult {

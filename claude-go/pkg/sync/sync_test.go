@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -26,9 +27,10 @@ func (f *fakeAdapter) Fetch(item ExternalItem) (ExternalItem, error) {
 func TestRunSync(t *testing.T) {
 	repo := t.TempDir()
 	cfg := Config{KnowledgeRepo: repo}
+	original := time.Date(2025, 3, 14, 9, 26, 53, 0, time.UTC)
 	adapter := &fakeAdapter{
 		items: []ExternalItem{
-			{ExternalID: "a", Type: "note", Title: "First Note", URL: "https://example.com/a", UpdatedAt: time.Now().UTC()},
+			{ExternalID: "a", Type: "note", Title: "First Note", URL: "https://example.com/a", UpdatedAt: original},
 		},
 	}
 
@@ -51,6 +53,9 @@ func TestRunSync(t *testing.T) {
 	if item.Path == "" {
 		t.Fatal("index item path empty")
 	}
+	if filepath.Base(item.Path)[:10] != "2025-03-14" {
+		t.Fatalf("path date should come from external UpdatedAt, got %q", item.Path)
+	}
 	abs := filepath.Join(repo, item.Path)
 	data, err := os.ReadFile(abs)
 	if err != nil {
@@ -58,6 +63,14 @@ func TestRunSync(t *testing.T) {
 	}
 	if string(data) == "" {
 		t.Fatal("raw file empty")
+	}
+	if !strings.Contains(string(data), `updated_at: "2025-03-14T09:26:53Z"`) {
+		t.Fatalf("frontmatter should preserve original updated_at, got:\n%s", string(data))
+	}
+	if st, err := os.Stat(abs); err != nil {
+		t.Fatalf("stat raw file failed: %v", err)
+	} else if !st.ModTime().Equal(original) {
+		t.Fatalf("raw file mtime = %v, want %v", st.ModTime().UTC(), original)
 	}
 
 	// 再次同步应无变化

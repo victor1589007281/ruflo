@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -194,5 +195,51 @@ func TestSevereObjectiveTruncationSkipsDecision(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if n := atomic.LoadInt32(attempts); n != 0 {
 		t.Fatalf("decision attempts = %d, want 0 (objective over budget)", n)
+	}
+}
+
+func TestQualityObserverUsesDeepModelAndShortKeepAlive(t *testing.T) {
+	var got map[string]any
+	decide := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{"output_quality": map[string]any{
+				"type": "score", "score": 3.0, "confidence": 0.8,
+			}},
+		})
+	}))
+	t.Cleanup(decide.Close)
+	logSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(logSrv.Close)
+	t.Setenv("CLAUDE_GO_DECISION_QUALITY", "1")
+	t.Setenv("CLAUDE_GO_DECISION_QUALITY_MODEL", "")
+	t.Setenv("CLAUDE_GO_DECISION_DEEP_KEEP_ALIVE", "")
+	t.Setenv("CLAUDE_GO_AGENTDB_URL", logSrv.URL)
+	t.Setenv("CLAUDE_GO_DECISION_URL", decide.URL)
+
+	s := &SwarmOrchestrator{}
+	s.jevScoreOutput(
+		StageResult{Status: TaskCompleted, Output: "a sufficiently long sub-task output"},
+		SubTask{ID: "task-deep", Role: "researcher"},
+		0.7,
+	)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if got != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got == nil {
+		t.Fatal("quality observer did not call decision endpoint")
+	}
+	if got["model"] != "jevk5:4b" {
+		t.Fatalf("model = %v, want jevk5:4b", got["model"])
+	}
+	if got["keep_alive"] != "5m" {
+		t.Fatalf("keep_alive = %v, want 5m", got["keep_alive"])
 	}
 }

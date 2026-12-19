@@ -16,7 +16,10 @@ type GitNexus struct {
 	IndexBaseDir string
 	MaxHeapMB    int           // Node.js V8 最大堆内存（MB），0 表示使用 GitNexus 默认值
 	IndexTimeout time.Duration // analyze 执行超时，0 表示默认 2h
-	paths        *ToolPaths
+	// Force 强制全量重建 (gitnexus analyze --force --index-only): 清理损坏的
+	// 本地图库 / FTS 索引 (如 invalid UTF-8、增量写回不一致、WAL 恢复半写)。
+	Force bool
+	paths *ToolPaths
 }
 
 // NewGitNexus 创建 GitNexus 包装器。
@@ -80,7 +83,12 @@ func (g *GitNexus) Analyze() (*QueryResult, error) {
 	if timeout <= 0 {
 		timeout = 2 * time.Hour
 	}
-	stdout, stderr, err := runWithTimeoutEnv(g.RepoPath, timeout, env, paths.NodePath, paths.GitNexusPath, "analyze", "--index-only", "--worker-timeout", "60", ".")
+	args := []string{paths.GitNexusPath, "analyze"}
+	if g.Force {
+		args = append(args, "--force")
+	}
+	args = append(args, "--index-only", "--worker-timeout", "60", ".")
+	stdout, stderr, err := runWithTimeoutEnv(g.RepoPath, timeout, env, paths.NodePath, args...)
 	combined := append(stderr, '\n')
 	combined = append(combined, stdout...)
 	if err != nil {

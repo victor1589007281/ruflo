@@ -41,7 +41,17 @@ const (
 
 	// ModelScore 是低频高 stakes 打分用的主力模型（P1 swarm qualityGate）。
 	// 选型依据：jeb:4b 在 4B 档里质量/速度最优（准确率 0.759、ECE 0.048、GPU 27ms）。
+	// 保留常量供回退/单独指定；qualityObserver 默认已切到慢档 ModelDeep。
 	ModelScore = "jeb:4b"
+
+	// ModelDeep 是慢档高精度决策模型（jevk5:4b），只用于后台/离线慢路径。
+	// 不加入 WarmModels 保活：首次调用由 Ollaya 按需加载，请求带短 keep_alive
+	// 让它在空闲后自动卸载，避免常驻占用显存。
+	ModelDeep = "jevk5:4b"
+
+	// DefaultKeepAlive 是普通决策请求的 Ollaya 续租时长。慢档模型可在
+	// Client.KeepAlive 显式覆盖为更短值实现按需释放。
+	DefaultKeepAlive = "24h"
 )
 
 // QuestionType 是 Jev 三种问题原语之一。
@@ -63,6 +73,7 @@ const (
 //   - choice：map[label]description（2-255 个）
 //   - score： []string（2-10 级，0 在前）
 //   - noul：  无 criteria
+//
 // 响应的 answer 是 internally-tagged enum（带 "type" 字段），此处 Go 侧用平铺 struct 接。
 type Question struct {
 	// ID 是问题的键（不进 JSON body；由 Decide 用来组装 map[id]question）。
@@ -99,12 +110,12 @@ type Answer struct {
 	// choice 原语
 	Choice string `json:"choice,omitempty"`
 	// score 原语
-	Score  float64  `json:"score,omitempty"`
+	Score  float64           `json:"score,omitempty"`
 	Legend map[string]string `json:"legend,omitempty"`
 	// noul 原语
 	Noul float64 `json:"noul,omitempty"`
 	// choice/score 共有：校准置信度与完整概率分布。
-	Confidence   float64            `json:"confidence,omitempty"`
+	Confidence    float64            `json:"confidence,omitempty"`
 	Probabilities map[string]float64 `json:"probabilities,omitempty"`
 }
 
@@ -143,6 +154,18 @@ type Client struct {
 	Timeout time.Duration
 	// MaxRetries 是对可重试错误（503 QUEUE_FULL、网络抖动、5xx）的最大重试次数。默认 2。
 	MaxRetries int
+	// KeepAlive 覆盖 decide 请求的 keep_alive 字段（如 "5m"）。空时用 24h，
+	// 保持热路径模型常驻；按需慢模型可设短值让 Ollaya 空闲后自动卸载。
+	KeepAlive string
+}
+
+func (c *Client) keepAlive() string {
+	if c != nil {
+		if v := strings.TrimSpace(c.KeepAlive); v != "" {
+			return v
+		}
+	}
+	return DefaultKeepAlive
 }
 
 func (c *Client) base() string {
@@ -211,7 +234,8 @@ func (c *Client) Decide(ctx context.Context, model string, state any, questions 
 		Questions: qm,
 		// 默认 24h 续租：每次真实调用都把模型过期窗口推后一天，
 		// 配合 WarmModels 的 3 分钟心跳，模型在常驻 worker 上实际不会卸载。
-		KeepAlive: "24h",
+		// 慢模型通过 Client.KeepAlive 设短值实现按需加载/自动释放。
+		KeepAlive: c.keepAlive(),
 	}
 	payload, err := json.Marshal(reqBody)
 	if err != nil {

@@ -46,6 +46,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,6 +81,15 @@ const (
 	// 一次被拒的增量、多一次往返。原值 10min 远大于该窗口, 空闲几分钟的对话
 	// 必然踩到。留 120s: 落在实测仍可用的边界内, 越界时仍有全量重试兜底。
 	responsesWSIdleTTL = 120 * time.Second
+	// responsesWSRotateAfter 单条 WS 连接最长复用时间。
+	// 对齐 opencode 的 WEBSOCKET_ROTATE_AFTER_MS (55min): 长连接在 Console /
+	// 中间代理侧有寿命上限, 提前轮换避免请求撞上服务端主动断开; 旋转后的
+	// 下一轮走全量重建上下文, 正确性不受影响 (只损失一次增量)。
+	responsesWSRotateAfter = 55 * time.Minute
+	// responsesBetaHeaderKey/Value 是 opencode 对 Responses 传输 (HTTP+WS) 都带的
+	// 协议版本头。值对齐 opencode openai-responses.ts 的 WEBSOCKET_PROTOCOL_HEADER。
+	responsesBetaHeaderKey   = "openai-beta"
+	responsesBetaHeaderValue = "responses_websockets=2026-02-06"
 	// responsesWSMaxSessions 池内会话上限 (LRU 淘汰最久未用的)。
 	//
 	// 256 而不是 64: 池键含会话 ID, 一个进程要同时服务多个 Claude Code / agent
@@ -95,11 +105,12 @@ const (
 // 对话上下文的生命周期。池由长驻进程 (llmgw / anthropic-gateway / 引擎) 持有,
 // 或在无人注入时用包级默认池。
 type ResponsesWSPool struct {
-	mu       sync.Mutex
-	sessions map[string]*responsesWSSession
-	maxIdle  time.Duration
-	maxSess  int
-	dialer   *websocket.Dialer
+	mu          sync.Mutex
+	sessions    map[string]*responsesWSSession
+	maxIdle     time.Duration
+	rotateAfter time.Duration
+	maxSess     int
+	dialer      *websocket.Dialer
 }
 
 type responsesWSSession struct {
@@ -112,15 +123,27 @@ type responsesWSSession struct {
 	ctxItems []responsesInputItem
 	// respID 是本连接上最后一次 response.completed 的 id; 空 = 不能增量。
 	respID string
-
-	// lastUsed/broken 由池锁下的 sweep/lookup 读取, 同时由持会话锁的一轮写入,
-	// 两把锁并不互相覆盖 —— 用原子量避免数据竞争。
-	lastUsed atomic.Int64 // UnixNano
-	broken   atomic.Bool
+	// lastUsed/broken/connectedAt 由池锁下的 sweep/lookup 读取, 同时由持会话锁
+	// 的一轮写入, 两把锁并不互相覆盖 —— 用原子量避免数据竞争。
+	lastUsed    atomic.Int64 // UnixNano
+	connectedAt atomic.Int64 // UnixNano; 当前 conn 的建连时间 (用于最长复用轮换)
+	broken      atomic.Bool
 }
 
 // touch 记录最近一次使用时间。
 func (s *responsesWSSession) touch() { s.lastUsed.Store(time.Now().UnixNano()) }
+
+// markConnected 记录当前连接的建连时间。
+func (s *responsesWSSession) markConnected() { s.connectedAt.Store(time.Now().UnixNano()) }
+
+// age 返回当前连接已建立多久 (未记录建连时间时视为 0, 不触发轮换)。
+func (s *responsesWSSession) age(now time.Time) time.Duration {
+	t := s.connectedAt.Load()
+	if t == 0 {
+		return 0
+	}
+	return now.Sub(time.Unix(0, t))
+}
 
 // idleFor 返回距最近一次使用过了多久。
 func (s *responsesWSSession) idleFor(now time.Time) time.Duration {
@@ -148,10 +171,11 @@ func NewResponsesWSPool() *ResponsesWSPool {
 	d.Proxy = nil
 	d.HandshakeTimeout = responsesWSHandshakeTimeout
 	return &ResponsesWSPool{
-		sessions: map[string]*responsesWSSession{},
-		maxIdle:  responsesWSIdleTTL,
-		maxSess:  responsesWSMaxSessions,
-		dialer:   &d,
+		sessions:    map[string]*responsesWSSession{},
+		maxIdle:     responsesWSIdleTTL,
+		rotateAfter: responsesWSRotateAfter,
+		maxSess:     responsesWSMaxSessions,
+		dialer:      &d,
 	}
 }
 
@@ -219,13 +243,20 @@ func StreamResponsesWS(
 		cfg.SessionID = OpencodeSessionID(nil, seed)
 	}
 	spec := &responsesWSTurnSpec{
-		model:        rreq.Model,
-		instructions: rreq.Instructions,
-		tools:        rreq.Tools,
-		toolChoice:   rreq.ToolChoice,
-		maxOutput:    rreq.MaxOutputTokens,
-		temperature:  rreq.Temperature,
-		fullInput:    rreq.Input,
+		model:                rreq.Model,
+		instructions:         rreq.Instructions,
+		tools:                rreq.Tools,
+		toolChoice:           rreq.ToolChoice,
+		maxOutput:            rreq.MaxOutputTokens,
+		temperature:          rreq.Temperature,
+		promptCacheKey:       responsesPromptCacheKey(cfg.SessionID, req),
+		reasoning:            rreq.Reasoning,
+		contextManagement:    rreq.ContextManagement,
+		metadata:             rreq.Metadata,
+		serviceTier:          rreq.ServiceTier,
+		promptCacheRetention: rreq.PromptCacheRetention,
+		promptCacheOptions:   rreq.PromptCacheOptions,
+		fullInput:            rreq.Input,
 	}
 	res, err := pool.streamTurn(ctx, cfg, spec, emit)
 	res.SessionID = cfg.SessionID
@@ -250,13 +281,43 @@ func ConversationFingerprint(req types.APIRequest) string {
 // ── 池与连接管理 ────────────────────────────────────────────────────────────
 
 type responsesWSTurnSpec struct {
-	model        string
-	instructions string
-	tools        []responsesTool
-	toolChoice   interface{}
-	maxOutput    int
-	temperature  *float64
-	fullInput    []responsesInputItem
+	model                string
+	instructions         string
+	tools                []responsesTool
+	toolChoice           interface{}
+	maxOutput            int
+	temperature          *float64
+	promptCacheKey       string
+	reasoning            *responsesReasoning
+	contextManagement    json.RawMessage
+	metadata             map[string]string
+	serviceTier          string
+	promptCacheRetention string
+	promptCacheOptions   json.RawMessage
+	fullInput            []responsesInputItem
+}
+
+// request 构造 body 用的 responsesRequest; input 与 previous_response_id 由
+// 本轮模式 (全量/增量) 决定, 其余字段两端都按本轮请求原样发送 —— 切换
+// reasoning 强度、工具等只影响本轮展示/采样配置, 不需要重建已存上下文。
+func (s *responsesWSTurnSpec) request(previousResponseID string, input []responsesInputItem) responsesRequest {
+	return responsesRequest{
+		Model:                s.model,
+		Instructions:         s.instructions,
+		Input:                input,
+		Tools:                s.tools,
+		ToolChoice:           s.toolChoice,
+		MaxOutputTokens:      s.maxOutput,
+		Temperature:          s.temperature,
+		PromptCacheKey:       s.promptCacheKey,
+		PreviousResponseID:   previousResponseID,
+		Reasoning:            s.reasoning,
+		ContextManagement:    s.contextManagement,
+		Metadata:             s.metadata,
+		ServiceTier:          s.serviceTier,
+		PromptCacheRetention: s.promptCacheRetention,
+		PromptCacheOptions:   s.promptCacheOptions,
+	}
 }
 
 // poolKey 把 (端点, 模型, 凭据指纹, 会话) 折成一个池键。
@@ -321,19 +382,13 @@ func (p *ResponsesWSPool) turnWithSession(
 	spec *responsesWSTurnSpec,
 	emit func(types.StreamDelta) error,
 ) (ResponsesWSTurnResult, error) {
-	wantDelta := sess.respID != "" && itemsPrefix(sess.ctxItems, spec.fullInput)
-	deltaItems := 0
-	if wantDelta {
-		deltaItems = len(spec.fullInput) - len(sess.ctxItems)
-		if deltaItems <= 0 {
-			// 客户端回显的历史没有新增 (典型: 上一轮失败后原样重发)。
-			// 只带 previous_response_id 会让模型在没有新输入时续写, 必须发全量。
-			wantDelta = false
-			deltaItems = 0
-		}
+	var deltaItems []responsesInputItem
+	wantDelta := false
+	if sess.respID != "" {
+		deltaItems, wantDelta = responsesDeltaItems(sess.ctxItems, spec.fullInput)
 	}
 
-	res, committed, err := p.runTurn(ctx, sess, cfg, spec, wantDelta, emit)
+	res, committed, err := p.runTurn(ctx, sess, cfg, spec, wantDelta, deltaItems, emit)
 	res.Committed = committed
 	if err == nil {
 		return res, nil
@@ -355,7 +410,7 @@ func (p *ResponsesWSPool) turnWithSession(
 		sess.broken.Store(true)
 		return res, err
 	}
-	res2, committed2, err2 := p.runTurn(ctx, sess, cfg, spec, false, emit)
+	res2, committed2, err2 := p.runTurn(ctx, sess, cfg, spec, false, nil, emit)
 	res2.Committed = committed2
 	res2.Attempts += res.Attempts
 	if err2 != nil {
@@ -385,8 +440,9 @@ func (p *ResponsesWSPool) ephemeralTurn(
 	}
 	sess := &responsesWSSession{conn: conn}
 	sess.touch()
+	sess.markConnected()
 
-	res, committed, err := p.runTurn(ctx, sess, cfg, spec, false, emit)
+	res, committed, err := p.runTurn(ctx, sess, cfg, spec, false, nil, emit)
 	res.Ephemeral = true
 	res.Committed = committed
 	if err != nil {
@@ -415,7 +471,8 @@ func (p *ResponsesWSPool) lookup(key string) *responsesWSSession {
 		p.mu.Unlock()
 		return nil
 	}
-	if sess.broken.Load() || sess.idleFor(time.Now()) > p.maxIdle {
+	now := time.Now()
+	if sess.broken.Load() || sess.idleFor(now) > p.maxIdle || (p.rotateAfter > 0 && sess.age(now) > p.rotateAfter) {
 		delete(p.sessions, key)
 		p.mu.Unlock()
 		// 先摘表再解锁, 然后用 TryLock 关连接: 正在跑的会话不抢锁
@@ -441,7 +498,7 @@ func (p *ResponsesWSPool) sweep() {
 	p.mu.Lock()
 	now := time.Now()
 	for k, sess := range p.sessions {
-		if sess.broken.Load() || sess.idleFor(now) > p.maxIdle {
+		if sess.broken.Load() || sess.idleFor(now) > p.maxIdle || (p.rotateAfter > 0 && sess.age(now) > p.rotateAfter) {
 			delete(p.sessions, k)
 			victims = append(victims, sess)
 		}
@@ -516,6 +573,7 @@ func (p *ResponsesWSPool) reconnect(ctx context.Context, sess *responsesWSSessio
 	sess.conn = conn
 	sess.ctxItems = nil
 	sess.respID = ""
+	sess.markConnected()
 	return nil
 }
 
@@ -531,6 +589,7 @@ func (p *ResponsesWSPool) runTurn(
 	cfg ResponsesWSConfig,
 	spec *responsesWSTurnSpec,
 	deltaMode bool,
+	deltaItems []responsesInputItem,
 	emit func(types.StreamDelta) error,
 ) (ResponsesWSTurnResult, bool, error) {
 	res := ResponsesWSTurnResult{
@@ -551,7 +610,7 @@ func (p *ResponsesWSPool) runTurn(
 	respID := ""
 	if deltaMode {
 		respID = sess.respID
-		items = spec.fullInput[len(sess.ctxItems):]
+		items = deltaItems
 	} else {
 		// 全量: 先清空本地上下文认知, 成功后再以本轮 input 重建。
 		sess.ctxItems = nil
@@ -561,17 +620,8 @@ func (p *ResponsesWSPool) runTurn(
 	res.DeltaItems = res.TotalItems - res.SentItems
 
 	frame := responsesWSFrame{
-		Type: "response.create",
-		responsesRequest: responsesRequest{
-			Model:              spec.model,
-			Instructions:       spec.instructions,
-			Input:              items,
-			Tools:              spec.tools,
-			ToolChoice:         spec.toolChoice,
-			MaxOutputTokens:    spec.maxOutput,
-			Temperature:        spec.temperature,
-			PreviousResponseID: respID,
-		},
+		Type:             "response.create",
+		responsesRequest: spec.request(respID, items),
 	}
 	payload, err := json.Marshal(frame)
 	if err != nil {
@@ -762,6 +812,7 @@ func (p *ResponsesWSPool) dial(ctx context.Context, cfg ResponsesWSConfig) (*web
 	}
 	h.Set("x-opencode-client", client)
 	h.Set("User-Agent", client)
+	h.Set(responsesBetaHeaderKey, responsesBetaHeaderValue)
 
 	// 传播调用方 ctx。gorilla v1.5.0 的 DialContext 只把 ctx.Deadline() 设成
 	// 底层连接的读 deadline, 握手读阻塞时并不观察 ctx 取消, 因此额外给
@@ -842,21 +893,207 @@ func splitWSFrames(data []byte) [][]byte {
 
 // ── 小工具 ──────────────────────────────────────────────────────────────────
 
-// itemsPrefix 判断 prefix 是否是 full 的前缀 (按规范 JSON 字节比较)。
+// itemsPrefix 判断 prefix 是否是 full 的严格前缀 (且 full 有新增 item)。
 //
-// 两侧的 item 都由本包的构造函数产出 (客户端历史经 anthropicToResponses,
-// 助手 item 经翻译器), json.Marshal 对 map 的键序是稳定的, 因此同一语义的
-// item 字节一致。一旦不一致就返回 false —— 退化成本轮全量, 不影响正确性。
+// 不能按原始 JSON 字节比较: 同一语义的助手历史在客户端回显时, tool_use 的
+// arguments 可能是不同键序/空白, assistant message 的 content part 可能带
+// 额外注解 (annotations/logprobs/phase), reasoning item 可能带新 id/status。
+// 字节比较会把这些全部判为失配 → 永远全量, 增量形同虚设 (线上 ws_delta
+// 恒 false / items_saved 恒 0)。
+//
+// 这里对齐 opencode open-responses-continuation.ts 的 comparable():
+//   - 递归规范 JSON (对象键排序, 数值规范化);
+//   - assistant message 只保留 role/content (output_text 归一为 type+text)/phase;
+//   - function_call 只保留 type/call_id/name/arguments, 且 arguments 先解析成
+//     JSON 再规范比较 (键序/空白无关);
+//   - custom_tool_call 只保留 type/call_id/name/input;
+//   - reasoning 只保留 type/summary/encrypted_content。
+//
+// 任何无法规范解析或语义确有差异的情况返回 false, 退化为全量 —— 只损失
+// 上传优化, 不影响正确性。
 func itemsPrefix(prefix, full []responsesInputItem) bool {
-	if len(prefix) == 0 || len(prefix) > len(full) {
-		return false
+	_, ok := responsesDeltaItems(prefix, full)
+	return ok
+}
+
+// isReasoningInputItem 判断一个 input item 是否是 reasoning。
+func isReasoningInputItem(it responsesInputItem) bool {
+	var v struct {
+		Type string `json:"type"`
 	}
-	for i := range prefix {
-		if !bytes.Equal(prefix[i].Raw, full[i].Raw) {
-			return false
+	return json.Unmarshal(it.Raw, &v) == nil && v.Type == "reasoning"
+}
+
+// responsesDeltaItems 求本轮增量真正需要上传的新 item 序列。
+//
+// 除了规范化比较, 还必须容忍两种客户端历史形态:
+//  1. reasoning item 在两侧缺失/多出: Anthropic 客户端回显历史时经常不带
+//     上一轮的 thinking 块, 但 Console 会话上下文里上一轮 response 的
+//     reasoning 输出本来就已经存在 (previous_response_id 保留上游原始输出),
+//     所以两侧 reasoning 都从对齐序列里剔除;
+//  2. 客户端把连续工具循环合并进同一条 assistant/user 消息: 旧 item 的相对
+//     位置会被挪动 (e.g. 新 function_call 插到旧 tool_result 之前、旧 user
+//     文本被挪到末尾), 但所有已发送过的旧 item 仍原样出现在 full 里。
+//
+// 因此按"旧 item 多重集必须被 full 完整覆盖"判定: 只有旧上下文里没有剩余
+// 匹配的 item 才算新内容; 新内容按在 full 中出现的顺序发送, 服务端旧的
+// 时间序上下文保持不变。任一旧 item 在 full 中消失/被改写 (系统提示变化、
+// 历史裁剪、参数修改) 都返回 false 退化为全量。没有新增 item 时也返回 false。
+func responsesDeltaItems(prefix, full []responsesInputItem) ([]responsesInputItem, bool) {
+	remaining := make(map[string]int, len(prefix))
+	oldCount := 0
+	for _, it := range prefix {
+		if isReasoningInputItem(it) {
+			continue
+		}
+		remaining[comparableResponsesItem(it.Raw)]++
+		oldCount++
+	}
+	if oldCount == 0 {
+		return nil, false
+	}
+	var delta []responsesInputItem
+	for _, it := range full {
+		if isReasoningInputItem(it) {
+			continue
+		}
+		key := comparableResponsesItem(it.Raw)
+		if remaining[key] > 0 {
+			remaining[key]--
+			continue
+		}
+		delta = append(delta, it)
+	}
+	for _, n := range remaining {
+		if n > 0 {
+			return nil, false
 		}
 	}
-	return true
+	if len(delta) == 0 {
+		return nil, false
+	}
+	return delta, true
+}
+
+// comparableResponsesItem 把一个 input item 转成规范化比较串。
+func comparableResponsesItem(raw json.RawMessage) string {
+	var v interface{}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return "raw:" + string(raw)
+	}
+	return canonicalJSON(normalizeComparableItem(v))
+}
+
+func normalizeComparableItem(v interface{}) interface{} {
+	m, ok := v.(map[string]interface{})
+	if !ok {
+		return v
+	}
+	typ, _ := m["type"].(string)
+	switch typ {
+	case "message":
+		if role, _ := m["role"].(string); role == "assistant" {
+			out := map[string]interface{}{"role": "assistant"}
+			if content, ok := m["content"]; ok {
+				if arr, ok := content.([]interface{}); ok {
+					cp := make([]interface{}, len(arr))
+					for i, p := range arr {
+						if pm, ok := p.(map[string]interface{}); ok {
+							if pt, _ := pm["type"].(string); pt == "output_text" {
+								cp[i] = map[string]interface{}{"type": "output_text", "text": pm["text"]}
+								continue
+							}
+						}
+						cp[i] = p
+					}
+					out["content"] = cp
+				} else {
+					out["content"] = content
+				}
+			}
+			if phase, ok := m["phase"]; ok {
+				out["phase"] = phase
+			}
+			return out
+		}
+	case "function_call":
+		args := m["arguments"]
+		if str, ok := args.(string); ok {
+			var parsed interface{}
+			if json.Unmarshal([]byte(str), &parsed) == nil {
+				args = parsed
+			}
+		}
+		out := map[string]interface{}{"type": "function_call", "arguments": args}
+		if v, ok := m["call_id"]; ok {
+			out["call_id"] = v
+		}
+		if v, ok := m["name"]; ok {
+			out["name"] = v
+		}
+		return out
+	case "custom_tool_call":
+		out := map[string]interface{}{"type": "custom_tool_call"}
+		for _, k := range []string{"call_id", "name", "input"} {
+			if v, ok := m[k]; ok {
+				out[k] = v
+			}
+		}
+		return out
+	case "reasoning":
+		out := map[string]interface{}{"type": "reasoning"}
+		for _, k := range []string{"summary", "encrypted_content"} {
+			if v, ok := m[k]; ok {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	return m
+}
+
+// canonicalJSON 递归输出键序稳定的 JSON 文本 (对象键按字典序排序)。
+func canonicalJSON(v interface{}) string {
+	switch x := v.(type) {
+	case nil:
+		return "null"
+	case map[string]interface{}:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var b strings.Builder
+		b.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			kb, _ := json.Marshal(k)
+			b.Write(kb)
+			b.WriteByte(':')
+			b.WriteString(canonicalJSON(x[k]))
+		}
+		b.WriteByte('}')
+		return b.String()
+	case []interface{}:
+		var b strings.Builder
+		b.WriteByte('[')
+		for i, e := range x {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(canonicalJSON(e))
+		}
+		b.WriteByte(']')
+		return b.String()
+	default:
+		b, err := json.Marshal(x)
+		if err != nil {
+			return fmt.Sprintf("%v", x)
+		}
+		return string(b)
+	}
 }
 
 func cloneInputItems(in []responsesInputItem) []responsesInputItem {
@@ -926,6 +1163,7 @@ func StreamResponsesHTTP(
 	if err != nil {
 		return err
 	}
+	rreq.PromptCacheKey = responsesPromptCacheKey(sessionID, req)
 	body, err := json.Marshal(rreq)
 	if err != nil {
 		return fmt.Errorf("序列化 Responses 请求失败: %w", err)
@@ -999,6 +1237,7 @@ func CollectResponsesHTTP(
 	if err != nil {
 		return nil, err
 	}
+	rreq.PromptCacheKey = responsesPromptCacheKey(sessionID, req)
 	body, err := json.Marshal(rreq)
 	if err != nil {
 		return nil, fmt.Errorf("序列化 Responses 请求失败: %w", err)
@@ -1054,8 +1293,14 @@ func newResponsesHTTPRequest(
 	req.Header.Set("x-api-key", apiKey)
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("anthropic-version", "2023-06-01")
+	req.Header.Set(responsesBetaHeaderKey, responsesBetaHeaderValue)
 	if sessionID != "" {
+		// 与 WS 握手头保持同源: Console 的会话路由/缓存分片读取
+		// x-opencode-session, 同时 x-opencode-session-id / x-session-affinity
+		// 用于原生会话关联与子会话亲和 (opencode model-request.ts 同形)。
 		req.Header.Set(OpencodeSessionHeader, sessionID)
+		req.Header.Set("x-opencode-session-id", sessionID)
+		req.Header.Set("x-session-affinity", sessionID)
 	}
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
@@ -1074,8 +1319,8 @@ func (c *Client) streamResponsesHTTP(
 	emit func(types.StreamDelta) error,
 ) error {
 	sessionID := c.WSSessionID
-	if sessionID == "" && c.ExtraHeaders != nil {
-		sessionID = strings.TrimSpace(c.ExtraHeaders.Get(OpencodeSessionHeader))
+	if sessionID == "" {
+		sessionID = extraHeaderValue(c.ExtraHeaders, OpencodeSessionHeader)
 	}
 	return StreamResponsesHTTP(ctx, c.streamingHTTPClient(), c.BaseURL, c.APIKey, sessionID, req, emit)
 }
@@ -1083,10 +1328,28 @@ func (c *Client) streamResponsesHTTP(
 // collectResponsesHTTP 是 Client 侧的非流式 HTTP 回退入口。
 func (c *Client) collectResponsesHTTP(ctx context.Context, req types.APIRequest) (*types.APIResponse, error) {
 	sessionID := c.WSSessionID
-	if sessionID == "" && c.ExtraHeaders != nil {
-		sessionID = strings.TrimSpace(c.ExtraHeaders.Get(OpencodeSessionHeader))
+	if sessionID == "" {
+		sessionID = extraHeaderValue(c.ExtraHeaders, OpencodeSessionHeader)
 	}
 	return CollectResponsesHTTP(ctx, c.Client, c.BaseURL, c.APIKey, sessionID, req)
+}
+
+// responsesWSObservationFromTurn 把一轮 WS 传输结果折算成记录侧观测。
+func responsesWSObservationFromTurn(res ResponsesWSTurnResult, used, fallback bool, reason string) *ResponsesWSObservation {
+	return &ResponsesWSObservation{
+		UsedWS:         used,
+		FallbackHTTP:   fallback,
+		FallbackReason: truncateErr(reason, 240),
+		Delta:          res.Delta,
+		Ephemeral:      res.Ephemeral,
+		Attempts:       res.Attempts,
+		SentItems:      res.SentItems,
+		TotalItems:     res.TotalItems,
+		DeltaItems:     res.DeltaItems,
+		SessionID:      res.SessionID,
+		ResponseID:     res.ResponseID,
+		UpstreamStatus: res.Status,
+	}
 }
 
 // streamResponsesWS 是 Client.StreamMessage 的 WebSocket 分支。
@@ -1157,8 +1420,8 @@ func (c *Client) streamResponsesWS(
 	}
 
 	sessionID := c.WSSessionID
-	if sessionID == "" && c.ExtraHeaders != nil {
-		sessionID = strings.TrimSpace(c.ExtraHeaders.Get(OpencodeSessionHeader))
+	if sessionID == "" {
+		sessionID = extraHeaderValue(c.ExtraHeaders, OpencodeSessionHeader)
 	}
 
 	res, err := StreamResponsesWS(ctx, c.WSPool, ResponsesWSConfig{
@@ -1168,6 +1431,10 @@ func (c *Client) streamResponsesWS(
 		SessionID: sessionID,
 	}, req, emit)
 
+	fallbackHTTP := false
+	fallbackReason := ""
+	usedWS := err == nil
+
 	// WS 在**产出任何可见内容之前**失败 → 回退到同端点的 HTTP /responses 重发
 	// 全量。这是 P1 的第二道边界 (第一道是池内的"增量失败→全量重试"):
 	// 握手被拒、Console 单方面关连接、WS 协议错等都会走到这里。
@@ -1175,14 +1442,29 @@ func (c *Client) streamResponsesWS(
 	// 之所以复用同一份 emit: 未提交内容时它什么也没写出 (runTurn 会缓冲到首个
 	// 正文 delta 才 flush), 因此重发不会让客户端看到重复片段。
 	if err != nil && !res.Committed && ctx.Err() == nil {
+		fallbackHTTP = true
+		fallbackReason = err.Error()
 		if ferr := c.streamResponsesHTTP(ctx, req, emit); ferr == nil {
 			err = nil
+			usedWS = false
 			// 实际发往上游的回合 = WS 那些次 + 本次 HTTP 回退。
 			res.Attempts++
 		} else {
+			usedWS = false
 			err = fmt.Errorf("%w (HTTP 回退亦失败: %v)", err, ferr)
 		}
 	}
+
+	if err == nil && fallbackHTTP {
+		streamRec.Transport = ProtocolOpenAIResponses
+	} else if err == nil {
+		streamRec.Transport = ProtocolOpenAIResponsesWS
+	} else if fallbackHTTP {
+		streamRec.Transport = ProtocolOpenAIResponses
+	} else {
+		streamRec.Transport = ProtocolOpenAIResponsesWS
+	}
+	streamRec.ResponsesWS = responsesWSObservationFromTurn(res, usedWS, fallbackHTTP, fallbackReason)
 
 	if res.Attempts > 1 {
 		*streamRetries += res.Attempts - 1
@@ -1322,8 +1604,8 @@ func (c *Client) sendResponsesWSDirect(
 ) (*types.APIResponse, error) {
 	startTS := time.Now()
 	sessionID := c.WSSessionID
-	if sessionID == "" && c.ExtraHeaders != nil {
-		sessionID = strings.TrimSpace(c.ExtraHeaders.Get(OpencodeSessionHeader))
+	if sessionID == "" {
+		sessionID = extraHeaderValue(c.ExtraHeaders, OpencodeSessionHeader)
 	}
 	result, turn, err := CollectResponsesWS(ctx, c.WSPool, ResponsesWSConfig{
 		BaseURL:   c.BaseURL,
@@ -1335,15 +1617,27 @@ func (c *Client) sendResponsesWSDirect(
 	// streamResponsesWS 的同名分支)。非流式没有"已交付内容"的概念, 但仍用
 	// Committed 统一边界: 它只在一轮真正跑完时才为真, 失败轮恒为 false。
 	fallbackRetries := 0
+	fallbackHTTP := false
+	fallbackReason := ""
+	usedWS := err == nil
 	if err != nil && !turn.Committed && ctx.Err() == nil {
+		fallbackHTTP = true
+		fallbackReason = err.Error()
 		fb, ferr := c.collectResponsesHTTP(ctx, req)
 		if ferr == nil {
 			result, err = fb, nil
 			fallbackRetries = 1
+			usedWS = false
 		} else {
+			usedWS = false
 			err = fmt.Errorf("%w (HTTP 回退亦失败: %v)", err, ferr)
 		}
 	}
+	transport := ProtocolOpenAIResponsesWS
+	if fallbackHTTP {
+		transport = ProtocolOpenAIResponses
+	}
+	obs := responsesWSObservationFromTurn(turn, usedWS, fallbackHTTP, fallbackReason)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -1352,6 +1646,8 @@ func (c *Client) sendResponsesWSDirect(
 			Status:       "error",
 			Request:      "messages",
 			DurationSec:  time.Since(startTS).Seconds(),
+			Transport:    transport,
+			ResponsesWS:  obs,
 			Retries:      fallbackRetries,
 			ErrorKind:    classifyErrorKind(0, err.Error()),
 			ErrorMessage: truncateErr(err.Error(), 256),
@@ -1366,6 +1662,7 @@ func (c *Client) sendResponsesWSDirect(
 		rec := LLMCallRecord{
 			Status: "error", Request: "messages",
 			DurationSec: time.Since(startTS).Seconds(), HTTPStatus: 200,
+			Transport: transport, ResponsesWS: obs,
 			Retries:    fallbackRetries,
 			StopReason: result.StopReason, ErrorKind: "degenerate_output",
 			ErrorMessage: truncateErr(degenErr.Error(), 256), GuardWaitSec: guardWaitSec,
@@ -1387,6 +1684,7 @@ func (c *Client) sendResponsesWSDirect(
 	rec := LLMCallRecord{
 		Status: "success", Request: "messages",
 		DurationSec: time.Since(startTS).Seconds(), HTTPStatus: 200,
+		Transport: transport, ResponsesWS: obs,
 		Retries:    fallbackRetries,
 		StopReason: result.StopReason, GuardWaitSec: guardWaitSec,
 	}

@@ -20,11 +20,26 @@ type gatewayRequestTrace struct {
 	id string
 
 	mu             sync.Mutex
+	requestedModel string
 	model          string
 	resolved       string
+	alias          string
+	aliasOf        string
+	provider       string
+	protocol       string
+	transport      string
+	dispatch       string
+	app            string
+	sessionID      string
 	stream         bool
 	attempts       int
 	upstreamStatus int
+
+	apiSeen       bool
+	apiRec        api.LLMCallRecord
+	outputChars   int
+	thinkingChars int
+	toolCalls     int
 }
 
 type gatewayRequestTraceKey struct{}
@@ -65,6 +80,9 @@ func (t *gatewayRequestTrace) setModel(model, resolved string, stream bool) {
 		return
 	}
 	t.mu.Lock()
+	if t.requestedModel == "" {
+		t.requestedModel = model
+	}
 	t.model, t.resolved, t.stream = model, resolved, stream
 	t.mu.Unlock()
 }
@@ -76,6 +94,8 @@ func (t *gatewayRequestTrace) observeAPI(rec api.LLMCallRecord) {
 	t.mu.Lock()
 	t.attempts = rec.Retries + 1
 	t.upstreamStatus = rec.HTTPStatus
+	t.apiSeen = true
+	t.apiRec = rec
 	t.mu.Unlock()
 }
 
@@ -147,6 +167,9 @@ func (g *gateway) handleMessages(w http.ResponseWriter, r *http.Request) {
 	r, tr := newGatewayRequestTrace(r)
 	w.Header().Set("X-Request-ID", tr.id)
 	sw := &gatewayStatusWriter{ResponseWriter: w}
-	defer func() { tr.log(sw.status, started) }()
+	defer func() {
+		tr.log(sw.status, started)
+		g.recordFeatureEvent(tr, sw.status, started)
+	}()
 	g.handleMessagesRequest(sw, r)
 }

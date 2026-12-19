@@ -36,8 +36,13 @@ func main() {
 
 	patterns := splitPatterns(*dir)
 	client := memsync.NewClientFromEnv()
+	if client.CredentialErr != nil {
+		fmt.Fprintf(os.Stderr, "memd-sync: %v\n", client.CredentialErr)
+		os.Exit(1)
+	}
 	if *baseURL != "" {
-		client = memsync.NewClient(*baseURL)
+		// --url only overrides the endpoint; preserve the token-aware client.
+		client.BaseURL = strings.TrimRight(strings.TrimSpace(*baseURL), "/")
 	}
 	opts := memsync.Options{
 		Patterns: patterns,

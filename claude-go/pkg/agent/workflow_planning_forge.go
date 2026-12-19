@@ -227,7 +227,8 @@ const planningForgeOutputContract = `
   }],
   "contracts":[{
     "id":"C1","name":"接口/数据契约名","kind":"http|grpc|event|schema|database|cli|other",
-    "path":"契约涉及路径","definition":"请求/响应字段、状态码、类型与兼容约束","description":"适用范围"
+    "path":"仓库相对文件路径（精确到文件，如 pkg/foo/bar.go）或 METHOD /route（如 POST /v1/messages）；禁止目录/空格说明/全角括号",
+    "definition":"请求/响应字段、状态码、类型与兼容约束","description":"适用范围"
   }],
   "implementation_scope":{
     "allowed_paths":["允许改动的仓库相对路径或 glob"],"forbidden_paths":["禁止改动的路径"],
@@ -261,7 +262,7 @@ const planningForgePatchContract = `
   "documents":[{"op":"upsert|remove","path":"design/product.md","title":"...","kind":"research|product|performance|architecture|testing","markdown":"upsert 时必须给该文档完整正文"}],
   "sources":[{"op":"upsert|remove","title":"...","url":"https://...","note":"..."}],
   "changes":[{"target":"R1","reason":"对应哪条审核意见"}],
-  "warnings":["仍无法裁决的问题"]
+  "warnings":["仍无法裁决的问题（若给出则视为本轮完整未决清单；上一轮已解决的告警不要保留）"]
 }
 后端会按 ID/path/metric/risk 把 patch 合并到 design 完整方案上，未提及内容不会改变。upsert/update 必须给完整条目；remove 只需标识。**不要输出完整方案**，不要逐字重复未改动的文档；changes 由后端 diff 生成，无需伪造。`
 
@@ -281,6 +282,10 @@ const planningForgeRepoRules = `
 `
 
 const planningForgeRevisionRules = `
+外部参考文档（objective 列出 docs/external/ 时）：
+- 需求点名的外部报告已复制到工作区 docs/external/（manifest 中 st=DOC）；必须实际 Read 全文，不能只凭文件名或需求摘述反推。
+- 借鉴项、优先级、目标设计与验收标准要标注对应报告章节/编号；无法在报告中找到依据的结论不得冒充报告原文。
+
 增量修订（objective 说明这是第 N 轮时）：
 - 先完整读取 objective 指出的上一版方案文件（previous/ 下），理解已确认的结论、需求编号、里程碑与来源；不要从零重写。
 - 只针对本轮新增的审核意见与证据改动相关条目；未受影响的需求、里程碑、性能口径与来源必须保留，编号保持稳定。
@@ -301,8 +306,8 @@ const planningForgeRules = `
 8. 不粘贴密钥、令牌或隐私数据；不把第三方网页的长段原文抄进设计文档。
 9. 必须产出集成测试规划报告：documents 中必须包含 design/integration-test-plan.md（kind="testing"），写清测试范围、环境拓扑与依赖、数据/fixture 与清理、入口/退出条件、需求→验收→场景追溯、正向与负向边界、可执行命令与测试路径、未覆盖缺口。
 10. test_scenarios 必须可执行、可判定：P0/P1 场景必须 automated=true 且给出真实可运行的 command 与仓库内 test_path，不得出现待填占位；P0 必须包含 integration/e2e/contract 层场景；P0 与高风险需求必须有 negative 场景；manual 必须写 manual_reason。
-11. 涉及跨模块/接口/数据结构/数据库/CLI 变更时必须给出 contracts（请求/响应字段、类型、状态码与兼容性约束），相关 test_scenarios 关联 contract_id。
-12. 必须给出 implementation_scope（allowed_paths 为具体相对路径或 glob，不得放宽为 . 或 *；forbidden_paths 不得与 allowed_paths 重叠），供开发与提交门禁做确定性范围检查。
+11. 涉及跨模块/接口/数据结构/数据库/CLI 变更时必须给出 contracts（请求/响应字段、类型、状态码与兼容性约束），相关 test_scenarios 关联 contract_id。contracts[].path 只允许仓库相对文件路径（精确到文件，原则上落在 implementation_scope.allowed_paths 内）或 "METHOD /路径"；不得写目录、空格说明、全角括号或把契约解释塞进 path。
+12. 必须给出 implementation_scope（allowed_paths 为具体仓库相对路径或 glob，不得放宽为 . 或 *，也不得写 "METHOD /route" 这类接口标识；forbidden_paths 不得与 allowed_paths 重叠），供开发与提交门禁做确定性范围检查。
 13. 每条 acceptance 至少要有一个 test_scenario 引用（acceptance_refs 形如 R1:1），保证需求→验收→场景→测试可追溯。
 14. 按风险分配测试：P0/高风险场景覆盖正向、负向、边界与失败路径；性能目标给出可测量口径，不用“高性能”等不可验证表述。
 15. 测试命令必须与仓库现有测试框架一致且不依赖未声明的外部服务；若依赖服务，在 integration_tests.environment 写清启动/清理方式或标为 gaps。

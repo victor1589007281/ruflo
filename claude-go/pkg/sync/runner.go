@@ -67,7 +67,9 @@ func RunSync(cfg Config, source string, adapter Adapter) (*Result, error) {
 		if ok && existing.Path != "" {
 			relPath = existing.Path
 		} else {
-			relPath = makeFilePath(source, full.Type, full.ExternalID, full.Title, now)
+			// 新文件用外部条目的原始更新时间做日期前缀, 不用本次同步时间:
+			// 否则历史笔记会在路径里全部标成"今天导入"的日期。
+			relPath = makeFilePath(source, full.Type, full.ExternalID, full.Title, full.UpdatedAt)
 		}
 		absPath := filepath.Join(cfg.KnowledgeRepo, relPath)
 
@@ -79,6 +81,10 @@ func RunSync(cfg Config, source string, adapter Adapter) (*Result, error) {
 			if err := os.WriteFile(absPath, []byte(content), 0o644); err != nil {
 				res.Errors++
 				continue
+			}
+			// 落盘 mtime 也跟随外部原始更新时间, 不留下同步时刻的痕迹。
+			if !full.UpdatedAt.IsZero() {
+				_ = os.Chtimes(absPath, full.UpdatedAt, full.UpdatedAt)
 			}
 			if ok {
 				res.Updated++

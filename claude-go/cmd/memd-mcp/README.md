@@ -1,7 +1,7 @@
 # memd-mcp
 
 Claude Code 侧的 MCP stdio 适配器，把共享记忆库（memd）的
-`memory_search` / `memory_read` / `memory_write` / `entity_resolve` /
+`memory_search` / `memory_read` / `memory_feedback` / `memory_write` / `entity_resolve` /
 `memory_promote` / `memory_evaluate` / `memory_forget` 暴露给模型。
 
 - 传输：stdio，逐行 JSON-RPC 2.0（一帧一行，不需要 Content-Length）。
@@ -31,7 +31,8 @@ go build -o /usr/local/bin/memd-mcp ./cmd/memd-mcp
       "env": {
         "MEMD_URL": "http://127.0.0.1:8080",
         "MEMD_ACTOR": "claude-code",
-        "MEMD_OWNER": "victor"
+        "MEMD_OWNER": "victor",
+        "MEMD_TOKEN_FILE": "/home/victor/.config/memd/token"
       }
     }
   }
@@ -49,6 +50,8 @@ claude mcp add --transport stdio memd -- /usr/local/bin/memd-mcp
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `MEMD_URL` | `http://127.0.0.1:8080` | memd 服务地址 |
+| `MEMD_TOKEN` | 空 | 可选裸 token；设置后优先于文件并发送 `Authorization: Bearer <token>`，不写入日志 |
+| `MEMD_TOKEN_FILE` | `~/.config/memd/token` | token 文件路径；必须是 regular、非 symlink、owner-only（推荐 0600）且只含一个非空 token。显式配置无效时进程明确失败；只有默认文件不存在才匿名兼容 |
 | `MEMD_ACTOR` | `claude-code` | 写入 `provenance.actor` |
 | `MEMD_OWNER` | 同 `MEMD_ACTOR` | 写入 `owner_id` |
 
@@ -58,11 +61,17 @@ claude mcp add --transport stdio memd -- /usr/local/bin/memd-mcp
 |---|---|
 | `memory_search` | `query_text`（必填）、`scope?`、`trust_min?`、`top_k?` |
 | `memory_read` | `id`（必填）、`max_chars?` |
+| `memory_feedback` | `id`（必填）、`signal`（必填，`used`/`wrong`/`stale`） |
 | `memory_write` | `content`（必填）、`kind?`、`scope?`、`trust?`、`confirmed_scope?` |
 | `entity_resolve` | `name`（必填） |
 | `memory_promote` | `id?`、`candidate_id?`、`target_scope?`、`write_id?`、`actor?`、`action?`、`note?` |
 | `memory_evaluate` | `candidate_id`（必填）、`actor`（必填）、`result`（必填，`pass`/`fail`）、`session_id`（必填）、`evidence?` |
 | `memory_forget` | `id`（必填）、`reason?` |
+
+`memory_read` 成功后会通过有界异步队列 best-effort 上报 `used`，来源为
+`claude-code:memory_read`；显式 `memory_feedback` 使用 `claude-code:memory_feedback`。
+Claude Code Stop hook 对回答中实际引用的记忆仍使用 `claude-code-hook`，因此读取与
+引用采用可以分别统计。自动反馈失败不会改变读取结果。
 
 约束：agent 通过 MCP 最多写 `observed` / `inferred` / `imported`；
 `verified` 需要可复现证据，`authoritative` 需要 scope 权威权限，二者在适配器层直接拒绝。

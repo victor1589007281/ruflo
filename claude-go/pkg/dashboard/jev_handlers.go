@@ -74,8 +74,8 @@ type JevStatsResponse struct {
 	// QualityMode 是质量门模式："off" / "dual"（默认观察）。
 	QualityMode string `json:"quality_mode"`
 
-	// Windows 是按时间窗预聚合的结果：24h / 7d / 30d / all。
-	// 前端不再用 recent（可能只有最近几百条）客户端过滤，避免窗口被截断。
+	// Windows 是按时间窗预聚合的结果：today / 24h / 7d / 30d / all。
+	// 前端默认用 today（本地零点起），按全量流水在服务端计算。
 	Windows map[string]JevWindowStats `json:"windows"`
 	// Taxonomy 是全窗口真实失败的原因分类（超时/拒连/上下文溢出/schema/...）。
 	Taxonomy map[string]int `json:"taxonomy"`
@@ -274,6 +274,12 @@ func (s *Server) handleJevStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	stats.Diagnosis = diagnoseJev(stats, now)
+	// 每个时间窗单独跑规则诊断，前端切换窗口时结论与证据同步切换，
+	// 不能拿全窗口/近 7 天的固定诊断套在「今天」上。
+	for key, w := range stats.Windows {
+		w.Diagnosis = diagnoseJevWindow(stats, key, now)
+		stats.Windows[key] = w
+	}
 
 	writeJSON(w, http.StatusOK, stats)
 }

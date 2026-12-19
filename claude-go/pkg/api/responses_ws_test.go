@@ -40,6 +40,8 @@ type fakeConsole struct {
 	frameHook func()
 	// connections 建连次数。
 	connections int32
+	// headers 每次建连记录的握手请求头。
+	headers []http.Header
 }
 
 // setTurnDelay 设置在收到帧后延迟多久才回应, 并在回应前回调 hook。
@@ -56,6 +58,7 @@ type fakeFrame struct {
 	Input              []json.RawMessage `json:"input"`
 	PreviousResponseID string            `json:"previous_response_id"`
 	ToolChoice         any               `json:"tool_choice"`
+	PromptCacheKey     string            `json:"prompt_cache_key"`
 }
 
 func newFakeConsole(t *testing.T) *fakeConsole {
@@ -77,7 +80,16 @@ func (f *fakeConsole) snapshot() []fakeFrame {
 	return append([]fakeFrame(nil), f.frames...)
 }
 
+func (f *fakeConsole) snapshotHeaders() []http.Header {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]http.Header(nil), f.headers...)
+}
+
 func (f *fakeConsole) handle(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.headers = append(f.headers, r.Header.Clone())
+	f.mu.Unlock()
 	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	conn, err := up.Upgrade(w, r, nil)
 	if err != nil {
@@ -165,12 +177,34 @@ func (f *fakeConsole) handle(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		createdSent := false
+		reasoning := ""
+		// REASON 触发: 先回一个 reasoning item (只带 summary, 没有加密载荷),
+		// 模拟 Anthropic 侧拿不到签名、下一轮不会回显 thinking 块的上游。
+		if strings.Contains(lastUserText(fr.Input), "REASON") {
+			reasoning = "先分析问题"
+			rItemID := fmt.Sprintf("rs_%d", seq)
+			_ = writeEvent(map[string]any{"type": "response.created", "response": map[string]any{"id": respID}})
+			createdSent = true
+			_ = writeEvent(map[string]any{"type": "response.output_item.added", "item": map[string]any{
+				"id": rItemID, "type": "reasoning",
+			}})
+			_ = writeEvent(map[string]any{"type": "response.reasoning_summary_text.delta", "item_id": rItemID, "delta": reasoning})
+			_ = writeEvent(map[string]any{"type": "response.output_item.done", "item": map[string]any{
+				"id": rItemID, "type": "reasoning",
+				"summary": []map[string]any{{"type": "summary_text", "text": reasoning}},
+			}})
+			history = append(history, responsesReasoningItem(reasoning, "").Raw)
+		}
+
 		text := fmt.Sprintf("items=%d", len(history))
 		if out := lastToolOutput(fr.Input); out != "" {
 			text = "tool=" + out
 		}
 		itemID := fmt.Sprintf("msg_%d", seq)
-		_ = writeEvent(map[string]any{"type": "response.created", "response": map[string]any{"id": respID}})
+		if !createdSent {
+			_ = writeEvent(map[string]any{"type": "response.created", "response": map[string]any{"id": respID}})
+		}
 		_ = writeEvent(map[string]any{"type": "response.output_item.added", "item": map[string]any{
 			"id": itemID, "type": "message",
 		}})
@@ -180,13 +214,20 @@ func (f *fakeConsole) handle(w http.ResponseWriter, r *http.Request) {
 			"content": []map[string]any{{"type": "output_text", "text": text}},
 		}})
 		history = append(history, responsesAssistantText(text).Raw)
+		output := []map[string]any{{
+			"type": "message", "id": itemID,
+			"content": []map[string]any{{"type": "output_text", "text": text}},
+		}}
+		if reasoning != "" {
+			output = append([]map[string]any{{
+				"type": "reasoning", "id": fmt.Sprintf("rs_%d", seq),
+				"summary": []map[string]any{{"type": "summary_text", "text": reasoning}},
+			}}, output...)
+		}
 		_ = writeEvent(map[string]any{"type": "response.completed", "response": map[string]any{
 			"id": respID, "status": "completed",
-			"usage": map[string]any{"input_tokens": 10, "output_tokens": 2},
-			"output": []map[string]any{{
-				"type": "message", "id": itemID,
-				"content": []map[string]any{{"type": "output_text", "text": text}},
-			}},
+			"usage":  map[string]any{"input_tokens": 10, "output_tokens": 2},
+			"output": output,
 		}})
 		lastID = respID
 	}
@@ -688,5 +729,344 @@ func TestResponsesWS_ImageDelta(t *testing.T) {
 	}
 	if !bytes.Equal(again[1].Raw, imageItem) {
 		t.Fatalf("图片 item 不稳定:\n第一次=%s\n第二次=%s", imageItem, again[1].Raw)
+	}
+}
+
+// TestResponsesWS_PromptCacheKeyBetaHeaderAndSystem 锁定 WS 帧与握手的优化项:
+// prompt_cache_key 来自会话 ID、openai-beta 版本头、系统提示走 developer 消息。
+func TestResponsesWS_PromptCacheKeyBetaHeaderAndSystem(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+	req := userReq(textMsg("user", "hello"))
+	req.System = "你是助手"
+	if _, _, err := runTurn(t, pool, f, req); err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+	frames := f.snapshot()
+	if len(frames) != 1 {
+		t.Fatalf("frames=%d", len(frames))
+	}
+	if frames[0].PromptCacheKey != "sess-test" {
+		t.Fatalf("prompt_cache_key=%q, want sess-test", frames[0].PromptCacheKey)
+	}
+	if frames[0].Instructions != "" {
+		t.Fatalf("顶层 instructions 应为空, got %q", frames[0].Instructions)
+	}
+	if len(frames[0].Input) != 2 {
+		t.Fatalf("input 应为 developer+user 两条, got %d", len(frames[0].Input))
+	}
+	var dev struct {
+		Type    string `json:"type"`
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(frames[0].Input[0], &dev); err != nil || dev.Type != "message" || dev.Role != "developer" || dev.Content != "你是助手" {
+		t.Fatalf("首条 input 应为 developer 消息: %s (err=%v)", frames[0].Input[0], err)
+	}
+	hs := f.snapshotHeaders()
+	if len(hs) != 1 || hs[0].Get("openai-beta") != "responses_websockets=2026-02-06" {
+		t.Fatalf("握手缺 openai-beta 头: %+v", hs)
+	}
+}
+
+// TestResponsesWS_ConnectionRotation 连接超过最长复用时间后应换新连接并发全量。
+func TestResponsesWS_ConnectionRotation(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+	pool.rotateAfter = time.Millisecond
+	if _, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"))); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	req2 := userReq(textMsg("user", "hello"), textMsg("assistant", "items=1"), textMsg("user", "again"))
+	r2, _, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if r2.Delta {
+		t.Fatalf("连接轮换后应发全量, res=%+v", r2)
+	}
+	if got := atomic.LoadInt32(&f.connections); got != 2 {
+		t.Fatalf("连接数=%d, want 2", got)
+	}
+}
+
+// TestItemsPrefixCanonical 增量前缀比较应对语义相同但 JSON 形态不同的 item
+// 归一 (工具参数键序/空白、assistant 文本注解、reasoning 的 id/status 等),
+// 否则客户端回显的历史永远匹配不上, ws_delta 恒为 false。
+func TestItemsPrefixCanonical(t *testing.T) {
+	prefix := []responsesInputItem{
+		responsesItem(map[string]interface{}{"type": "message", "role": "assistant", "content": []map[string]interface{}{{"type": "output_text", "text": "hi"}}}),
+		responsesInputItem{Raw: json.RawMessage(`{"arguments":"{\"b\":2,\"a\":1}","call_id":"call_1","name":"calc","type":"function_call"}`)},
+		responsesInputItem{Raw: json.RawMessage(`{"id":"rs_1","status":"completed","type":"reasoning","summary":[{"type":"summary_text","text":"think"}],"encrypted_content":"ENC"}`)},
+	}
+	full := []responsesInputItem{
+		responsesInputItem{Raw: json.RawMessage(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi","annotations":[],"logprobs":null}],"id":"msg_1","status":"completed"}`)},
+		responsesInputItem{Raw: json.RawMessage(`{"type":"function_call","call_id":"call_1","name":"calc","arguments":"{\n  \"a\": 1,\n  \"b\": 2\n}","id":"fc_1","status":"completed"}`)},
+		responsesInputItem{Raw: json.RawMessage(`{"type":"reasoning","summary":[{"type":"summary_text","text":"think"}],"encrypted_content":"ENC"}`)},
+		responsesInputItem{Raw: json.RawMessage(`{"role":"user","content":[{"type":"input_text","text":"next"}]}`)},
+	}
+	if !itemsPrefix(prefix, full) {
+		t.Fatalf("语义相同的 prefix 应匹配:\nprefix=%v\nfull=%v", prefix, full)
+	}
+	// 前缀条数 >= 全量 (没有新增) 不能增量
+	if itemsPrefix(prefix, prefix) {
+		t.Fatalf("无新增 item 不应走增量")
+	}
+	// 参数值真的不同 → 失配回退全量
+	diff := append([]responsesInputItem(nil), full...)
+	diff[1] = responsesInputItem{Raw: json.RawMessage(`{"type":"function_call","call_id":"call_1","name":"calc","arguments":"{\"a\":9,\"b\":2}"}`)}
+	if itemsPrefix(prefix, diff) {
+		t.Fatalf("参数不同不应匹配")
+	}
+}
+
+// TestResponsesWS_EffortChangeStaysDelta 只切换思考强度 (reasoning) 不应全量:
+// 顶层 reasoning 字段随增量帧原样下发, 已存上下文继续复用。
+func TestResponsesWS_EffortChangeStaysDelta(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	req1 := userReq(textMsg("user", "hello"))
+	req1.OutputConfig = json.RawMessage(`{"effort":"high"}`)
+	r1, _, err := runTurn(t, pool, f, req1)
+	if err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	if r1.Delta || r1.TotalItems != 1 {
+		t.Fatalf("turn1 应全量 res=%+v", r1)
+	}
+
+	req2 := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "items=1"),
+		textMsg("user", "next"),
+	)
+	req2.OutputConfig = json.RawMessage(`{"effort":"xhigh"}`)
+	r2, text2, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if !r2.Delta || r2.SentItems != 1 || r2.TotalItems != 3 || text2 != "items=3" {
+		t.Fatalf("切换思考强度应保持增量, res=%+v text=%q", r2, text2)
+	}
+}
+
+// TestResponsesWS_ModelSwitchForcesFull 切换模型走新池键/新会话, 首轮全量;
+// 同模型后续追加恢复增量。
+func TestResponsesWS_ModelSwitchForcesFull(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	req1 := userReq(textMsg("user", "hello"))
+	r1, _, err := runTurn(t, pool, f, req1)
+	if err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	if r1.Delta || r1.TotalItems != 1 {
+		t.Fatalf("turn1 应全量 res=%+v", r1)
+	}
+
+	req2 := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "items=1"),
+		textMsg("user", "next"),
+	)
+	req2.Model = "other-model"
+	r2, _, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if r2.Delta || r2.SentItems != 3 || r2.TotalItems != 3 {
+		t.Fatalf("切换模型首轮应全量 res=%+v", r2)
+	}
+
+	req3 := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "items=1"),
+		textMsg("user", "next"),
+		textMsg("assistant", "items=3"),
+		textMsg("user", "again"),
+	)
+	req3.Model = "other-model"
+	r3, text3, err := runTurn(t, pool, f, req3)
+	if err != nil {
+		t.Fatalf("turn3: %v", err)
+	}
+	if !r3.Delta || r3.SentItems != 1 || r3.TotalItems != 5 || text3 != "items=5" {
+		t.Fatalf("切换模型后次轮应恢复增量, res=%+v text=%q", r3, text3)
+	}
+}
+
+// TestResponsesWS_MergedToolLoopStaysDelta 线上工具循环里客户端会把新的
+// assistant tool_use / user tool_result 合并进已有的 assistant/user 消息,
+// 使已发送过的旧 item 相对位置发生变化 (但内容未变), 同时把新 tool_result
+// 插到旧 user 文本之前。增量必须只上传真正的新 item (function_call_output),
+// 不能因位置挪动而每轮退化成全量。
+func TestResponsesWS_MergedToolLoopStaysDelta(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	// turn1: 普通文本回复, 建立 [user hello, assistant items=1] 的旧上下文。
+	r1, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello")))
+	if err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	if r1.Delta || r1.TotalItems != 1 {
+		t.Fatalf("turn1 应全量 res=%+v", r1)
+	}
+
+	// turn2: 客户端回显历史并追加触发工具调用的用户文本; 上游回 function_call。
+	req2 := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "items=1"),
+		textMsg("user", "CALL_TOOL"),
+	)
+	r2, _, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if !r2.Delta || r2.SentItems != 1 || r2.TotalItems != 3 {
+		t.Fatalf("turn2 应增量发送 1 item, res=%+v", r2)
+	}
+
+	// turn3: 客户端把 call_2 合入 assistant 消息, 把 tool_result 合入 user 消息
+	// (排在旧文本 CALL_TOOL 之前) —— 旧 item 顺序变化但都还在。
+	callID := "call_2"
+	assistantContent, _ := json.Marshal([]map[string]any{
+		{"type": "text", "text": "items=1"},
+		{"type": "tool_use", "id": callID, "name": "lookup", "input": map[string]any{"word": "BANANA"}},
+	})
+	userContent, _ := json.Marshal([]map[string]any{
+		{"type": "tool_result", "tool_use_id": callID, "content": "ok"},
+		{"type": "text", "text": "CALL_TOOL"},
+	})
+	req3 := userReq(
+		textMsg("user", "hello"),
+		types.APIMessage{Role: "assistant", Content: assistantContent},
+		types.APIMessage{Role: "user", Content: userContent},
+	)
+	r3, text3, err := runTurn(t, pool, f, req3)
+	if err != nil {
+		t.Fatalf("turn3: %v", err)
+	}
+	if !r3.Delta || r3.SentItems != 1 || r3.TotalItems != 5 || text3 != "tool=ok" {
+		t.Fatalf("合并工具循环应只增量发送 tool_result, res=%+v text=%q", r3, text3)
+	}
+}
+
+// TestResponsesWS_ModeSwitchFullOnceThenDelta 模式切换会让请求的系统提示
+// (首条 developer input) 变化, 前缀失配 → 切换后的首轮全量重建上下文;
+// 后续追加轮次自动恢复增量。
+func TestResponsesWS_ModeSwitchFullOnceThenDelta(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	// System 会被翻译为首条 developer input item, 所以每轮 item 数 = system + 历史。
+	req1 := userReq(textMsg("user", "hello"))
+	req1.System = "mode=default"
+	r1, text1, err := runTurn(t, pool, f, req1)
+	if err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	if r1.Delta || r1.TotalItems != 2 || text1 != "items=2" {
+		t.Fatalf("turn1 res=%+v text=%q", r1, text1)
+	}
+
+	// 切换模式: 系统提示变化导致输入前缀失配 → 本轮全量重建上下文。
+	req2 := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "items=2"),
+		textMsg("user", "after switch"),
+	)
+	req2.System = "mode=bypass"
+	r2, text2, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if r2.Delta || r2.SentItems != 4 || r2.TotalItems != 4 || text2 != "items=4" {
+		t.Fatalf("模式切换首轮应全量, res=%+v text=%q", r2, text2)
+	}
+
+	// 模式不变、只是追加 → 增量恢复。
+	req3 := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "items=2"),
+		textMsg("user", "after switch"),
+		textMsg("assistant", "items=4"),
+		textMsg("user", "next"),
+	)
+	req3.System = "mode=bypass"
+	r3, text3, err := runTurn(t, pool, f, req3)
+	if err != nil {
+		t.Fatalf("turn3: %v", err)
+	}
+	if !r3.Delta || r3.SentItems != 1 || r3.TotalItems != 6 || text3 != "items=6" {
+		t.Fatalf("模式切换后次轮应恢复增量, res=%+v text=%q", r3, text3)
+	}
+}
+
+// thinkingAssistantMsg 构造带 thinking 块的助手历史消息 (Anthropic 形态)。
+func thinkingAssistantMsg(thinking, text string) types.APIMessage {
+	content, _ := json.Marshal([]map[string]any{
+		{"type": "thinking", "thinking": thinking},
+		{"type": "text", "text": text},
+	})
+	return types.APIMessage{Role: "assistant", Content: content}
+}
+
+// TestResponsesWS_ClientOmitsReasoningStillDelta 锁定线上真实回显形态:
+// 上游输出 reasoning+message, Anthropic 客户端下一轮只回显 assistant 文本,
+// 不带上一轮 thinking 块 (无签名可回填 / clear_thinking)。服务端上下文里
+// reasoning 输出已由 previous_response_id 保留, 前缀对齐必须忽略它, 否则从
+// 第二轮起 ws_delta 恒 false、items_saved 恒 0。
+func TestResponsesWS_ClientOmitsReasoningStillDelta(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	r1, text1, err := runTurn(t, pool, f, userReq(textMsg("user", "REASON hello")))
+	if err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	// 输入 user 1 条 + 输出 reasoning 1 条 = 2, 文本 items=2。
+	if r1.Delta || r1.TotalItems != 1 || text1 != "items=2" {
+		t.Fatalf("turn1 res=%+v text=%q", r1, text1)
+	}
+
+	// turn2 客户端只回显 assistant 文本, 没有 thinking。
+	req2 := userReq(
+		textMsg("user", "REASON hello"),
+		textMsg("assistant", "items=2"),
+		textMsg("user", "继续"),
+	)
+	r2, text2, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if !r2.Delta || r2.SentItems != 1 || r2.TotalItems != 3 {
+		t.Fatalf("turn2 应只发新 user 的 1 条增量 (跳过去重 reasoning), res=%+v", r2)
+	}
+	if text2 != "items=4" {
+		t.Fatalf("turn2 text=%q (Console 历史应为 user+reasoning+assistant+user=4)", text2)
+	}
+
+	// turn3 客户端回显了 thinking 块 (有签名场景): thinking 转成 reasoning item,
+	// 也不能破坏对齐 —— 仍然只发最新 user 1 条。
+	req3 := userReq(
+		textMsg("user", "REASON hello"),
+		thinkingAssistantMsg("先分析问题", "items=2"),
+		textMsg("user", "继续"),
+		textMsg("assistant", "items=4"),
+		textMsg("user", "再来"),
+	)
+	r3, text3, err := runTurn(t, pool, f, req3)
+	if err != nil {
+		t.Fatalf("turn3: %v", err)
+	}
+	if !r3.Delta || r3.SentItems != 1 || r3.TotalItems != 6 {
+		t.Fatalf("turn3 回显 thinking 时也应增量发送 1/6, res=%+v", r3)
+	}
+	if text3 != "items=6" {
+		t.Fatalf("turn3 text=%q", text3)
 	}
 }

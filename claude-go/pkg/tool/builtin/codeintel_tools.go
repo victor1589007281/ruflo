@@ -26,10 +26,10 @@ type CodeIntelInitTool struct{}
 func NewCodeIntelInitTool() *CodeIntelInitTool { return &CodeIntelInitTool{} }
 
 // Name 返回工具名 "code_intel_init"。
-func (t *CodeIntelInitTool) Name() string                             { return "code_intel_init" }
+func (t *CodeIntelInitTool) Name() string { return "code_intel_init" }
 
 // IsReadOnly 建索引会写 .gitnexus / graphify 产物, 故非只读。
-func (t *CodeIntelInitTool) IsReadOnly(_ json.RawMessage) bool        { return false }
+func (t *CodeIntelInitTool) IsReadOnly(_ json.RawMessage) bool { return false }
 
 // IsConcurrencySafe 全量建索引会写同一份索引目录, 并发调用不安全。
 func (t *CodeIntelInitTool) IsConcurrencySafe(_ json.RawMessage) bool { return false }
@@ -51,7 +51,8 @@ func (t *CodeIntelInitTool) InputSchema() json.RawMessage {
 	return json.RawMessage(`{
 		"type": "object",
 		"properties": {
-			"repo_path": {"type": "string", "description": "Absolute path to the git repository to index."}
+			"repo_path": {"type": "string", "description": "Absolute path to the git repository to index."},
+			"force": {"type": "boolean", "description": "Force a full rebuild (gitnexus analyze --force) to repair a corrupted graph store / FTS index."}
 		},
 		"required": ["repo_path"]
 	}`)
@@ -64,6 +65,7 @@ func (t *CodeIntelInitTool) InputSchema() json.RawMessage {
 func (t *CodeIntelInitTool) Call(ctx context.Context, input json.RawMessage, _ *tool.ToolContext) (*tool.ToolResult, error) {
 	var in struct {
 		RepoPath string `json:"repo_path"`
+		Force    bool   `json:"force"`
 	}
 	if err := json.Unmarshal(input, &in); err != nil {
 		return &tool.ToolResult{Content: fmt.Sprintf("parse error: %v", err), IsError: true}, nil
@@ -71,12 +73,14 @@ func (t *CodeIntelInitTool) Call(ctx context.Context, input json.RawMessage, _ *
 
 	// 统一索引操作(gitnexus analyze + graphify update, 内部并行)
 	gn := codeintel.NewGitNexus(in.RepoPath)
+	gn.Force = in.Force
 	gf := codeintel.NewGraphify(in.RepoPath)
 	o := codeintel.RunIndex(gn, gf)
 
 	result := map[string]interface{}{
 		"status":         o.StatusOr("initialized"),
 		"repo_path":      in.RepoPath,
+		"force":          in.Force,
 		"gitnexus":       safeMap(o.GitNexus),
 		"gitnexus_error": errString(o.GNErr),
 		"graphify":       safeMap(o.Graphify),
@@ -97,10 +101,10 @@ type CodeIntelUpdateTool struct{}
 func NewCodeIntelUpdateTool() *CodeIntelUpdateTool { return &CodeIntelUpdateTool{} }
 
 // Name 返回工具名 "code_intel_update"。
-func (t *CodeIntelUpdateTool) Name() string                             { return "code_intel_update" }
+func (t *CodeIntelUpdateTool) Name() string { return "code_intel_update" }
 
 // IsReadOnly 更新会重写索引产物, 故非只读。
-func (t *CodeIntelUpdateTool) IsReadOnly(_ json.RawMessage) bool        { return false }
+func (t *CodeIntelUpdateTool) IsReadOnly(_ json.RawMessage) bool { return false }
 
 // IsConcurrencySafe 与 init 共用索引目录, 并发不安全。
 func (t *CodeIntelUpdateTool) IsConcurrencySafe(_ json.RawMessage) bool { return false }
@@ -121,7 +125,8 @@ func (t *CodeIntelUpdateTool) InputSchema() json.RawMessage {
 	return json.RawMessage(`{
 		"type": "object",
 		"properties": {
-			"repo_path": {"type": "string", "description": "Absolute path to the indexed repository."}
+			"repo_path": {"type": "string", "description": "Absolute path to the indexed repository."},
+			"force": {"type": "boolean", "description": "Force a full rebuild (gitnexus analyze --force) to repair a corrupted graph store / FTS index."}
 		},
 		"required": ["repo_path"]
 	}`)
@@ -131,6 +136,7 @@ func (t *CodeIntelUpdateTool) InputSchema() json.RawMessage {
 func (t *CodeIntelUpdateTool) Call(ctx context.Context, input json.RawMessage, _ *tool.ToolContext) (*tool.ToolResult, error) {
 	var in struct {
 		RepoPath string `json:"repo_path"`
+		Force    bool   `json:"force"`
 	}
 	if err := json.Unmarshal(input, &in); err != nil {
 		return &tool.ToolResult{Content: fmt.Sprintf("parse error: %v", err), IsError: true}, nil
@@ -138,12 +144,14 @@ func (t *CodeIntelUpdateTool) Call(ctx context.Context, input json.RawMessage, _
 
 	// 统一索引操作(gitnexus analyze + graphify update, 内部并行)
 	gn := codeintel.NewGitNexus(in.RepoPath)
+	gn.Force = in.Force
 	gf := codeintel.NewGraphify(in.RepoPath)
 	o := codeintel.RunIndex(gn, gf)
 
 	result := map[string]interface{}{
 		"status":         o.StatusOr("updated"),
 		"repo_path":      in.RepoPath,
+		"force":          in.Force,
 		"gitnexus":       safeMap(o.GitNexus),
 		"gitnexus_error": errString(o.GNErr),
 		"graphify":       safeMap(o.Graphify),
@@ -164,10 +172,10 @@ type CodeIntelStatusTool struct{}
 func NewCodeIntelStatusTool() *CodeIntelStatusTool { return &CodeIntelStatusTool{} }
 
 // Name 返回工具名 "code_intel_status"。
-func (t *CodeIntelStatusTool) Name() string                             { return "code_intel_status" }
+func (t *CodeIntelStatusTool) Name() string { return "code_intel_status" }
 
 // IsReadOnly 只读索引状态, 不落盘。
-func (t *CodeIntelStatusTool) IsReadOnly(_ json.RawMessage) bool        { return true }
+func (t *CodeIntelStatusTool) IsReadOnly(_ json.RawMessage) bool { return true }
 
 // IsConcurrencySafe 纯查询, 无共享写入。
 func (t *CodeIntelStatusTool) IsConcurrencySafe(_ json.RawMessage) bool { return true }
@@ -231,10 +239,10 @@ type CodeIntelQueryTool struct{}
 func NewCodeIntelQueryTool() *CodeIntelQueryTool { return &CodeIntelQueryTool{} }
 
 // Name 返回工具名 "code_intel_query"。
-func (t *CodeIntelQueryTool) Name() string                             { return "code_intel_query" }
+func (t *CodeIntelQueryTool) Name() string { return "code_intel_query" }
 
 // IsReadOnly 查询只读。
-func (t *CodeIntelQueryTool) IsReadOnly(_ json.RawMessage) bool        { return true }
+func (t *CodeIntelQueryTool) IsReadOnly(_ json.RawMessage) bool { return true }
 
 // IsConcurrencySafe 多个查询可并行发起 (引擎侧各自独立进程)。
 func (t *CodeIntelQueryTool) IsConcurrencySafe(_ json.RawMessage) bool { return true }
@@ -389,10 +397,10 @@ type CodeIntelBranchTool struct{}
 func NewCodeIntelBranchTool() *CodeIntelBranchTool { return &CodeIntelBranchTool{} }
 
 // Name 返回工具名 "code_intel_branch"。
-func (t *CodeIntelBranchTool) Name() string                             { return "code_intel_branch" }
+func (t *CodeIntelBranchTool) Name() string { return "code_intel_branch" }
 
 // IsReadOnly switch / reindex 会改变仓库或索引状态, 故非只读。
-func (t *CodeIntelBranchTool) IsReadOnly(_ json.RawMessage) bool        { return false }
+func (t *CodeIntelBranchTool) IsReadOnly(_ json.RawMessage) bool { return false }
 
 // IsConcurrencySafe 含切分支与重建索引等写动作, 并发不安全。
 func (t *CodeIntelBranchTool) IsConcurrencySafe(_ json.RawMessage) bool { return false }

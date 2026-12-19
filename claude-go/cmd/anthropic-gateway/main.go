@@ -29,6 +29,7 @@ import (
 	"log"
 	"net/http"
 	neturl "net/url"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -36,7 +37,9 @@ import (
 
 	"github.com/anthropic/claude-go/pkg/agent/modelconfig"
 	"github.com/anthropic/claude-go/pkg/api"
+	"github.com/anthropic/claude-go/pkg/basedir"
 	"github.com/anthropic/claude-go/pkg/feishu"
+	"github.com/anthropic/claude-go/pkg/gatewaytelemetry"
 	"github.com/anthropic/claude-go/pkg/hotreload"
 	"github.com/anthropic/claude-go/pkg/httpauth"
 	"github.com/anthropic/claude-go/pkg/types"
@@ -105,6 +108,22 @@ func main() {
 	tryPrefix := *defaultPrefix
 
 	gw := &gateway{registry: registry, resolver: resolver, tryPrefix: tryPrefix}
+
+	// 特性观测: 与 claude-go 其他状态共用 stateDir。写端按进程独占 shard，
+	// 宿主网关与 K8s 网关同时写也不会在同一个文件上竞争。
+	stateDir := strings.TrimSpace(os.Getenv("CLAUDE_GO_STATE_DIR"))
+	if stateDir == "" {
+		stateDir = basedir.ResolveDefault(jsonCfg.StateDir, jsonCfg.Cwd)
+	}
+	gatewayID := strings.TrimSpace(os.Getenv("CLAUDE_GO_GATEWAY_ID"))
+	instanceID := strings.TrimSpace(os.Getenv("CLAUDE_GO_GATEWAY_INSTANCE"))
+	if store, serr := gatewaytelemetry.NewStore(stateDir, responsesWSFeatureID, gatewayID, instanceID); serr != nil {
+		log.Printf("[anthropic-gateway] 特性遥测初始化失败 (feature=%s): %v", responsesWSFeatureID, serr)
+	} else {
+		gw.featureStore = store
+		log.Printf("[anthropic-gateway] 特性遥测已开启 feature=%s gateway=%s instance=%s dir=%s",
+			responsesWSFeatureID, store.Gateway(), store.Instance(), store.Dir())
+	}
 
 	// 配置热加载: providers / models / ai 改了立即生效, 不必重启网关。
 	// 网关的 api.Client 本来就是每请求按 rc 重建的 (buildClient), 所以注册表与解析器
@@ -226,6 +245,10 @@ type gateway struct {
 	// 只记已声明的别名, 于是这张表里永远不会出现网关没有的名字。
 	lastGood map[string]lastGoodEntry
 	lgMu     sync.Mutex
+
+	// featureStore 负责 Responses WebSocket 等网关特性的检测/质量事件落盘。
+	// 为 nil 时（测试或初始化失败）只是不落盘，不影响请求路径。
+	featureStore *gatewaytelemetry.Store
 }
 
 // lastGoodEntry 一次会话级的成功解析记录。
@@ -456,6 +479,12 @@ func validateBlockSupport(messages []types.APIMessage, protocol, alias string) e
 			switch b.Type {
 			case types.ContentBlockText, types.ContentBlockImage, types.ContentBlockToolResult:
 				// 两种翻译协议都能承载
+			case types.ContentBlockVideo:
+				// chat/completions 以 video_url 承载 (仅 native 模型会走到这里);
+				// responses 未验证原生视频块, 正常会在网关前置阶段被抽帧。
+				if protoName(protocol) != "openai" {
+					return fmt.Errorf("模型 %s (%s 协议) 不支持原生 video 内容块 —— 请把模型 video 标为 frames 或改用支持视频的模型", alias, protoName(protocol))
+				}
 			default:
 				return fmt.Errorf("模型 %s (%s 协议) 不支持 %q 内容块 —— PDF/文件类输入请改用 anthropic 协议模型 (如 claude-haiku-5-5)", alias, protoName(protocol), b.Type)
 			}
@@ -486,7 +515,8 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
+	// 视频以 base64 内联时体积膨胀 4/3: 64MB 视频约 85MB JSON, 留出余量到 128MB。
+	body, err := io.ReadAll(io.LimitReader(r.Body, 128<<20))
 	if err != nil {
 		writeError(w, 400, "invalid_request_error", err.Error())
 		return
@@ -523,6 +553,48 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 	// 两者都打印, 才能从日志区分"客户端协议"与"网关选了什么线上形状" —— 否则
 	// openai-responses 与 openai-responses-ws 在日志里长得一模一样。
 	transport := outboundTransport(rc)
+	requestTrace := gatewayRequestTraceFrom(r)
+	requestTrace.setFeatureContext(
+		rc.Alias, rc.ProviderName, rc.AliasOf, rc.Provider, rc.Protocol,
+		transport, transport, gatewayAppLabel(r), requestSessionHeader(r),
+	)
+	// 视频策略: 按 config 的 video 标注决定原生/抽帧/拒绝。
+	//   native  → anthropic 透传 (kimi 官方 coding 端点实测接受 video 块);
+	//             opencode 透传会 400, 视频请求改走 openai 翻译 (video_url);
+	//   frames  → 抽帧为「时间戳 + 图像」有序序列后走原路径;
+	//   none    → 明确 400, 不把视频悄悄丢掉。
+	videoForceOpenAI := false
+	if nVideo := videoBlockCount(req.Messages); nVideo > 0 {
+		plan, verr := resolveVideoPlan(rc.Video, transport, rc.Alias, isOpenCodeUpstream(rc), nVideo)
+		if verr != nil {
+			writeError(w, 400, "unsupported_video", verr.Error())
+			return
+		}
+		if plan.mode == "frames" {
+			transformed, changed, summary, ferr := applyVideoFrames(req.Messages)
+			if ferr != nil {
+				writeError(w, 400, "video_frames_failed", ferr.Error())
+				return
+			}
+			if changed {
+				req.Messages = transformed
+				body, err = replaceBodyMessages(body, transformed)
+				if err != nil {
+					writeError(w, 400, "invalid_request_error", "重写视频抽帧消息失败: "+err.Error())
+					return
+				}
+				log.Printf("[anthropic-gateway] video frames model=%s videos=%d (%s) → %s", rc.Alias, nVideo, summary, protoName(transport))
+			}
+		}
+		if plan.forceOpenAI {
+			// opencode 的 Anthropic 端点不支持原生 video, 同一账户的
+			// chat/completions 接受 video_url; 仅本请求改走翻译路径。
+			transport = "openai"
+			videoForceOpenAI = true
+			requestTrace.setDispatchTransport(transport)
+			log.Printf("[anthropic-gateway] video native via openai translation model=%s videos=%d", rc.Alias, nVideo)
+		}
+	}
 	log.Printf("[anthropic-gateway] request_id=%s app=%s model=%s resolved=%s protocol=%s transport=%s proxy=%s stream=%v messages=%d tools=%d",
 		gatewayRequestTraceFrom(r).id, gatewayAppLabel(r), req.Model, rc.ProviderName, protoName(rc.Protocol), protoName(transport), rc.Proxy, req.Stream, len(req.Messages), len(req.Tools))
 
@@ -548,6 +620,9 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 	// 错误, 但那里报不出**解析后的模型名与协议**, 且流式路径的错误文本到不了
 	// claude CLI (streamMessages 只补 message_stop)。在这里统一 400, 信息带着
 	// 模型与协议, stream/non-stream 走同一条拒绝路径, 响应头未写、随时可 400。
+	if videoForceOpenAI {
+		client.Protocol = "openai"
+	}
 	if err := validateBlockSupport(req.Messages, transport, rc.Alias); err != nil {
 		writeError(w, 400, "unsupported_block", err.Error())
 		return
@@ -568,10 +643,15 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 	// X-Claude-Code-Session-Id (每对话稳定), 原样透传最贴合 opencode 的会话语义;
 	// 该头缺失时兜底生成随机 ID (仍能消除 400, 代价仅是跨请求缓存/路由不共享)。
 	if isOpenCodeUpstream(rc) {
-		client.ExtraHeaders = http.Header{
-			"x-opencode-session": {opencodeSessionID(r, rc.ProviderName+"\n"+strings.Join(extractSystem(req.System), "\n"))},
-			"User-Agent":         {"anthropic-gateway/" + gatewayVersion},
-		}
+		// 必须用 Header.Set 写规范键名: 直接写字面量 map 的 key 是小写
+		// "x-opencode-session", 而 ExtraHeaders.Get 会把入参规范成
+		// X-Opencode-Session 再查 map —— 永远查不到, 导致 responsesSessionID()
+		// 与 WS 池键退回 ConversationFingerprint (gw-*), 每个会话被拆成多个
+		// 缓存分片、WS 段冷启动。Set 让键名规范化, 读写同键。
+		h := http.Header{}
+		h.Set(api.OpencodeSessionHeader, opencodeSessionID(r, rc.ProviderName+"\n"+strings.Join(extractSystem(req.System), "\n")))
+		h.Set("User-Agent", "anthropic-gateway/"+gatewayVersion)
+		client.ExtraHeaders = h
 	}
 
 	// 协议翻译路径的 attempts/status 以 api 层真实调用记录为准，不从下游状态反推。
@@ -603,17 +683,21 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 	ctx, cancel := context.WithTimeout(r.Context(), *upstreamTimeout)
 	defer cancel()
 
+	// thinking / output_config / context_management / metadata / service_tier
+	// 等顶层字段必须随请求传到翻译层, 否则在 main 这里就被截断丢失。
+	requestOpts := types.OptionsFromRequest(req)
 	if req.Stream {
-		if g.streamMessages(ctx, w, client, req.Messages, systemPrompt, req.Tools, maxTokens) {
+		if g.streamMessages(ctx, w, client, req.Messages, systemPrompt, req.Tools, maxTokens, requestTrace, requestOpts) {
 			<-metricDone
 		}
 		return
 	}
-	resp, err := client.SendMessage(ctx, req.Messages, systemPrompt, req.Tools, maxTokens)
+	resp, err := client.SendMessage(ctx, req.Messages, systemPrompt, req.Tools, maxTokens, requestOpts)
 	if err != nil {
 		writeError(w, 502, "upstream_error", err.Error())
 		return
 	}
+	observeResponseOutput(requestTrace, resp)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
 }
@@ -621,8 +705,8 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 // streamMessages 把 api.Client.StreamMessage 返回的 Anthropic StreamDelta 事件
 // 以 SSE 原样转发给 claude CLI, 并补发 message_stop (翻译器只发到 message_delta)。
 // 返回值只表示上游事件流已正常走到关闭；此时调用方才等待最终请求指标。
-func (g *gateway) streamMessages(ctx context.Context, w http.ResponseWriter, client *api.Client, messages []types.APIMessage, systemPrompt []string, tools []types.APITool, maxTokens int) bool {
-	eventCh, errCh := client.StreamMessage(ctx, messages, systemPrompt, tools, maxTokens)
+func (g *gateway) streamMessages(ctx context.Context, w http.ResponseWriter, client *api.Client, messages []types.APIMessage, systemPrompt []string, tools []types.APITool, maxTokens int, trace *gatewayRequestTrace, opts ...types.RequestOptions) bool {
+	eventCh, errCh := client.StreamMessage(ctx, messages, systemPrompt, tools, maxTokens, opts...)
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -682,6 +766,7 @@ func (g *gateway) streamMessages(ctx context.Context, w http.ResponseWriter, cli
 				log.Printf("[anthropic-gateway] SSE 写入失败: %v", err)
 				return false
 			}
+			observeDeltaOutput(trace, delta)
 		}
 	}
 }
@@ -924,7 +1009,8 @@ func (g *gateway) proxyOpenAIFormat(w http.ResponseWriter, r *http.Request, upst
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
+	// 视频以 base64 内联时体积膨胀 4/3: 64MB 视频约 85MB JSON, 留出余量到 128MB。
+	body, err := io.ReadAll(io.LimitReader(r.Body, 128<<20))
 	if err != nil {
 		writeError(w, 400, "invalid_request_error", err.Error())
 		return
@@ -1259,7 +1345,29 @@ func opencodeSessionID(r *http.Request, seed string) string {
 		seed = gatewaySessionSeed() // 进程级兜底: 整个网关进程共用一个会话
 	}
 	sum := sha256.Sum256([]byte(seed))
-	return "gw-" + hex.EncodeToString(sum[:16])
+	return uuidFromHash(sum[:16])
+}
+
+// uuidFromHash 把 16 字节哈希格式化成合法 v4 UUID 字符串。
+// 为什么不直接返回 "gw-<32 hex>": 实测 opencode 对 32 位十六进制 session id
+// 的**视频请求**返回 400 invalid_request (同样的 ID 纯文本请求 200), 换成标准
+// UUID 形态即可通过。会话 ID 只是路由/缓存分片键, 改成 UUID 形态不影响稳定性。
+func uuidFromHash(h []byte) string {
+	var b [16]byte
+	copy(b[:], h)
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	dst := make([]byte, 36)
+	hex.Encode(dst[0:8], b[0:4])
+	dst[8] = '-'
+	hex.Encode(dst[9:13], b[4:6])
+	dst[13] = '-'
+	hex.Encode(dst[14:18], b[6:8])
+	dst[18] = '-'
+	hex.Encode(dst[19:23], b[8:10])
+	dst[23] = '-'
+	hex.Encode(dst[24:36], b[10:16])
+	return string(dst)
 }
 
 var (

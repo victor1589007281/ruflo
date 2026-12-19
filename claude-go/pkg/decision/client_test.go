@@ -191,3 +191,25 @@ func TestLoggerAppendsToAgentDBShape(t *testing.T) {
 		t.Fatalf("unexpected record: %+v", rec)
 	}
 }
+
+func TestDecideKeepAliveOverride(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{"q": map[string]any{"type": "noul", "noul": 0.5}},
+		})
+	}))
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL, KeepAlive: "5m", MaxRetries: -1}
+	if _, err := c.Decide(context.Background(), ModelDeep, "state", []Question{{ID: "q", Type: TypeNoul}}); err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	if got["keep_alive"] != "5m" {
+		t.Fatalf("keep_alive = %v, want 5m", got["keep_alive"])
+	}
+	if got["model"] != ModelDeep {
+		t.Fatalf("model = %v, want %s", got["model"], ModelDeep)
+	}
+}

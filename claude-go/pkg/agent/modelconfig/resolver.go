@@ -199,6 +199,7 @@ func (r *ConfigResolver) resolveAlias(alias string) ResolvedConfig {
 	}
 
 	cfg.ProviderName = entry.ProviderName
+	cfg.AliasOf = entry.AliasOf
 	cfg.Provider = entry.Provider.Name
 	cfg.BaseURL = entry.Provider.BaseURL
 	cfg.APIKey = entry.Provider.APIKey
@@ -210,6 +211,9 @@ func (r *ConfigResolver) resolveAlias(alias string) ResolvedConfig {
 	cfg.UpstreamBaseURL = entry.Params.UpstreamBaseURL
 	cfg.ReasoningPlayback = entry.Params.ReasoningPlayback
 	cfg.ContextWindow = entry.Params.ContextWindow
+	cfg.Vision = entry.Params.Vision
+	cfg.PDF = entry.Params.PDF
+	cfg.Video = entry.Params.Video
 	cfg.Proxy = entry.Params.Proxy
 	cfg.RPM = entry.Params.RPM
 	cfg.MaxParallel = entry.Params.MaxParallel

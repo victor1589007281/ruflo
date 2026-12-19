@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +45,8 @@ func TestBackendFromEnv(t *testing.T) {
 }
 
 func TestNewFromEnv(t *testing.T) {
+	// The default token-file probe must never touch the developer's real HOME.
+	t.Setenv("HOME", t.TempDir())
 	base := map[string]string{EnvMemdURL: "http://127.0.0.1:9999/", EnvMemdOwnerID: "victor"}
 
 	envWith := func(extra map[string]string) func(string) string {
@@ -82,6 +85,31 @@ func TestNewFromEnv(t *testing.T) {
 	}
 	if NewFromEnv(nil) != nil {
 		t.Fatal("getenv 为 nil 时应返回 nil")
+	}
+}
+
+func TestExplicitCredentialErrorStaysLocalToMemoryRequest(t *testing.T) {
+	var requests int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer srv.Close()
+
+	env := map[string]string{
+		EnvMemoryBackend:  "auto",
+		EnvMemdURL:        srv.URL,
+		"MEMD_TOKEN_FILE": filepath.Join(t.TempDir(), "missing"),
+	}
+	c := NewFromEnv(func(key string) string { return env[key] })
+	if c == nil || !c.IsAuto() || c.CredentialErr == nil {
+		t.Fatalf("auto client must retain its explicit credential error: %+v", c)
+	}
+	if _, err := c.Search(context.Background(), SearchRequest{QueryText: "WAL"}); err == nil {
+		t.Fatal("invalid explicit token file must fail the memory request")
+	}
+	if got := atomic.LoadInt32(&requests); got != 0 {
+		t.Fatalf("credential failure must not make an anonymous network request; got %d", got)
 	}
 }
 

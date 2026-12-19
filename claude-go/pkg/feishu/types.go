@@ -646,10 +646,19 @@ type FeishuSection struct {
 // 注意: 别名本身编码了 provider 和实际模型名 (格式 "provider:modelName")，
 // 因此 ProviderModelConfig 不再包含 Alias 和 ProviderName 字段。
 type ProviderModelConfig struct {
+	// AliasOf 声明本条目是另一模型的别名（不是独立新模型）：
+	// 值形如 "opencode:deepseek-v4.1-flash" 或同 provider 裸名。别名继承目标的
+	// 出站地址、凭据、实际模型名与元数据，本条目非零字段作为覆盖（例如只设
+	// gatewayProtocol:"openai-responses-ws" 做灰度）。详见 modelconfig.ModelConfig.AliasOf。
+	AliasOf         string `json:"aliasOf,omitempty"`
 	MaxTokens       int    `json:"maxTokens,omitempty"`
 	MaxTurns        int    `json:"maxTurns,omitempty"`
 	PromptCacheMode string `json:"promptCacheMode,omitempty"`
 	ContextWindow   int    `json:"contextWindow,omitempty"`
+	// Vision / PDF / Video 模型输入能力标注 (见 modelconfig.ModelConfig)。
+	Vision bool   `json:"vision,omitempty"`
+	PDF    bool   `json:"pdf,omitempty"`
+	Video  string `json:"video,omitempty"`
 	// Protocol 出站协议: ""(默认 anthropic /messages) | "openai" (/chat/completions)
 	// | "openai-responses" (/v1/responses, opencode 对 muse-spark 等 Meta 模型推荐)
 	// | "embeddings" (向量) | "systemone" (决策, 概率输出)。
@@ -980,10 +989,14 @@ func (jc *JSONConfig) ToModelConfigJSON() modelconfig.ConfigJSON {
 			models := make(map[string]modelconfig.ModelConfig, len(p.Models))
 			for alias, mc := range p.Models {
 				models[alias] = modelconfig.ModelConfig{
+					AliasOf:              mc.AliasOf,
 					MaxTokens:            mc.MaxTokens,
 					MaxTurns:             mc.MaxTurns,
 					PromptCacheMode:      mc.PromptCacheMode,
 					ContextWindow:        mc.ContextWindow,
+					Vision:               mc.Vision,
+					PDF:                  mc.PDF,
+					Video:                mc.Video,
 					Protocol:             mc.Protocol,
 					GatewayProtocol:      mc.GatewayProtocol,
 					UpstreamBaseURL:      mc.UpstreamBaseURL,

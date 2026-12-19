@@ -35,8 +35,11 @@ const (
 	ContentBlockToolUse    ContentBlockType = "tool_use"
 	ContentBlockToolResult ContentBlockType = "tool_result"
 	ContentBlockThinking   ContentBlockType = "thinking"
-	ContentBlockImage      ContentBlockType = "image"
-	ContentBlockDocument   ContentBlockType = "document"
+	// ContentBlockRedactedThinking 是安全过滤后的加密思考块 (data 字段, 无明文)。
+	ContentBlockRedactedThinking ContentBlockType = "redacted_thinking"
+	ContentBlockImage            ContentBlockType = "image"
+	ContentBlockDocument         ContentBlockType = "document"
+	ContentBlockVideo            ContentBlockType = "video"
 )
 
 // ContentBlock 表示消息中的一个内容块。
@@ -58,8 +61,11 @@ type ContentBlock struct {
 	Content   string `json:"content,omitempty"`
 	IsError   bool   `json:"is_error,omitempty"`
 
-	// thinking 类型的字段
-	Thinking string `json:"thinking,omitempty"`
+	// thinking / redacted_thinking 类型的字段
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	// Data 是 redacted_thinking 的不透明加密载荷。
+	Data string `json:"data,omitempty"`
 
 	// image / document 类型的媒体源 (Anthropic Messages API 格式)
 	Source *MediaSource `json:"source,omitempty"`
@@ -102,7 +108,7 @@ type ContentBlock struct {
 func isKnownContentBlockKey(k string) bool {
 	switch k {
 	case "type", "text", "id", "name", "input", "tool_use_id",
-		"content", "is_error", "thinking", "source":
+		"content", "is_error", "thinking", "signature", "data", "source":
 		return true
 	}
 	return false
@@ -116,9 +122,10 @@ func isKnownContentBlockKey(k string) bool {
 func (c ContentBlock) marshalKnownJSON() ([]byte, error) {
 	if c.Type == ContentBlockThinking {
 		return json.Marshal(struct {
-			Type     ContentBlockType `json:"type"`
-			Thinking string           `json:"thinking"`
-		}{Type: c.Type, Thinking: c.Thinking})
+			Type      ContentBlockType `json:"type"`
+			Thinking  string           `json:"thinking"`
+			Signature string           `json:"signature,omitempty"`
+		}{Type: c.Type, Thinking: c.Thinking, Signature: c.Signature})
 	}
 	type contentBlockAlias ContentBlock
 	return json.Marshal(contentBlockAlias(c))
@@ -189,6 +196,8 @@ func (c *ContentBlock) UnmarshalJSON(data []byte) error {
 		Content   json.RawMessage  `json:"content"`
 		IsError   bool             `json:"is_error"`
 		Thinking  string           `json:"thinking"`
+		Signature string           `json:"signature"`
+		Data      string           `json:"data"`
 		Source    *MediaSource     `json:"source"`
 	}
 	var r rawBlock
@@ -203,6 +212,8 @@ func (c *ContentBlock) UnmarshalJSON(data []byte) error {
 	c.ToolUseID = r.ToolUseID
 	c.IsError = r.IsError
 	c.Thinking = r.Thinking
+	c.Signature = r.Signature
+	c.Data = r.Data
 	c.Source = r.Source
 	c.Content = decodeToolResultContent(r.Content)
 
@@ -816,7 +827,8 @@ const (
 
 // CacheControl Anthropic prompt caching 控制 (顶层自动缓存)。
 type CacheControl struct {
-	Type string `json:"type"` // "ephemeral"
+	Type string `json:"type"`          // "ephemeral"
+	TTL  string `json:"ttl,omitempty"` // "5m" | "1h"
 }
 
 // APIRequest Anthropic Messages API 请求
@@ -831,6 +843,59 @@ type APIRequest struct {
 	StopSequences []string       `json:"stop_sequences,omitempty"`
 	CacheControl  *CacheControl  `json:"cache_control,omitempty"`
 	ToolChoice    *APIToolChoice `json:"tool_choice,omitempty"`
+
+	// 以下字段在 Anthropic Messages 协议里合法, 但旧版 APIRequest 未建模,
+	// 导致经网关翻译为 OpenAI/Responses 请求时被 json.Unmarshal 直接丢弃。
+	// 保留原始 JSON 以便翻译层按目标协议映射 (thinking/output_config →
+	// reasoning, metadata/service_tier 透传, context_management 按协议处理)。
+	Thinking          json.RawMessage `json:"thinking,omitempty"`
+	OutputConfig      json.RawMessage `json:"output_config,omitempty"`
+	ContextManagement json.RawMessage `json:"context_management,omitempty"`
+	Metadata          json.RawMessage `json:"metadata,omitempty"`
+	ServiceTier       string          `json:"service_tier,omitempty"`
+}
+
+// RequestOptions 是 StreamMessage / SendMessage 的可选请求级字段。
+//
+// 这些字段不在位置参数签名里 (避免破坏大量既有调用方), 但经网关翻译的路径
+// 必须能把它们带到协议翻译层; 否则客户端发了 thinking/output_config 等字段,
+// 网关解析后静默丢失, 上游看到的是另一份请求。
+type RequestOptions struct {
+	Thinking          json.RawMessage
+	OutputConfig      json.RawMessage
+	ContextManagement json.RawMessage
+	Metadata          json.RawMessage
+	ServiceTier       string
+}
+
+// OptionsFromRequest 从已解析的 Anthropic 请求提取可选字段。
+func OptionsFromRequest(req APIRequest) RequestOptions {
+	return RequestOptions{
+		Thinking:          req.Thinking,
+		OutputConfig:      req.OutputConfig,
+		ContextManagement: req.ContextManagement,
+		Metadata:          req.Metadata,
+		ServiceTier:       req.ServiceTier,
+	}
+}
+
+// ApplyTo 把可选字段合并到目标 APIRequest (非空值优先)。
+func (o RequestOptions) ApplyTo(req *APIRequest) {
+	if len(o.Thinking) > 0 {
+		req.Thinking = o.Thinking
+	}
+	if len(o.OutputConfig) > 0 {
+		req.OutputConfig = o.OutputConfig
+	}
+	if len(o.ContextManagement) > 0 {
+		req.ContextManagement = o.ContextManagement
+	}
+	if len(o.Metadata) > 0 {
+		req.Metadata = o.Metadata
+	}
+	if o.ServiceTier != "" {
+		req.ServiceTier = o.ServiceTier
+	}
 }
 
 // APIMessage API 格式的消息

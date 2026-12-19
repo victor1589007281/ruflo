@@ -100,4 +100,9 @@ func TestOpencodeSessionID_NormalizesArmKey(t *testing.T) {
 	if x, y := opencodeSessionID(reqWithSession(""), "seed-x"), opencodeSessionID(reqWithSession(""), "seed-y"); x == y {
 		t.Errorf("不同 seed 应派生不同 ID, 都是 %q", x)
 	}
+	// 派生 ID 必须是标准 UUID 形态: opencode 对 32 位十六进制 session id 的
+	// 视频请求会 400 invalid_request, UUID 形态才稳定通过。
+	if len(a) != 36 || a[8] != '-' || a[13] != '-' || a[18] != '-' || a[23] != '-' {
+		t.Errorf("兜底会话 ID 应为 UUID 形态, got %q", a)
+	}
 }

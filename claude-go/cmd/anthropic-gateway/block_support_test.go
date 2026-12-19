@@ -73,3 +73,16 @@ func TestValidateBlockSupport_AssistantHistoryIgnored(t *testing.T) {
 		t.Fatalf("assistant 历史与字符串 content 不该被校验: %v", err)
 	}
 }
+
+// TestValidateBlockSupport_VideoOnlyOnOpenAI: 原生视频块只有 chat/completions
+// 翻译能承载 (video_url); responses 协议必须拒绝, 正常路径会先抽帧。
+func TestValidateBlockSupport_VideoOnlyOnOpenAI(t *testing.T) {
+	vid := `[{"type":"video","source":{"type":"base64","media_type":"video/mp4","data":"AAAA"}},{"type":"text","text":"describe"}]`
+	if err := validateBlockSupport(userMsg(t, vid), "openai", "kimi:k3.1-pro"); err != nil {
+		t.Fatalf("openai 协议应允许 video 块: %v", err)
+	}
+	err := validateBlockSupport(userMsg(t, vid), "openai-responses", "opencode:muse-spark-1.2-contributor")
+	if err == nil || !strings.Contains(err.Error(), "video") {
+		t.Fatalf("responses 协议应拒绝原生 video 块, got %v", err)
+	}
+}

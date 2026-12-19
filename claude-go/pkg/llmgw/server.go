@@ -39,6 +39,12 @@ type Route struct {
 	BaseURL  string // 形如 https://api.kimi.com/coding/v1 (末尾无 /messages)
 	APIKey   string
 	Models   []string // 该 provider 可服务的模型名 (裸名, 不含 "provider:" 前缀)
+	// ModelAliases 声明"客户端模型名 → 出站上游裸模型名"的别名映射。
+	// 键同时放完整别名 ("provider:alias") 与裸别名 ("alias")；值是目标模型的
+	// 裸名（继承实际模型名）。别名不是新模型: route(alias) 选中这条 route,
+	// 出站前把 model 字段改写回目标裸名，同时保留 Route 上继承/覆盖后的
+	// 协议、代理、重试等配置（灰度/AB 场景只覆盖 gatewayProtocol 即可）。
+	ModelAliases map[string]string
 	// Proxy 出站 HTTP 代理 URL。模型级配置: 只有 Proxy 非空的 route 才走代理
 	// (如 muse-spark 大陆不可达, 须经东京 tailnet 代理出口), 直连组 Proxy 为空。
 	// main.go 构建路由时同一 provider 按 Proxy 分组, 保证"没配置代理的模型绝不走代理"。
@@ -279,6 +285,12 @@ func (s *Server) route(model string) *Route {
 		provider, bare = model[:i], model[i+1:]
 	}
 	for j := range routes {
+		// 别名按客户端请求原样匹配（含跨 provider 别名的完整键）。
+		if routes[j].ModelAliases != nil {
+			if _, ok := routes[j].ModelAliases[model]; ok {
+				return &routes[j]
+			}
+		}
 		for _, m := range routes[j].Models {
 			if m == bare && (provider == "" || routes[j].Provider == provider) {
 				return &routes[j]
@@ -294,6 +306,28 @@ func (s *Server) route(model string) *Route {
 		}
 	}
 	return def
+}
+
+// upstreamModel 把客户端请求的模型名解析成出站上游应发的裸模型名。
+//   - 命中 ModelAliases（完整键优先，其次剥掉 provider: 后的裸键）→ 目标裸名
+//   - 未命中别名且带 "provider:" 前缀（前缀必须等于已路由 provider，避免误剥
+//     ollama 这类裸名里自带冒号的 "gemma4:tag"）→ 剥前缀后的裸名
+//   - 其余原样返回
+func upstreamModel(rt *Route, requested string) string {
+	if rt != nil && rt.ModelAliases != nil {
+		if target, ok := rt.ModelAliases[requested]; ok {
+			return target
+		}
+		if i := strings.IndexByte(requested, ':'); i > 0 {
+			if target, ok := rt.ModelAliases[requested[i+1:]]; ok {
+				return target
+			}
+		}
+	}
+	if i := strings.IndexByte(requested, ':'); i > 0 && (rt == nil || requested[:i] == rt.Provider) {
+		return requested[i+1:]
+	}
+	return requested
 }
 
 // clientFor 返回该 route 的出站 http.Client: 配置了 proxy 的 route 用代理客户端,
@@ -397,8 +431,8 @@ func (s *Server) handleMessagesWithPath(w http.ResponseWriter, r *http.Request, 
 	// 会把 "gemma4:" 误剥成 "26b-a4b-it-qat", 上游返回 404。
 	// 判定: 第一个冒号前段必须 == 已路由的 provider 名, 才是前缀形态。
 	outBody := body
-	if i := strings.IndexByte(probe.Model, ':'); i > 0 && probe.Model[:i] == rt.Provider {
-		outBody = stripProviderPrefix(body, probe.Model, probe.Model[i+1:])
+	if target := upstreamModel(rt, probe.Model); target != probe.Model {
+		outBody = stripProviderPrefix(body, probe.Model, target)
 	}
 
 	upstreamURL := strings.TrimRight(rt.BaseURL, "/") + upstreamPath
@@ -660,9 +694,7 @@ func (s *Server) handleResponsesWSTranslated(
 	// 上游 (Console) 只认裸模型名, "opencode:deepseek-v4.1-flash" 原样发过去会
 	// 稳定 400。判定与 HTTP 路径一致 —— 冒号前段必须等于已路由的 provider 名,
 	// 否则 "gemma4:26b-..." 这类裸名里的冒号会被误当成前缀分隔符。
-	if i := strings.IndexByte(req.Model, ':'); i > 0 && req.Model[:i] == rt.Provider {
-		req.Model = req.Model[i+1:]
-	}
+	req.Model = upstreamModel(rt, req.Model)
 	// 无显式会话头时, 种子混入对话首条消息的指纹: 同一段对话后续回合指纹不变
 	// (可继续增量), 不同对话只要开口不同就不会共用同一条 Console 会话。
 	seed := rt.Provider

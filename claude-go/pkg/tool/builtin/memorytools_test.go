@@ -9,11 +9,13 @@ package builtin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/anthropic/claude-go/pkg/memclient"
 	"github.com/anthropic/claude-go/pkg/memory"
 	"github.com/anthropic/claude-go/pkg/tool"
 )
@@ -136,6 +138,20 @@ func Test检索与读取_的id契约(t *testing.T) {
 	body := callMemTool(t, NewMemoryReadTool(s), `{"id":"`+id+`"}`)
 	if !strings.Contains(body, "团队完成了 JD 分析并产出面试题") {
 		t.Fatalf("按索引里的 id=%q 取不回正文:\n%s", id, body)
+	}
+}
+
+func Test检索_显式凭据错误回退本地(t *testing.T) {
+	s := newToolStore(t)
+	s.Add(&memory.MemoryEntry{Content: "凭据故障时的本地回退记忆", Source: "manual", Importance: 0.8})
+	remote := &memclient.Client{
+		BaseURL:       "http://127.0.0.1:1",
+		Backend:       memclient.BackendAuto,
+		CredentialErr: errors.New("test-only credential error"),
+	}
+	out := callMemTool(t, NewMemorySearchToolWithRemote(s, remote), `{"query":"本地回退"}`)
+	if !strings.Contains(out, "凭据故障时的本地回退记忆") || !strings.Contains(out, "<memory_index>") {
+		t.Fatalf("显式凭据错误没有回退到本地记忆:\n%s", out)
 	}
 }
 

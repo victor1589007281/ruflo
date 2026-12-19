@@ -66,6 +66,12 @@ type openAIContentPart struct {
 	ImageURL *struct {
 		URL string `json:"url"`
 	} `json:"image_url,omitempty"`
+	// VideoURL 是 chat/completions 的视频输入 (OpenAI 兼容格式, opencode/glm 等
+	// 实测接受 data:video/mp4;base64,...)。只有模型标注 video:"native" 且经
+	// 网关原生路径时才会出现, 其余模型由网关先抽帧成时间戳+图片。
+	VideoURL *struct {
+		URL string `json:"url"`
+	} `json:"video_url,omitempty"`
 }
 
 type openAIMessage struct {
@@ -239,6 +245,22 @@ func userBlocksToOpenAI(blocks []types.ContentBlock) ([]openAIMessage, error) {
 				}
 				if url != "" {
 					parts = append(parts, openAIContentPart{Type: "image_url", ImageURL: &struct {
+						URL string `json:"url"`
+					}{URL: url}})
+				}
+			}
+		case types.ContentBlockVideo:
+			if b.Source != nil {
+				url := b.Source.URL
+				if b.Source.Type == "base64" && b.Source.Data != "" {
+					mt := b.Source.MediaType
+					if mt == "" {
+						mt = "video/mp4"
+					}
+					url = "data:" + mt + ";base64," + b.Source.Data
+				}
+				if url != "" {
+					parts = append(parts, openAIContentPart{Type: "video_url", VideoURL: &struct {
 						URL string `json:"url"`
 					}{URL: url}})
 				}

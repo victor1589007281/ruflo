@@ -14,16 +14,20 @@
 //   - 入站流式: Responses SSE 事件 → StreamDelta (串行块约束同 openai.go 头注)。
 //
 // 实测 (2026-08-21, 经东京 tailnet 代理) 确认的 SSE 事件序列:
-//   response.created → ... → response.output_item.added (reasoning|message|function_call)
-//   → response.content_part.added → response.output_text.delta/done
-//   → response.function_call_arguments.delta/done → response.output_item.done
-//   → response.completed (带 usage)。期间混有 ping keepalive 帧。
+//
+//	response.created → ... → response.output_item.added (reasoning|message|function_call)
+//	→ response.content_part.added → response.output_text.delta/done
+//	→ response.function_call_arguments.delta/done → response.output_item.done
+//	→ response.completed (带 usage)。期间混有 ping keepalive 帧。
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/anthropic/claude-go/pkg/types"
 )
@@ -69,7 +73,11 @@ type responsesTool struct {
 }
 
 type responsesRequest struct {
-	Model           string               `json:"model"`
+	Model string `json:"model"`
+	// Instructions 保留字段但不再由 anthropicToResponses 填充: 系统提示词
+	// 改放进 input 首条 developer 消息 (见 anthropicToResponses)。顶层
+	// instructions 在 GPT-6.2 一类模型上不参与提示缓存 (opencode 实测),
+	// 放进 input 才能让系统提示作为可缓存前缀的一部分。
 	Instructions    string               `json:"instructions,omitempty"`
 	Input           []responsesInputItem `json:"input"`
 	Tools           []responsesTool      `json:"tools,omitempty"`
@@ -77,9 +85,34 @@ type responsesRequest struct {
 	MaxOutputTokens int                  `json:"max_output_tokens,omitempty"`
 	Stream          bool                 `json:"stream,omitempty"`
 	Temperature     *float64             `json:"temperature,omitempty"`
+	// PromptCacheKey 是上游的提示缓存分片键 (OpenAI 限制 ≤64 字符)。
+	// 与 x-opencode-session 同源, 保证同一会话的连续请求落在同一缓存分片;
+	// 缺省不传, 由上游自行分片。
+	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
 	// PreviousResponseID 仅 WebSocket 会话增量模式使用: 指向同一连接上
 	// 上一轮 response.completed 的 id, 让 Console 从它的会话上下文续读。
 	PreviousResponseID string `json:"previous_response_id,omitempty"`
+	// Reasoning 由 Anthropic thinking + output_config.effort 翻译而来。
+	// 之前这两项在 api 层被静默丢弃, 上游只能按模型默认档位推理。
+	Reasoning *responsesReasoning `json:"reasoning,omitempty"`
+	// ContextManagement 仅在调用方给的是 Responses 数组形态时透传
+	// (opencode 的 context_management 是 [{type:"compaction",...}] 数组)。
+	// Anthropic 的对象形态 ({edits:[...]}) 没有 Responses wire 对应物,
+	// 不能把对象直接发过去 (上游按数组校验会 400)。
+	ContextManagement json.RawMessage `json:"context_management,omitempty"`
+	// Metadata / ServiceTier 是 Responses 原生支持的请求级字段。
+	Metadata    map[string]string `json:"metadata,omitempty"`
+	ServiceTier string            `json:"service_tier,omitempty"`
+	// PromptCacheRetention / PromptCacheOptions 对齐 opencode 的 cache TTL
+	// 映射: 24h → prompt_cache_retention, 其余 → prompt_cache_options.ttl。
+	PromptCacheRetention string          `json:"prompt_cache_retention,omitempty"`
+	PromptCacheOptions   json.RawMessage `json:"prompt_cache_options,omitempty"`
+}
+
+// responsesReasoning 是 Responses API 的 reasoning 配置。
+type responsesReasoning struct {
+	Effort  string `json:"effort,omitempty"`
+	Summary string `json:"summary,omitempty"`
 }
 
 // input item 构造辅助 (直接产出 RawMessage)。
@@ -88,10 +121,42 @@ func responsesItem(v interface{}) responsesInputItem {
 	return responsesInputItem{Raw: b}
 }
 
+// responsesDeveloperMessage 系统提示词 item。
+//
+// 形态对齐 opencode lowerConversation: role=developer, content 是**字符串**
+// (不是 content 数组)。放在 input 首位, 让系统提示进入可缓存前缀;
+// 顶层 instructions 在部分模型上不计入提示缓存。
+func responsesDeveloperMessage(text string) responsesInputItem {
+	return responsesItem(map[string]interface{}{
+		"type": "message", "role": "developer", "content": text,
+	})
+}
+
+// responsesPromptCacheKey 派生稳定的 prompt_cache_key (≤64 字符)。
+//
+// 优先用会话 ID (与 x-opencode-session 同源); 没有会话 ID 时退化为对话首条
+// 消息指纹。超长时哈希成 35 字符, 避免上游按 64 字符截断后发生不同会话撞键。
+// 两者都没有时返回空 (不下发该字段)。
+func responsesPromptCacheKey(sessionID string, req types.APIRequest) string {
+	seed := strings.TrimSpace(sessionID)
+	if seed == "" {
+		fp := ConversationFingerprint(req)
+		if fp == "" {
+			return ""
+		}
+		seed = "fp:" + fp
+	}
+	if utf8.RuneCountInString(seed) <= 64 {
+		return seed
+	}
+	sum := sha256.Sum256([]byte(seed))
+	return "cg-" + hex.EncodeToString(sum[:16])
+}
+
 // responsesUserText 用户文本消息 item。
 func responsesUserText(text string) responsesInputItem {
 	return responsesItem(map[string]interface{}{
-		"role": "user",
+		"role":    "user",
 		"content": []map[string]interface{}{{"type": "input_text", "text": text}},
 	})
 }
@@ -129,12 +194,35 @@ func responsesFunctionCallOutput(callID, output string) responsesInputItem {
 	})
 }
 
+// responsesReasoningItem 把 Anthropic thinking / redacted_thinking 块回填成
+// Responses input reasoning item。
+//
+// 形态对齐 opencode lowerReasoning: summary 是 [{type:"summary_text",text}] 数组,
+// 加密载荷放 encrypted_content。Anthropic thinking 的 signature (或
+// redacted_thinking 的 data) 就是上游给出的不透明推理载荷, 原样带回才能让
+// 模型在多轮工具循环里看到自己上一轮的推理轨迹。
+//
+// summary 为空时也发空数组 (schema 要求 summary 是数组); encrypted 为空则省略
+// encrypted_content (undefined 语义, 不写 null 以免部分网关拒收)。
+func responsesReasoningItem(text, encrypted string) responsesInputItem {
+	summary := []map[string]string{}
+	if text != "" {
+		summary = append(summary, map[string]string{"type": "summary_text", "text": text})
+	}
+	item := map[string]interface{}{"type": "reasoning", "summary": summary}
+	if encrypted != "" {
+		item["encrypted_content"] = encrypted
+	}
+	return responsesItem(item)
+}
+
 // buildOpenAIResponsesRequest 把 Anthropic 请求翻译为 Responses API body。
 func (c *Client) buildOpenAIResponsesRequest(req types.APIRequest, stream bool) (*responsesRequest, []byte, error) {
 	rreq, err := anthropicToResponses(req, stream)
 	if err != nil {
 		return nil, nil, err
 	}
+	rreq.PromptCacheKey = responsesPromptCacheKey(c.responsesSessionID(), req)
 	body, err := json.Marshal(rreq)
 	if err != nil {
 		return nil, nil, fmt.Errorf("序列化 Responses 请求失败: %w", err)
@@ -142,15 +230,153 @@ func (c *Client) buildOpenAIResponsesRequest(req types.APIRequest, stream bool) 
 	return rreq, body, nil
 }
 
+// applyResponsesRequestOptions 把 Anthropic 顶层可选字段映射到 Responses 请求。
+//
+// 这些字段曾经全部在翻译层丢失 (types.APIRequest 甚至没有对应字段):
+//   - output_config.effort / thinking → reasoning.effort (preserve reasoning 档位)
+//   - metadata / service_tier → 同名透传
+//   - context_management → 仅 Responses 数组形态透传 (Anthropic 对象形态无对应)
+//   - cache_control.ttl → prompt_cache_retention / prompt_cache_options
+func applyResponsesRequestOptions(rreq *responsesRequest, req types.APIRequest) {
+	if r := buildResponsesReasoning(req); r != nil {
+		rreq.Reasoning = r
+	}
+	if m := responsesMetadata(req.Metadata); len(m) > 0 {
+		rreq.Metadata = m
+	}
+	if st := strings.TrimSpace(req.ServiceTier); st != "" {
+		rreq.ServiceTier = st
+	}
+	if len(req.ContextManagement) > 0 {
+		var arr []json.RawMessage
+		if json.Unmarshal(req.ContextManagement, &arr) == nil {
+			rreq.ContextManagement = append(json.RawMessage(nil), req.ContextManagement...)
+		}
+	}
+	if req.CacheControl != nil {
+		switch ttl := strings.TrimSpace(req.CacheControl.TTL); ttl {
+		case "":
+		case "24h":
+			rreq.PromptCacheRetention = "24h"
+		default:
+			b, err := json.Marshal(map[string]string{"ttl": ttl})
+			if err == nil {
+				rreq.PromptCacheOptions = b
+			}
+		}
+	}
+}
+
+// buildResponsesReasoning 从 Anthropic thinking 与 output_config 构造 Responses
+// reasoning 配置。没有可映射信息时返回 nil (不下发字段, 让上游用默认)。
+func buildResponsesReasoning(req types.APIRequest) *responsesReasoning {
+	var think struct {
+		Type         string `json:"type"`
+		BudgetTokens int    `json:"budget_tokens"`
+	}
+	if len(req.Thinking) > 0 {
+		_ = json.Unmarshal(req.Thinking, &think)
+	}
+	effort := ""
+	if len(req.OutputConfig) > 0 {
+		var oc struct {
+			Effort string `json:"effort"`
+		}
+		if json.Unmarshal(req.OutputConfig, &oc) == nil {
+			effort = strings.TrimSpace(oc.Effort)
+		}
+	}
+	if effort == "" && think.Type == "enabled" && think.BudgetTokens > 0 {
+		switch {
+		case think.BudgetTokens <= 2048:
+			effort = "low"
+		case think.BudgetTokens <= 8192:
+			effort = "medium"
+		case think.BudgetTokens <= 24576:
+			effort = "high"
+		default:
+			effort = "max"
+		}
+	}
+	if effort == "" {
+		if think.Type == "disabled" && !isDeepSeekModel(req.Model) {
+			effort = "none"
+		} else {
+			return nil
+		}
+	}
+	effort = normalizeResponsesEffort(effort, req.Model)
+	if effort == "" {
+		return nil
+	}
+	return &responsesReasoning{Effort: effort, Summary: "auto"}
+}
+
+func isDeepSeekModel(model string) bool {
+	return strings.Contains(strings.ToLower(model), "deepseek")
+}
+
+// normalizeResponsesEffort 把 Anthropic 的 effort 档位对齐到上游模型接受的枚举。
+//
+// deepseek-v4.1-flash 目录只声明 low/high/max 三档 (见 opencode catalog);
+// Claude Code 常发 medium/xhigh, 原样透传会被上游 400。只在 deepseek 上做
+// 收敛, 其他模型保留原值 (OpenAI 系列接受 minimal/low/medium/high/xhigh)。
+func normalizeResponsesEffort(effort, model string) string {
+	e := strings.ToLower(strings.TrimSpace(effort))
+	if e == "" {
+		return ""
+	}
+	if isDeepSeekModel(model) {
+		switch e {
+		case "minimal", "low":
+			return "low"
+		case "medium", "high":
+			return "high"
+		case "xhigh", "max":
+			return "max"
+		case "none":
+			// deepseek 目录没有 none 档; 省略字段退回模型默认, 优于发非法值。
+			return ""
+		}
+	}
+	return e
+}
+
+// responsesMetadata 只保留字符串值 (Responses metadata 要求 Record<string,string>)。
+func responsesMetadata(raw json.RawMessage) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var obj map[string]interface{}
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil
+	}
+	out := make(map[string]string, len(obj))
+	for k, v := range obj {
+		if s, ok := v.(string); ok {
+			out[k] = s
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // anthropicToResponses 把 engine 装配好的 Anthropic 请求翻译为 Responses API input。
 func anthropicToResponses(req types.APIRequest, stream bool) (*responsesRequest, error) {
 	rreq := &responsesRequest{
 		Model:           req.Model,
-		Instructions:    systemToOpenAIString(req.System),
 		Input:           []responsesInputItem{},
 		MaxOutputTokens: req.MaxTokens,
 		Stream:          stream,
 		Temperature:     req.Temperature,
+	}
+	applyResponsesRequestOptions(rreq, req)
+	// 系统提示词作为 input 首条 developer 消息 (与 opencode 一致), 不再放
+	// 顶层 instructions —— 后者在 GPT-6.2 等模型上不参与提示缓存。
+	if system := systemToOpenAIString(req.System); system != "" {
+		rreq.Input = append(rreq.Input, responsesDeveloperMessage(system))
 	}
 	for _, m := range req.Messages {
 		items, err := anthropicMessageToResponses(m)
@@ -222,7 +448,19 @@ func anthropicMessageToResponses(msg types.APIMessage) ([]responsesInputItem, er
 			// 助手工具调用 → function_call item (多轮回填); 先攒着, 排在文本之后
 			toolCalls = append(toolCalls, responsesFunctionCall(b.ID, b.Name, normalizeJSONArgs(string(b.Input))))
 		case types.ContentBlockThinking:
-			// Responses 无 thinking 块, 丢弃
+			// thinking 块必须回填为 reasoning input item: 否则多轮工具循环里
+			// 模型看不到上一轮推理 (且签名/加密载荷被丢弃, 上游无法校验续接)。
+			if len(parts) > 0 {
+				out = append(out, responsesTextItem(msg.Role, parts))
+				parts = nil
+			}
+			out = append(out, responsesReasoningItem(b.Thinking, b.Signature))
+		case types.ContentBlockRedactedThinking:
+			if len(parts) > 0 {
+				out = append(out, responsesTextItem(msg.Role, parts))
+				parts = nil
+			}
+			out = append(out, responsesReasoningItem("", b.Data))
 		case types.ContentBlockImage:
 			// 视觉输入: base64 → data URL, 与 openai.go 的 image_url 翻译同形。
 			// input 数组按时间序解释, 已攒的文本必须先落成独立 item 再排图片,
@@ -262,25 +500,66 @@ func anthropicMessageToResponses(msg types.APIMessage) ([]responsesInputItem, er
 
 // ── 入站非流式 wire 类型 ─────────────────────────────────────────────────────
 
+type responsesOutputSummaryPart struct {
+	Type string `json:"type"` // summary_text
+	Text string `json:"text"`
+}
+
 type responsesOutputItem struct {
-	Type      string `json:"type"` // reasoning | message | function_call
-	ID        string `json:"id"`
-	CallID    string `json:"call_id"`
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"` // function_call 的参数 JSON 字符串
-	Content   []struct {
+	Type             string                       `json:"type"` // reasoning | message | function_call
+	ID               string                       `json:"id"`
+	CallID           string                       `json:"call_id"`
+	Name             string                       `json:"name"`
+	Arguments        string                       `json:"arguments"` // function_call 的参数 JSON 字符串
+	Summary          []responsesOutputSummaryPart `json:"summary"`
+	EncryptedContent string                       `json:"encrypted_content"`
+	Content          []struct {
 		Type string `json:"type"` // output_text
 		Text string `json:"text"`
 	} `json:"content"`
 }
 
+// reasoningText 拼接 reasoning item 的 summary 文本 (多段用换行连接)。
+func (it responsesOutputItem) reasoningText() string {
+	var sb strings.Builder
+	for _, p := range it.Summary {
+		if p.Text == "" {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteString("\n")
+		}
+		sb.WriteString(p.Text)
+	}
+	return sb.String()
+}
+
+// reasoningBlocks 把 reasoning item 折成 Anthropic thinking / redacted_thinking 块。
+func (it responsesOutputItem) reasoningBlocks() []types.ContentBlock {
+	text := it.reasoningText()
+	if text != "" {
+		return []types.ContentBlock{{
+			Type:      types.ContentBlockThinking,
+			Thinking:  text,
+			Signature: it.EncryptedContent,
+		}}
+	}
+	if it.EncryptedContent != "" {
+		return []types.ContentBlock{{
+			Type: types.ContentBlockRedactedThinking,
+			Data: it.EncryptedContent,
+		}}
+	}
+	return nil
+}
+
 type openAIResponsesResponse struct {
-	ID      string `json:"id"`
-	Object  string `json:"object"`
-	Model   string `json:"model"`
-	Status  string `json:"status"` // completed | incomplete | failed | ...
-	Output  []responsesOutputItem `json:"output"`
-	Usage   struct {
+	ID     string                `json:"id"`
+	Object string                `json:"object"`
+	Model  string                `json:"model"`
+	Status string                `json:"status"` // completed | incomplete | failed | ...
+	Output []responsesOutputItem `json:"output"`
+	Usage  struct {
 		InputTokens        int `json:"input_tokens"`
 		OutputTokens       int `json:"output_tokens"`
 		InputTokensDetails struct {
@@ -318,7 +597,9 @@ func parseOpenAIResponsesResponse(model string, raw []byte) (types.APIResponse, 
 	for _, it := range r.Output {
 		switch it.Type {
 		case "reasoning":
-			// Meta 加密推理, 不透传
+			// reasoning 的 summary 折成 thinking 块, 加密载荷折成 signature;
+			// 没有可见文本时按 redacted_thinking 保留密文, 供下一轮回填。
+			resp.Content = append(resp.Content, it.reasoningBlocks()...)
 		case "message":
 			var sb strings.Builder
 			for _, p := range it.Content {
@@ -423,6 +704,10 @@ type openAIResponsesStreamTranslator struct {
 	toolOrder []string // 关闭顺序
 	curToolID string   // 最近一个收到 arguments.delta 的 item
 
+	// 进行中的 reasoning 块, 按 item_id 索引
+	reasoningItems map[string]*responsesReasoningState
+	reasoningOrder []string
+
 	// assistantItems 按流内顺序记录本轮真正产生的助手 item (message /
 	// function_call) 的规范形态。WebSocket 增量模式靠它判断"下一轮客户端
 	// 回显的历史里, 哪些 item 是 Console 已经存过的", 从而只发真正的新增部分。
@@ -440,11 +725,25 @@ type responsesToolState struct {
 	stopped    bool // 该工具块是否已在其 output_item.done 处关闭 (防 completed 重复 stop)
 }
 
+type responsesReasoningState struct {
+	blockIndex    int
+	started       bool
+	stopped       bool
+	redacted      bool
+	summary       strings.Builder
+	encrypted     string
+	encryptedSent bool
+}
+
 // newOpenAIResponsesStreamTranslator 构造 Responses SSE → Anthropic 事件流的翻译器。
 //
 // toolItems 必须在这里初始化 —— 工具块的增删都直接写这张表, 零值 map 会 panic。
 func newOpenAIResponsesStreamTranslator(model string) *openAIResponsesStreamTranslator {
-	return &openAIResponsesStreamTranslator{model: model, toolItems: map[string]*responsesToolState{}}
+	return &openAIResponsesStreamTranslator{
+		model:          model,
+		toolItems:      map[string]*responsesToolState{},
+		reasoningItems: map[string]*responsesReasoningState{},
+	}
 }
 
 // translate 处理一个 Responses SSE data 行, 返回 0..N 个 Anthropic 事件。
@@ -452,17 +751,7 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 	var ev struct {
 		Type string `json:"type"`
 		// output_item.added / done 时携带 item
-		Item *struct {
-			ID        string `json:"id"`
-			Type      string `json:"type"` // reasoning | message | function_call
-			Name      string `json:"name"`
-			CallID    string `json:"call_id"`
-			Arguments string `json:"arguments"`
-			Content   []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"item"`
+		Item *responsesOutputItem `json:"item"`
 		// output_text.delta / function_call_arguments.delta
 		Delta  string `json:"delta"`
 		ItemID string `json:"item_id"`
@@ -481,6 +770,7 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 				Code    string `json:"code"`
 				Message string `json:"message"`
 			} `json:"error"`
+			Output []responsesOutputItem `json:"output"`
 		} `json:"response"`
 		// error 事件 (非 response.failed) 直接在顶层带 code/message。
 		Code    string `json:"code"`
@@ -516,6 +806,11 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 			return out, nil
 		}
 		switch ev.Item.Type {
+		case "reasoning":
+			st := t.ensureReasoning(ev.Item.ID)
+			if ev.Item.EncryptedContent != "" {
+				st.encrypted = ev.Item.EncryptedContent
+			}
 		case "function_call":
 			// 引擎只跟踪一个当前块: 若文本块还开着先关闭
 			if t.textOpen {
@@ -534,6 +829,35 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 			if ev.Item.Name != "" {
 				st.name = ev.Item.Name
 			}
+		}
+		return out, nil
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+		if ev.ItemID == "" && ev.Delta == "" {
+			return out, nil
+		}
+		st := t.ensureReasoning(ev.ItemID)
+		if st.stopped {
+			return out, nil
+		}
+		if !st.started {
+			if t.textOpen {
+				t.textOpen = false
+				out = append(out, types.StreamDelta{Type: "content_block_stop", Index: t.textBlockIndex})
+			}
+			st.started = true
+			st.blockIndex = t.nextBlockIndex
+			t.nextBlockIndex++
+			out = append(out, types.StreamDelta{
+				Type: "content_block_start", Index: st.blockIndex,
+				ContentBlock: &types.ContentBlock{Type: types.ContentBlockThinking},
+			})
+		}
+		if ev.Delta != "" {
+			st.summary.WriteString(ev.Delta)
+			out = append(out, types.StreamDelta{
+				Type: "content_block_delta", Index: st.blockIndex,
+				Delta: &types.DeltaContent{Type: "thinking_delta", Thinking: ev.Delta},
+			})
 		}
 		return out, nil
 	case "response.content_part.added", "response.output_text.done":
@@ -600,6 +924,8 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 			return out, nil
 		}
 		switch ev.Item.Type {
+		case "reasoning":
+			out = append(out, t.finishReasoning(ev.Item.ID, ev.Item)...)
 		case "message":
 			if t.textOpen {
 				t.textOpen = false
@@ -667,6 +993,30 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 					CacheReadInputTokens: ev.Response.Usage.InputTokensDetails.CachedTokens,
 				}
 			}
+			// 有些上游只在 response.completed 的 output 里给出完整 reasoning
+			// (item.done 省略或只给加密载荷), 这里兜底收尾。
+			byID := make(map[string]*responsesOutputItem, len(ev.Response.Output))
+			for i := range ev.Response.Output {
+				if ev.Response.Output[i].Type == "reasoning" {
+					byID[ev.Response.Output[i].ID] = &ev.Response.Output[i]
+				}
+			}
+			for _, id := range append([]string(nil), t.reasoningOrder...) {
+				st := t.reasoningItems[id]
+				if st == nil || st.stopped {
+					continue
+				}
+				out = append(out, t.finishReasoning(id, byID[id])...)
+			}
+			for i := range ev.Response.Output {
+				it := &ev.Response.Output[i]
+				if it.Type != "reasoning" || it.ID == "" {
+					continue
+				}
+				if st := t.reasoningItems[it.ID]; st == nil {
+					out = append(out, t.finishReasoning(it.ID, it)...)
+				}
+			}
 		}
 		// 收尾: 若有未关闭块先关闭 (防御), 再发 message_delta
 		if t.textOpen {
@@ -693,7 +1043,7 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 			}
 		}
 		out = append(out, types.StreamDelta{
-			Type: "message_delta",
+			Type:  "message_delta",
 			Delta: &types.DeltaContent{StopReason: stopReason},
 			Usage: t.usage,
 		})
@@ -724,8 +1074,112 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 	return out, nil
 }
 
+func (t *openAIResponsesStreamTranslator) ensureReasoning(id string) *responsesReasoningState {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		id = fmt.Sprintf("__reasoning_%d", len(t.reasoningOrder))
+	}
+	if st := t.reasoningItems[id]; st != nil {
+		return st
+	}
+	st := &responsesReasoningState{}
+	t.reasoningItems[id] = st
+	t.reasoningOrder = append(t.reasoningOrder, id)
+	return st
+}
+
+func (t *openAIResponsesStreamTranslator) startReasoning(st *responsesReasoningState, out []types.StreamDelta) []types.StreamDelta {
+	if st.started {
+		return out
+	}
+	if t.textOpen {
+		t.textOpen = false
+		out = append(out, types.StreamDelta{Type: "content_block_stop", Index: t.textBlockIndex})
+	}
+	st.started = true
+	st.blockIndex = t.nextBlockIndex
+	t.nextBlockIndex++
+	return append(out, types.StreamDelta{
+		Type: "content_block_start", Index: st.blockIndex,
+		ContentBlock: &types.ContentBlock{Type: types.ContentBlockThinking},
+	})
+}
+
+// finishReasoning 在 output_item.done / completed 时收尾一个 reasoning item:
+// 流式 summary 落成 thinking 块, 加密载荷落成 signature; 没有 summary 时按
+// redacted_thinking 整块保留密文。同时记入 assistantItems 供增量前缀比对。
+func (t *openAIResponsesStreamTranslator) finishReasoning(id string, item *responsesOutputItem) []types.StreamDelta {
+	st := t.reasoningItems[id]
+	if st == nil {
+		st = t.ensureReasoning(id)
+	}
+	if st.stopped {
+		return nil
+	}
+	var out []types.StreamDelta
+	if item != nil {
+		if item.EncryptedContent != "" {
+			st.encrypted = item.EncryptedContent
+		}
+		if st.summary.Len() == 0 {
+			if txt := item.reasoningText(); txt != "" {
+				if !st.started {
+					out = t.startReasoning(st, out)
+				}
+				st.summary.WriteString(txt)
+				out = append(out, types.StreamDelta{
+					Type: "content_block_delta", Index: st.blockIndex,
+					Delta: &types.DeltaContent{Type: "thinking_delta", Thinking: txt},
+				})
+			}
+		}
+	}
+	summary := st.summary.String()
+	if !st.started {
+		if summary == "" && st.encrypted == "" {
+			st.stopped = true
+			return out
+		}
+		if summary == "" {
+			// 只有加密载荷: Anthropic 侧用 redacted_thinking 承载。
+			st.started = true
+			st.redacted = true
+			st.blockIndex = t.nextBlockIndex
+			t.nextBlockIndex++
+			out = append(out,
+				types.StreamDelta{
+					Type: "content_block_start", Index: st.blockIndex,
+					ContentBlock: &types.ContentBlock{Type: types.ContentBlockRedactedThinking, Data: st.encrypted},
+				},
+				types.StreamDelta{Type: "content_block_stop", Index: st.blockIndex},
+			)
+			st.stopped = true
+			t.assistantItems = append(t.assistantItems, responsesReasoningItem("", st.encrypted))
+			return out
+		}
+		out = t.startReasoning(st, out)
+		out = append(out, types.StreamDelta{
+			Type: "content_block_delta", Index: st.blockIndex,
+			Delta: &types.DeltaContent{Type: "thinking_delta", Thinking: summary},
+		})
+	}
+	if !st.redacted && st.encrypted != "" && !st.encryptedSent {
+		st.encryptedSent = true
+		out = append(out, types.StreamDelta{
+			Type: "content_block_delta", Index: st.blockIndex,
+			Delta: &types.DeltaContent{Type: "signature_delta", Signature: st.encrypted},
+		})
+	}
+	if st.started && !st.redacted {
+		out = append(out, types.StreamDelta{Type: "content_block_stop", Index: st.blockIndex})
+	}
+	st.stopped = true
+	t.assistantItems = append(t.assistantItems, responsesReasoningItem(summary, st.encrypted))
+	return out
+}
+
 // AssistantItems 返回本轮流里真正产生的助手 item 的规范形态 (message /
-// function_call, 按输出顺序)。增量会话据此判断下一轮客户端回显的历史里
+// function_call / reasoning, 按输出顺序)。增量会话据此判断下一轮客户端回显的历史里
 // 哪些 item 已经存在于 Console 的会话上下文中。
 //
 // 只在正常收尾 (completed / incomplete) 后调用; 失败轮的半截 item 不可用于
@@ -736,4 +1190,3 @@ func (t *openAIResponsesStreamTranslator) AssistantItems() []responsesInputItem 
 
 // ResponseID 返回本轮 response id (response.created/completed 里带的 id)。
 func (t *openAIResponsesStreamTranslator) ResponseID() string { return t.id }
-
