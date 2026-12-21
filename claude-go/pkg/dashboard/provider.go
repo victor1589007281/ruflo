@@ -1,6 +1,8 @@
 package dashboard
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,7 +27,14 @@ type Provider struct {
 
 	mu    sync.RWMutex
 	cache map[string]cacheEntry
+
+	// metricMu 串行化 JSONL 增量摘要状态读写; metricStates 按模块保存
+	// 已消费到的文件偏移与有界聚合 (最近 100 点/告警指标全序列)。
+	metricMu     sync.Mutex
+	metricStates map[string]*metricSummaryState
 }
+
+const maxProviderCacheEntries = 128
 
 type cacheEntry struct {
 	value     interface{}
@@ -71,8 +80,26 @@ func (p *Provider) load(key string, fn func() (interface{}, error)) (interface{}
 		return nil, err
 	}
 	if p.ttl > 0 {
+		now := time.Now()
 		p.mu.Lock()
-		p.cache[key] = cacheEntry{value: v, expiresAt: time.Now().Add(p.ttl)}
+		for k, e := range p.cache {
+			if !now.Before(e.expiresAt) {
+				delete(p.cache, k)
+			}
+		}
+		if len(p.cache) >= maxProviderCacheEntries {
+			var oldestKey string
+			var oldest time.Time
+			for k, e := range p.cache {
+				if oldestKey == "" || e.expiresAt.Before(oldest) {
+					oldestKey, oldest = k, e.expiresAt
+				}
+			}
+			if oldestKey != "" && oldestKey != key {
+				delete(p.cache, oldestKey)
+			}
+		}
+		p.cache[key] = cacheEntry{value: v, expiresAt: now.Add(p.ttl)}
 		p.mu.Unlock()
 	}
 	return v, nil
@@ -88,20 +115,20 @@ func (p *Provider) pathIn(sub ...string) string {
 
 // rawTeam 对应 teams/<name>/team.json 序列化结构 (与 agent.ProductionTeam 对齐)。
 type rawTeam struct {
-	Name       string                 `json:"name"`
-	Workflow   string                 `json:"workflow"`
-	Objective  string                 `json:"objective"`
-	ChatID     string                 `json:"chatId"`
-	Status     string                 `json:"status"`
-	Agents     map[string]*rawAgent   `json:"agents"`
-	Stages     []rawStage             `json:"stages"`
-	Progress   *ProgressDTO           `json:"progress,omitempty"`
-	TaskIDs    map[string]string      `json:"taskIds,omitempty"`
-	CreatedAt  time.Time              `json:"createdAt"`
-	StartedAt  time.Time              `json:"startedAt,omitempty"`
-	FinishedAt time.Time              `json:"finishedAt,omitempty"`
-	Error      string                 `json:"error,omitempty"`
-	Cwd        string                 `json:"cwd,omitempty"`
+	Name       string               `json:"name"`
+	Workflow   string               `json:"workflow"`
+	Objective  string               `json:"objective"`
+	ChatID     string               `json:"chatId"`
+	Status     string               `json:"status"`
+	Agents     map[string]*rawAgent `json:"agents"`
+	Stages     []rawStage           `json:"stages"`
+	Progress   *ProgressDTO         `json:"progress,omitempty"`
+	TaskIDs    map[string]string    `json:"taskIds,omitempty"`
+	CreatedAt  time.Time            `json:"createdAt"`
+	StartedAt  time.Time            `json:"startedAt,omitempty"`
+	FinishedAt time.Time            `json:"finishedAt,omitempty"`
+	Error      string               `json:"error,omitempty"`
+	Cwd        string               `json:"cwd,omitempty"`
 	// 忽略 Mailbox, Blackboard 等
 }
 
@@ -372,19 +399,18 @@ func (p *Provider) teamRunMetrics(name string) []RunMetricSeries {
 		if module != "team" && module != "evolution" && module != "dreaming" && module != "task" {
 			continue
 		}
-		events, err := p.readMetricEvents(module)
-		if err != nil {
-			continue
-		}
-		for _, ev := range events {
+		if err := p.scanMetricEvents(module, func(ev rawMetricEvent) bool {
 			if !matchTeam(ev.Labels, name) {
-				continue
+				return true
 			}
 			key := module + "/" + ev.Name
 			if grouped[key] == nil {
 				grouped[key] = &RunMetricSeries{Name: key, Labels: ev.Labels}
 			}
 			grouped[key].Points = append(grouped[key].Points, MetricPoint{Timestamp: ev.Timestamp, Value: ev.Value})
+			return true
+		}); err != nil {
+			continue
 		}
 	}
 	out := make([]RunMetricSeries, 0, len(grouped))
@@ -422,11 +448,11 @@ type BoardEntryDTO struct {
 // BlackboardDTO 黑板完整视图: 同时提供 entries (原始条目数组) 和 map (k→最新值),
 // 方便前端按条目列表或按 key 快速查找两种方式展示。
 type BlackboardDTO struct {
-	Team     string           `json:"team"`
-	Entries  []BoardEntryDTO  `json:"entries"`
+	Team     string            `json:"team"`
+	Entries  []BoardEntryDTO   `json:"entries"`
 	Map      map[string]string `json:"map"`
-	Count    int              `json:"count"`
-	UpdateAt time.Time        `json:"updatedAt,omitempty"`
+	Count    int               `json:"count"`
+	UpdateAt time.Time         `json:"updatedAt,omitempty"`
 }
 
 // Blackboard 读取某个团队的黑板 JSON。
@@ -560,8 +586,8 @@ type promQueryResponse struct {
 	Data   struct {
 		ResultType string `json:"resultType"`
 		Result     []struct {
-			Metric map[string]string  `json:"metric"`
-			Values [][]interface{}    `json:"values"`
+			Metric map[string]string `json:"metric"`
+			Values [][]interface{}   `json:"values"`
 		} `json:"result"`
 	} `json:"data"`
 }
@@ -695,35 +721,30 @@ func (p *Provider) summariesFromProm() []*ModuleSummaryDTO {
 }
 
 // summariesFromJSONL 从本地 JSONL 文件扫描指标摘要 (回退路径)。
+// 每个模块只增量消费上次 offset 之后的新行, 内存占用与文件历史长度无关。
 func (p *Provider) summariesFromJSONL() ([]*ModuleSummaryDTO, error) {
-	v, err := p.load("metrics:summary", func() (interface{}, error) {
-		dir := p.pathIn("metrics")
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return []*ModuleSummaryDTO{}, nil
-			}
-			return nil, err
-		}
-		var out []*ModuleSummaryDTO
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
-				continue
-			}
-			module := strings.TrimSuffix(e.Name(), ".jsonl")
-			events, err := p.readMetricEvents(module)
-			if err != nil || len(events) == 0 {
-				continue
-			}
-			out = append(out, summarizeModule(module, events))
-		}
-		sort.Slice(out, func(i, j int) bool { return out[i].Module < out[j].Module })
-		return out, nil
-	})
+	dir := p.pathIn("metrics")
+	entries, err := os.ReadDir(dir)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []*ModuleSummaryDTO{}, nil
+		}
 		return nil, err
 	}
-	return v.([]*ModuleSummaryDTO), nil
+	var out []*ModuleSummaryDTO
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		module := strings.TrimSuffix(e.Name(), ".jsonl")
+		dto, ok, err := p.metricSummaryDTO(module)
+		if err != nil || !ok {
+			continue
+		}
+		out = append(out, dto)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Module < out[j].Module })
+	return out, nil
 }
 
 // resolvePromURL 尝试解析 Prometheus 地址。
@@ -770,15 +791,15 @@ func (p *Provider) ModuleMetricSummary(module string) (*ModuleSummaryDTO, error)
 		}
 	}
 
-	// 回退: JSONL
-	events, err := p.readMetricEvents(module)
+	// 回退: JSONL (增量流式聚合)
+	dto, ok, err := p.metricSummaryDTO(module)
 	if err != nil {
 		return nil, err
 	}
-	if len(events) == 0 {
+	if !ok {
 		return &ModuleSummaryDTO{Module: module, SnapshotTime: time.Now(), Metrics: map[string]*MetricStatDTO{}}, nil
 	}
-	return summarizeModule(module, events), nil
+	return dto, nil
 }
 
 // ModuleMetricEvents 返回某模块原始事件 (用于绘制时序图), 可按 limit/since 过滤。
@@ -825,59 +846,234 @@ func (p *Provider) ModuleMetricEvents(module string, limit int, since time.Time)
 		}
 	}
 
-	// 回退: JSONL
-	events, err := p.readMetricEvents(module)
-	if err != nil {
-		return nil, err
+	// 回退: JSONL (流式扫描, 只保留匹配的最近 limit 条)
+	var out []MetricEventDTO
+	if limit > 0 {
+		out = make([]MetricEventDTO, 0, minInt(limit, 1024))
+	} else {
+		out = []MetricEventDTO{}
 	}
-	out := make([]MetricEventDTO, 0, len(events))
-	for _, e := range events {
+	ringStart := 0
+	err := p.scanMetricEvents(module, func(e rawMetricEvent) bool {
 		if !since.IsZero() && e.Timestamp.Before(since) {
-			continue
+			return true
 		}
-		out = append(out, MetricEventDTO{
+		dto := MetricEventDTO{
 			Timestamp: e.Timestamp, Module: e.Module, Name: e.Name, Value: e.Value,
 			Labels: e.Labels, RunID: e.RunID,
-		})
-	}
-	if limit > 0 && len(out) > limit {
-		out = out[len(out)-limit:]
-	}
-	return out, nil
-}
-
-// readMetricEvents 读取 metrics/<module>.jsonl 的全部事件 (带 TTL 缓存); 文件不存在时
-// 返回空列表而不是错误。
-//
-// 注意：逐行 json.Unmarshal 失败的行被**静默跳过** —— 半个坏行不会让整个模块的数据消失,
-// 但也不会留下任何痕迹, 所以"事件数变少"未必等于"没产生事件"。
-func (p *Provider) readMetricEvents(module string) ([]rawMetricEvent, error) {
-	key := "metrics:events:" + module
-	v, err := p.load(key, func() (interface{}, error) {
-		path := p.pathIn("metrics", module+".jsonl")
-		data, err := os.ReadFile(path)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return []rawMetricEvent{}, nil
-			}
-			return nil, err
 		}
-		var out []rawMetricEvent
-		for _, line := range splitLines(data) {
-			if len(line) == 0 {
-				continue
-			}
-			var evt rawMetricEvent
-			if json.Unmarshal(line, &evt) == nil {
-				out = append(out, evt)
-			}
+		if limit <= 0 {
+			out = append(out, dto)
+			return true
 		}
-		return out, nil
+		if len(out) < limit {
+			out = append(out, dto)
+			return true
+		}
+		out[ringStart] = dto
+		ringStart = (ringStart + 1) % limit
+		return true
 	})
 	if err != nil {
 		return nil, err
 	}
-	return v.([]rawMetricEvent), nil
+	if limit > 0 && len(out) == limit && ringStart > 0 {
+		rotated := make([]MetricEventDTO, 0, len(out))
+		rotated = append(rotated, out[ringStart:]...)
+		rotated = append(rotated, out[:ringStart]...)
+		out = rotated
+	}
+	return out, nil
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// scanMetricEvents 流式扫描 metrics/<module>.jsonl, 逐条回调; 坏行静默跳过。
+// 文件不存在视为空, 返回 nil。fn 返回 false 提前停止。
+func (p *Provider) scanMetricEvents(module string, fn func(rawMetricEvent) bool) error {
+	if !safeName(module) {
+		return errors.New("invalid module name")
+	}
+	f, err := os.Open(p.pathIn("metrics", module+".jsonl"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 64*1024)
+	for {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				var evt rawMetricEvent
+				if json.Unmarshal(trimmed, &evt) == nil {
+					if !fn(evt) {
+						return nil
+					}
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+// metricSummaryState 是单模块 JSONL 的增量聚合状态:
+// 只保留每个指标名最近 100 个值 (统计量口径) 与可能触发告警指标
+// (name 含 rate/ratio/error) 的全序列 (detectTrend 口径)。
+type metricSummaryState struct {
+	fileInfo   os.FileInfo
+	offset     int64
+	eventCount int
+	recent     map[string][]float64
+	trends     map[string][]float64
+}
+
+func newMetricSummaryState() *metricSummaryState {
+	return &metricSummaryState{
+		recent: make(map[string][]float64),
+		trends: make(map[string][]float64),
+	}
+}
+
+func (st *metricSummaryState) reset() {
+	st.fileInfo = nil
+	st.offset = 0
+	st.eventCount = 0
+	st.recent = make(map[string][]float64)
+	st.trends = make(map[string][]float64)
+}
+
+func metricTrendRelevant(name string) bool {
+	return strings.Contains(name, "rate") || strings.Contains(name, "ratio") || strings.Contains(name, "error")
+}
+
+func (st *metricSummaryState) add(evt rawMetricEvent) {
+	st.eventCount++
+	recent := append(st.recent[evt.Name], evt.Value)
+	if len(recent) > 100 {
+		recent = recent[len(recent)-100:]
+	}
+	st.recent[evt.Name] = recent
+	if metricTrendRelevant(evt.Name) {
+		st.trends[evt.Name] = append(st.trends[evt.Name], evt.Value)
+	}
+}
+
+// metricSummaryDTO 增量读取并返回模块摘要 (锁内完成快照聚合, 避免并发读 map)。
+func (p *Provider) metricSummaryDTO(module string) (*ModuleSummaryDTO, bool, error) {
+	p.metricMu.Lock()
+	defer p.metricMu.Unlock()
+	st, err := p.metricSummaryLocked(module)
+	if err != nil || st == nil || st.eventCount == 0 {
+		return nil, false, err
+	}
+	return summaryFromMetricState(module, st), true, nil
+}
+
+// metricSummaryLocked 在持有 metricMu 时增量读取 metrics/<module>.jsonl。
+// 文件截断或替换 (inode 变化/大小回退) 时重置状态从头重读。
+func (p *Provider) metricSummaryLocked(module string) (*metricSummaryState, error) {
+	if !safeName(module) {
+		return nil, errors.New("invalid module name")
+	}
+	path := p.pathIn("metrics", module+".jsonl")
+	if p.metricStates == nil {
+		p.metricStates = make(map[string]*metricSummaryState)
+	}
+	st := p.metricStates[module]
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			delete(p.metricStates, module)
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if st == nil || st.fileInfo == nil || !os.SameFile(st.fileInfo, info) || info.Size() < st.offset {
+		st = newMetricSummaryState()
+		p.metricStates[module] = st
+	}
+	st.fileInfo = info
+	if info.Size() == st.offset {
+		return st, nil
+	}
+	if _, err := f.Seek(st.offset, io.SeekStart); err != nil {
+		return nil, err
+	}
+	r := bufio.NewReaderSize(f, 64*1024)
+	offset := st.offset
+	for {
+		line, rerr := r.ReadBytes('\n')
+		// 只消费以换行结束的完整行; 正在写入的尾行留到下次再读。
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				var evt rawMetricEvent
+				if json.Unmarshal(trimmed, &evt) == nil {
+					st.add(evt)
+				}
+			}
+			offset += int64(len(line))
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return nil, rerr
+		}
+	}
+	st.offset = offset
+	return st, nil
+}
+
+// summaryFromMetricState 把增量聚合状态折算成与 summarizeModule 一致的摘要。
+func summaryFromMetricState(module string, st *metricSummaryState) *ModuleSummaryDTO {
+	out := &ModuleSummaryDTO{
+		Module: module, SnapshotTime: time.Now(),
+		Metrics:    map[string]*MetricStatDTO{},
+		EventCount: st.eventCount,
+	}
+	for name, recent := range st.recent {
+		out.Metrics[name] = computeStat(name, recent)
+	}
+	for name, vs := range st.trends {
+		if alert := detectTrend(name, vs); alert != "" {
+			out.TrendAlerts = append(out.TrendAlerts, alert)
+		}
+	}
+	sort.Strings(out.TrendAlerts)
+	return out
+}
+
+// readMetricEvents 读取 metrics/<module>.jsonl 的全部事件 (兼容入口, 流式收集);
+// 文件不存在时返回空列表而不是错误。逐行 json.Unmarshal 失败的行被静默跳过。
+func (p *Provider) readMetricEvents(module string) ([]rawMetricEvent, error) {
+	var out []rawMetricEvent
+	if err := p.scanMetricEvents(module, func(evt rawMetricEvent) bool {
+		out = append(out, evt)
+		return true
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // summarizeModule 把一个模块的全部事件按指标名分桶, 逐桶算统计量并挑出趋势告警。

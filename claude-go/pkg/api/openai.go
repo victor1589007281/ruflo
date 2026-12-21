@@ -439,6 +439,9 @@ func parseOpenAIResponse(model string, raw []byte) (types.APIResponse, error) {
 	}
 	var resp types.APIResponse
 	resp.ID = r.ID
+	if resp.ID == "" {
+		resp.ID = newStreamMessageID()
+	}
 	resp.Type = "message"
 	resp.Role = "assistant"
 	resp.Model = model
@@ -450,11 +453,11 @@ func parseOpenAIResponse(model string, raw []byte) (types.APIResponse, error) {
 		resp.Content = openAIContentToBlocks(ch.Message.Content, ch.Message.ToolCalls, openAIReasoningText(ch.Message.Reasoning, ch.Message.ReasoningContent, ch.Message.ReasoningDetails))
 		resp.StopReason = openAIFinishToStop(ch.FinishReason)
 	}
-	resp.Usage = &types.Usage{
-		InputTokens:          r.Usage.PromptTokens,
-		OutputTokens:         r.Usage.CompletionTokens,
-		CacheReadInputTokens: r.Usage.PromptTokensDetails.CachedTokens,
-	}
+	resp.Usage = anthropicUsageFromOpenAI(
+		r.Usage.PromptTokens,
+		r.Usage.CompletionTokens,
+		r.Usage.PromptTokensDetails.CachedTokens,
+	)
 	if resp.Content == nil {
 		resp.Content = []types.ContentBlock{}
 	}
@@ -550,11 +553,11 @@ func (t *openAIStreamTranslator) captureUsage(u *openAIUsage) {
 	if u == nil {
 		return
 	}
-	t.usage = &types.Usage{
-		InputTokens:          u.PromptTokens,
-		OutputTokens:         u.CompletionTokens,
-		CacheReadInputTokens: u.PromptTokensDetails.CachedTokens,
-	}
+	t.usage = anthropicUsageFromOpenAI(
+		u.PromptTokens,
+		u.CompletionTokens,
+		u.PromptTokensDetails.CachedTokens,
+	)
 }
 
 // reasoningText 非流式思维的归一: 三个候选字段取最长的非空值。
@@ -631,13 +634,14 @@ func (t *openAIStreamTranslator) reasoningDelta(fields []string) string {
 		return ""
 	}
 	runes := []rune(newest)
+	seen := []rune(t.reasoningSeen)
 	cur := t.reasoningLen
-	if cur > len(runes) {
+	if cur > len(runes) || cur > len(seen) {
 		// 上游缩短了 (重试/换 key 后的新一轮): 之前的积累全部作废, 按增量重开。
 		t.reasoningSeen, t.reasoningLen = "", 0
 		cur = 0
 	}
-	if cur == 0 || string(runes[:cur]) == t.reasoningSeen[:cur] {
+	if cur == 0 || string(runes[:cur]) == string(seen[:cur]) {
 		// 前缀吻合: 本帧是在已发内容之后追加 (快照形态, 或增量的首个分片)。
 		delta := string(runes[cur:])
 		t.reasoningSeen = newest
@@ -714,10 +718,13 @@ func (t *openAIStreamTranslator) translate(data []byte) ([]types.StreamDelta, er
 	if !t.started {
 		t.started = true
 		t.id = chunk.ID
+		if t.id == "" {
+			t.id = newStreamMessageID()
+		}
 		out = append(out, types.StreamDelta{
 			Type: "message_start",
 			Message: &types.APIResponse{
-				ID: chunk.ID, Type: "message", Role: "assistant",
+				ID: t.id, Type: "message", Role: "assistant",
 				Model: firstNonEmpty(chunk.Model, t.model),
 				Usage: &types.Usage{},
 			},

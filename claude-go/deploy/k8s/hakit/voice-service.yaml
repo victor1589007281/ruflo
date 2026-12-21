@@ -13,8 +13,9 @@
 #   外部调用地址在任何重建场景下都不变。
 #
 # 端口占用注意: hostNetwork + hostPort 与 kind 节点 netns 绑定, 宿主机同端口被转发器
-# 占用, 两者在不同 netns 不冲突。单副本是设计使然: 936M 参数常驻, 串行推理,
-# 短句亚秒级 (实测 4.5s 音频 219ms)。
+# 占用, 两者在不同 netns 不冲突。单副本是设计使然: 串行推理, 短句亚秒级
+# (实测 4.5s 音频 219ms)。模型按需懒加载, 空闲超过 VOICE_IDLE_SECONDS 后释放
+# 内存 (推理/流式连接期间不释放), 第一次 ASR/TTS 请求承担一次加载延迟。
 # VOICE_TOKEN 由 out-of-band Secret 注入 (git 里不放密钥):
 #   kubectl -n agents create secret generic voice-service-token --from-literal=token=<rand>
 apiVersion: apps/v1
@@ -40,7 +41,7 @@ spec:
       dnsPolicy: ClusterFirstWithHostNet
       containers:
         - name: voice
-          image: voice-service:0.2.0
+          image: voice-service:0.3.0
           imagePullPolicy: Never
           ports: [{ containerPort: 38795, hostPort: 38795 }]
           env:
@@ -48,15 +49,19 @@ spec:
             - name: VOICE_TOKEN
               valueFrom:
                 secretKeyRef: { name: voice-service-token, key: token }
-            # 容器 limit 给 6 核, torch 线程数钉 6 (ASR+TTS 双模型常驻, CosyVoice2
+            # 容器 limit 给 6 核, torch 线程数钉 6 (ASR/TTS 按需加载, CosyVoice2
             # CPU 合成是重活), 避免默认按宿主机核数(16)开线程在 cgroup 限核下互相踩踏
             - { name: OMP_NUM_THREADS, value: "6" }
+            # 空闲回收阈值(秒): <=0 仅懒加载不回收。默认 300s。
+            - { name: VOICE_IDLE_SECONDS, value: "300" }
           resources:
-            # 内存: SenseVoiceSmall ~1.5G + CosyVoice2 ~2.5G + torch 开销, 给 10G 余量
+            # 内存实测: 空载约 0.9G (约 0.6G 为 funasr/torch/CosyVoice import 后常驻的模块;
+            # 卸载后 malloc_trim 回收模型内存); 首次加载 TTS 峰值约 6.3G, ASR+TTS 同时
+            # 驻留约 4.9G。limit 10Gi 留约 3.7G 余量。
             requests: { cpu: "2", memory: 3Gi }
             limits: { cpu: "6", memory: 10Gi }
-          # 模型加载 (936M 参数 + torch 初始化) 在弱核上可能要 1-2min:
-          # startupProbe 只看进程活没活 (/healthz 永远 200), readiness 才等模型就绪
+          # 懒加载模式下启动只初始化框架: /healthz 进程存活 200, /readyz 就绪=可收请求
+          # (200 并附带各模型 loaded/loading/error 状态; 首次请求再加载模型)
           startupProbe:
             httpGet: { path: /healthz, port: 38795 }
             periodSeconds: 5

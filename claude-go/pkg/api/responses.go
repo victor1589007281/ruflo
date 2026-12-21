@@ -22,6 +22,7 @@
 package api
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -85,6 +86,11 @@ type responsesRequest struct {
 	MaxOutputTokens int                  `json:"max_output_tokens,omitempty"`
 	Stream          bool                 `json:"stream,omitempty"`
 	Temperature     *float64             `json:"temperature,omitempty"`
+	// Store=false + Include=reasoning.encrypted_content 对齐 opencode 的
+	// stateless Responses 请求形态: 不依赖服务端持久化 response, 同时要求
+	// 上游回传加密 reasoning, 便于跨连接/全量重放时保留推理上下文。
+	Store   *bool    `json:"store,omitempty"`
+	Include []string `json:"include,omitempty"`
 	// PromptCacheKey 是上游的提示缓存分片键 (OpenAI 限制 ≤64 字符)。
 	// 与 x-opencode-session 同源, 保证同一会话的连续请求落在同一缓存分片;
 	// 缺省不传, 由上游自行分片。
@@ -175,7 +181,7 @@ func responsesUserImage(url string) responsesInputItem {
 // responsesAssistantText 助手文本消息 item (多轮回填)。
 func responsesAssistantText(text string) responsesInputItem {
 	return responsesItem(map[string]interface{}{
-		"type": "message", "role": "assistant",
+		"type": "message", "role": "assistant", "status": "completed",
 		"content": []map[string]interface{}{{"type": "output_text", "text": text}},
 	})
 }
@@ -184,6 +190,7 @@ func responsesAssistantText(text string) responsesInputItem {
 func responsesFunctionCall(id, name, arguments string) responsesInputItem {
 	return responsesItem(map[string]interface{}{
 		"type": "function_call", "call_id": id, "name": name, "arguments": arguments,
+		"status": "completed",
 	})
 }
 
@@ -365,12 +372,15 @@ func responsesMetadata(raw json.RawMessage) map[string]string {
 
 // anthropicToResponses 把 engine 装配好的 Anthropic 请求翻译为 Responses API input。
 func anthropicToResponses(req types.APIRequest, stream bool) (*responsesRequest, error) {
+	storeFalse := false
 	rreq := &responsesRequest{
 		Model:           req.Model,
 		Input:           []responsesInputItem{},
 		MaxOutputTokens: req.MaxTokens,
 		Stream:          stream,
 		Temperature:     req.Temperature,
+		Store:           &storeFalse,
+		Include:         []string{"reasoning.encrypted_content"},
 	}
 	applyResponsesRequestOptions(rreq, req)
 	// 系统提示词作为 input 首条 developer 消息 (与 opencode 一致), 不再放
@@ -579,10 +589,16 @@ func parseOpenAIResponsesResponse(model string, raw []byte) (types.APIResponse, 
 		return types.APIResponse{}, fmt.Errorf("responses 响应解析失败: %w", err)
 	}
 	if r.Error != nil {
+		if contextLengthExceeded(r.Error.Code, r.Error.Message) {
+			return types.APIResponse{}, fmt.Errorf("prompt is too long: %s (%s)", r.Error.Message, r.Error.Code)
+		}
 		return types.APIResponse{}, fmt.Errorf("responses 错误(%s): %s", r.Error.Code, r.Error.Message)
 	}
 	var resp types.APIResponse
 	resp.ID = r.ID
+	if resp.ID == "" {
+		resp.ID = newStreamMessageID()
+	}
 	resp.Type = "message"
 	resp.Role = "assistant"
 	resp.Model = model
@@ -631,11 +647,11 @@ func parseOpenAIResponsesResponse(model string, raw []byte) (types.APIResponse, 
 	if hasToolUse {
 		resp.StopReason = string(types.StopReasonToolUse)
 	}
-	resp.Usage = &types.Usage{
-		InputTokens:          r.Usage.InputTokens,
-		OutputTokens:         r.Usage.OutputTokens,
-		CacheReadInputTokens: r.Usage.InputTokensDetails.CachedTokens,
-	}
+	resp.Usage = anthropicUsageFromOpenAI(
+		r.Usage.InputTokens,
+		r.Usage.OutputTokens,
+		r.Usage.InputTokensDetails.CachedTokens,
+	)
 	if resp.Content == nil {
 		resp.Content = []types.ContentBlock{}
 	}
@@ -675,7 +691,21 @@ func (e *ResponsesStreamError) Error() string {
 	if code == "" {
 		code = "responses_stream_error"
 	}
+	if contextLengthExceeded(code, e.Message) {
+		// Claude Code 的 prompt_too_long 判定只认 "prompt is too long" /
+		// "prompt_too_long" 等文本; 原样透出 context_length_exceeded 会让 CLI
+		// 把它当成普通上游故障原样重试 (带着同一份超限上下文打到 HTTP 回退)。
+		return fmt.Sprintf("prompt is too long: %s (%s)", e.Message, code)
+	}
 	return fmt.Sprintf("responses 流错误(%s): %s", code, e.Message)
+}
+
+// contextLengthExceeded 判断上游错误码/文本是否属于上下文长度超限。
+func contextLengthExceeded(code, message string) bool {
+	low := strings.ToLower(code + " " + message)
+	return strings.Contains(low, "context_length_exceeded") ||
+		strings.Contains(low, "maximum context length") ||
+		strings.Contains(low, "context length exceeded")
 }
 
 // ── 入站流式翻译器 ────────────────────────────────────────────────────────────
@@ -685,11 +715,12 @@ func (e *ResponsesStreamError) Error() string {
 // 已发出的块序号。串行块约束: 文本块在其 message item 结束 (output_item.done) 时关闭,
 // function_call item 出现时若文本块还开着先强制关闭; 工具块在其 item.done 时关闭。
 type openAIResponsesStreamTranslator struct {
-	model    string
-	started  bool
-	finished bool
-	id       string
-	status   string
+	model     string
+	started   bool
+	finished  bool
+	id        string // 上游 response id (response.created/completed 里带的)
+	messageID string // message_start 已发出的 id; 发出后不随后续事件变化
+	status    string
 
 	nextBlockIndex int
 
@@ -723,6 +754,8 @@ type responsesToolState struct {
 	args       strings.Builder
 	started    bool
 	stopped    bool // 该工具块是否已在其 output_item.done 处关闭 (防 completed 重复 stop)
+	// rawItem 是 completed output 兜底收尾时保留的原始 function_call item。
+	rawItem responsesInputItem
 }
 
 type responsesReasoningState struct {
@@ -746,12 +779,60 @@ func newOpenAIResponsesStreamTranslator(model string) *openAIResponsesStreamTran
 	}
 }
 
+// decodeResponsesOutputItem 把原始 output item JSON 解成输出结构。
+// 返回 nil 表示不是合法对象 (调用方按"没有 item"处理)。
+func decodeResponsesOutputItem(raw json.RawMessage) *responsesOutputItem {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil
+	}
+	var it responsesOutputItem
+	if json.Unmarshal(raw, &it) != nil {
+		return nil
+	}
+	return &it
+}
+
+// preserveAssistantRawItem 优先保留上游 output item 的原始 JSON 作为规范上下文
+// (AssistantItems / WS 增量会话的 ctxItems), 让全量重放能逐项还原上一链已缓存
+// 的前缀 (含 reasoning 的 summary/content/encrypted_content 与 item id/status)。
+//
+// 兼容约束: 个别上游 (以及测试里的 fake console) 的 message output_item.done 会
+// 省略 role 字段, 原样回填会让规范化比较把它当成非 assistant 消息而失配。这里只在
+// 缺失时补 role: assistant, 其余字节保持不动。raw 不可用时退回翻译器重建的形态。
+func preserveAssistantRawItem(raw json.RawMessage, fallback responsesInputItem) responsesInputItem {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return fallback
+	}
+	var probe struct {
+		Type string `json:"type"`
+		Role string `json:"role"`
+	}
+	if json.Unmarshal(trimmed, &probe) != nil {
+		return fallback
+	}
+	if probe.Type == "message" && probe.Role == "" {
+		var m map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &m) != nil {
+			return fallback
+		}
+		m["role"] = json.RawMessage(`"assistant"`)
+		b, err := json.Marshal(m)
+		if err != nil {
+			return fallback
+		}
+		return responsesInputItem{Raw: b}
+	}
+	return responsesInputItem{Raw: append(json.RawMessage(nil), trimmed...)}
+}
+
 // translate 处理一个 Responses SSE data 行, 返回 0..N 个 Anthropic 事件。
 func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.StreamDelta, error) {
 	var ev struct {
 		Type string `json:"type"`
-		// output_item.added / done 时携带 item
-		Item *responsesOutputItem `json:"item"`
+		// output_item.added / done 时携带 item (保留原始字节, 用于规范上下文回放)
+		Item json.RawMessage `json:"item"`
 		// output_text.delta / function_call_arguments.delta
 		Delta  string `json:"delta"`
 		ItemID string `json:"item_id"`
@@ -770,7 +851,7 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 				Code    string `json:"code"`
 				Message string `json:"message"`
 			} `json:"error"`
-			Output []responsesOutputItem `json:"output"`
+			Output []json.RawMessage `json:"output"`
 		} `json:"response"`
 		// error 事件 (非 response.failed) 直接在顶层带 code/message。
 		Code    string `json:"code"`
@@ -785,11 +866,23 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 	var out []types.StreamDelta
 
 	if !t.started {
+		// response.created 通常先到并携带上游 response id; 先取它再发
+		// message_start, 避免 message_start 里写空 id (Claude Code 按
+		// assistant message.id 分组做压缩, 空 id 会把所有消息并成一组)。
+		if t.id == "" && ev.Type == "response.created" && ev.Response != nil && ev.Response.ID != "" {
+			t.id = ev.Response.ID
+		}
+		if t.messageID == "" {
+			t.messageID = t.id
+			if t.messageID == "" {
+				t.messageID = newStreamMessageID()
+			}
+		}
 		t.started = true
 		out = append(out, types.StreamDelta{
 			Type: "message_start",
 			Message: &types.APIResponse{
-				ID: t.id, Type: "message", Role: "assistant",
+				ID: t.messageID, Type: "message", Role: "assistant",
 				Model: t.model, Usage: &types.Usage{},
 			},
 		})
@@ -797,37 +890,35 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 
 	switch ev.Type {
 	case "response.created":
-		if t.id == "" {
+		if ev.Response != nil && ev.Response.ID != "" {
 			t.id = ev.Response.ID
 		}
 		return out, nil
 	case "response.output_item.added":
-		if ev.Item == nil {
+		item := decodeResponsesOutputItem(ev.Item)
+		if item == nil {
 			return out, nil
 		}
-		switch ev.Item.Type {
+		switch item.Type {
 		case "reasoning":
-			st := t.ensureReasoning(ev.Item.ID)
-			if ev.Item.EncryptedContent != "" {
-				st.encrypted = ev.Item.EncryptedContent
+			st := t.ensureReasoning(item.ID)
+			if item.EncryptedContent != "" {
+				st.encrypted = item.EncryptedContent
 			}
 		case "function_call":
 			// 引擎只跟踪一个当前块: 若文本块还开着先关闭
-			if t.textOpen {
-				t.textOpen = false
-				out = append(out, types.StreamDelta{Type: "content_block_stop", Index: t.textBlockIndex})
-			}
-			st := t.toolItems[ev.Item.ID]
+			out = t.closeText(out)
+			st := t.toolItems[item.ID]
 			if st == nil {
-				st = &responsesToolState{id: ev.Item.CallID, name: ev.Item.Name}
-				t.toolItems[ev.Item.ID] = st
-				t.toolOrder = append(t.toolOrder, ev.Item.ID)
+				st = &responsesToolState{id: item.CallID, name: item.Name}
+				t.toolItems[item.ID] = st
+				t.toolOrder = append(t.toolOrder, item.ID)
 			}
-			if ev.Item.CallID != "" {
-				st.id = ev.Item.CallID
+			if item.CallID != "" {
+				st.id = item.CallID
 			}
-			if ev.Item.Name != "" {
-				st.name = ev.Item.Name
+			if item.Name != "" {
+				st.name = item.Name
 			}
 		}
 		return out, nil
@@ -840,10 +931,7 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 			return out, nil
 		}
 		if !st.started {
-			if t.textOpen {
-				t.textOpen = false
-				out = append(out, types.StreamDelta{Type: "content_block_stop", Index: t.textBlockIndex})
-			}
+			out = t.closeText(out)
 			st.started = true
 			st.blockIndex = t.nextBlockIndex
 			t.nextBlockIndex++
@@ -884,8 +972,9 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 	case "response.function_call_arguments.delta":
 		st := t.toolItems[ev.ItemID]
 		if st == nil {
-			// 防御: 没收到 item.added 就先有 arguments (罕见) —— 现造一个
-			st = &responsesToolState{}
+			// 防御: 没收到 item.added 就先有 arguments (罕见) —— 现造一个;
+			// id/name 用块上实际生效的值回填, 保证后续 assistantItems 与块一致。
+			st = &responsesToolState{id: ev.ItemID, name: "tool"}
 			t.toolItems[ev.ItemID] = st
 			t.toolOrder = append(t.toolOrder, ev.ItemID)
 		}
@@ -911,6 +1000,7 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 			})
 		}
 		if ev.Delta != "" {
+			st.args.WriteString(ev.Delta)
 			out = append(out, types.StreamDelta{
 				Type: "content_block_delta", Index: st.blockIndex,
 				Delta: &types.DeltaContent{Type: "input_json_delta", PartialJSON: ev.Delta},
@@ -920,20 +1010,22 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 	case "response.function_call_arguments.done":
 		return out, nil
 	case "response.output_item.done":
-		if ev.Item == nil {
+		item := decodeResponsesOutputItem(ev.Item)
+		if item == nil {
 			return out, nil
 		}
-		switch ev.Item.Type {
+		switch item.Type {
 		case "reasoning":
-			out = append(out, t.finishReasoning(ev.Item.ID, ev.Item)...)
+			out = append(out, t.finishReasoning(item.ID, item, ev.Item)...)
 		case "message":
 			if t.textOpen {
 				t.textOpen = false
 				out = append(out, types.StreamDelta{Type: "content_block_stop", Index: t.textBlockIndex})
-				t.assistantItems = append(t.assistantItems, responsesAssistantText(t.textBuf.String()))
+				t.assistantItems = append(t.assistantItems,
+					preserveAssistantRawItem(ev.Item, responsesAssistantText(t.textBuf.String())))
 			}
 		case "function_call":
-			if st := t.toolItems[ev.Item.ID]; st != nil {
+			if st := t.toolItems[item.ID]; st != nil {
 				if !st.started {
 					// 无任何 arguments delta 就到 done: 补一个空工具块
 					st.started = true
@@ -941,11 +1033,11 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 					t.nextBlockIndex++
 					id := st.id
 					if id == "" {
-						id = ev.Item.ID
+						id = item.ID
 					}
 					name := st.name
 					if name == "" {
-						name = ev.Item.Name
+						name = item.Name
 					}
 					if name == "" {
 						name = "tool"
@@ -962,18 +1054,18 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 				st.stopped = true
 				args := st.args.String()
 				if args == "" {
-					args = ev.Item.Arguments
+					args = item.Arguments
 				}
 				id := st.id
 				if id == "" {
-					id = ev.Item.ID
+					id = item.ID
 				}
 				name := st.name
 				if name == "" {
-					name = ev.Item.Name
+					name = item.Name
 				}
-				t.assistantItems = append(t.assistantItems,
-					responsesFunctionCall(id, name, normalizeJSONArgs(args)))
+				fallback := responsesFunctionCall(id, name, normalizeJSONArgs(args))
+				t.assistantItems = append(t.assistantItems, preserveAssistantRawItem(ev.Item, fallback))
 			}
 		}
 		return out, nil
@@ -987,18 +1079,28 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 				t.id = ev.Response.ID
 			}
 			if ev.Response.Usage != nil {
-				t.usage = &types.Usage{
-					InputTokens:          ev.Response.Usage.InputTokens,
-					OutputTokens:         ev.Response.Usage.OutputTokens,
-					CacheReadInputTokens: ev.Response.Usage.InputTokensDetails.CachedTokens,
-				}
+				t.usage = anthropicUsageFromOpenAI(
+					ev.Response.Usage.InputTokens,
+					ev.Response.Usage.OutputTokens,
+					ev.Response.Usage.InputTokensDetails.CachedTokens,
+				)
 			}
 			// 有些上游只在 response.completed 的 output 里给出完整 reasoning
 			// (item.done 省略或只给加密载荷), 这里兜底收尾。
-			byID := make(map[string]*responsesOutputItem, len(ev.Response.Output))
-			for i := range ev.Response.Output {
-				if ev.Response.Output[i].Type == "reasoning" {
-					byID[ev.Response.Output[i].ID] = &ev.Response.Output[i]
+			type completedRef struct {
+				item *responsesOutputItem
+				raw  json.RawMessage
+			}
+			byID := make(map[string]completedRef, len(ev.Response.Output))
+			var completedRefs []completedRef
+			for _, raw := range ev.Response.Output {
+				it := decodeResponsesOutputItem(raw)
+				if it == nil {
+					continue
+				}
+				completedRefs = append(completedRefs, completedRef{it, raw})
+				if it.Type == "reasoning" && it.ID != "" {
+					byID[it.ID] = completedRef{it, raw}
 				}
 			}
 			for _, id := range append([]string(nil), t.reasoningOrder...) {
@@ -1006,32 +1108,76 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 				if st == nil || st.stopped {
 					continue
 				}
-				out = append(out, t.finishReasoning(id, byID[id])...)
+				ref := byID[id]
+				out = append(out, t.finishReasoning(id, ref.item, ref.raw)...)
 			}
-			for i := range ev.Response.Output {
-				it := &ev.Response.Output[i]
-				if it.Type != "reasoning" || it.ID == "" {
+			for _, ref := range completedRefs {
+				if ref.item.Type != "reasoning" || ref.item.ID == "" {
 					continue
 				}
-				if st := t.reasoningItems[it.ID]; st == nil {
-					out = append(out, t.finishReasoning(it.ID, it)...)
+				if st := t.reasoningItems[ref.item.ID]; st == nil {
+					out = append(out, t.finishReasoning(ref.item.ID, ref.item, ref.raw)...)
+				}
+			}
+			// 工具块收尾时若能从 completed output 找到同一 item 的原始形态,
+			// 优先保留原始 JSON (见 preserveAssistantRawItem)。
+			for _, id := range t.toolOrder {
+				st := t.toolItems[id]
+				if st == nil || st.stopped {
+					continue
+				}
+				for _, ref := range completedRefs {
+					if ref.item.Type == "function_call" && ref.item.ID == id {
+						st.rawItem = preserveAssistantRawItem(ref.raw, responsesInputItem{})
+						break
+					}
 				}
 			}
 		}
 		// 收尾: 若有未关闭块先关闭 (防御), 再发 message_delta
-		if t.textOpen {
-			t.textOpen = false
-			out = append(out, types.StreamDelta{Type: "content_block_stop", Index: t.textBlockIndex})
-			t.assistantItems = append(t.assistantItems, responsesAssistantText(t.textBuf.String()))
-		}
+		out = t.closeText(out)
 		for _, id := range t.toolOrder {
-			// 已在其 item.done 处关闭的块不重复 stop
-			if st := t.toolItems[id]; st != nil && st.started && !st.stopped {
-				out = append(out, types.StreamDelta{Type: "content_block_stop", Index: st.blockIndex})
-				st.stopped = true
-				t.assistantItems = append(t.assistantItems,
-					responsesFunctionCall(st.id, st.name, normalizeJSONArgs(st.args.String())))
+			st := t.toolItems[id]
+			if st == nil || st.stopped {
+				continue
 			}
+			// 已在其 item.done 处关闭的块不重复 stop; 连 arguments
+			// 都没收到就 completed 的已登记工具也要补开空块再关闭。
+			if !st.started {
+				st.started = true
+				st.blockIndex = t.nextBlockIndex
+				t.nextBlockIndex++
+				idVal := st.id
+				if idVal == "" {
+					idVal = id
+				}
+				name := st.name
+				if name == "" {
+					name = "tool"
+				}
+				out = append(out, types.StreamDelta{
+					Type: "content_block_start", Index: st.blockIndex,
+					ContentBlock: &types.ContentBlock{
+						Type: types.ContentBlockToolUse, ID: idVal, Name: name,
+						Input: json.RawMessage("{}"),
+					},
+				})
+			}
+			out = append(out, types.StreamDelta{Type: "content_block_stop", Index: st.blockIndex})
+			st.stopped = true
+			idVal := st.id
+			if idVal == "" {
+				idVal = id
+			}
+			name := st.name
+			if name == "" {
+				name = "tool"
+			}
+			fallback := responsesFunctionCall(idVal, name, normalizeJSONArgs(st.args.String()))
+			if len(st.rawItem.Raw) > 0 {
+				fallback = st.rawItem
+			}
+			t.assistantItems = append(t.assistantItems, fallback)
 		}
 		// 与 parseOpenAIResponsesResponse 同理: 出现过工具块就报 tool_use,
 		// 否则引擎会把工具调用当最终回复。
@@ -1074,6 +1220,18 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 	return out, nil
 }
 
+// closeText 关闭当前打开的文本块并把已累计文本记入 assistantItems
+// (被 function_call / reasoning 打断或 completed 兜底收尾时使用)。
+func (t *openAIResponsesStreamTranslator) closeText(out []types.StreamDelta) []types.StreamDelta {
+	if !t.textOpen {
+		return out
+	}
+	t.textOpen = false
+	out = append(out, types.StreamDelta{Type: "content_block_stop", Index: t.textBlockIndex})
+	t.assistantItems = append(t.assistantItems, responsesAssistantText(t.textBuf.String()))
+	return out
+}
+
 func (t *openAIResponsesStreamTranslator) ensureReasoning(id string) *responsesReasoningState {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -1092,10 +1250,7 @@ func (t *openAIResponsesStreamTranslator) startReasoning(st *responsesReasoningS
 	if st.started {
 		return out
 	}
-	if t.textOpen {
-		t.textOpen = false
-		out = append(out, types.StreamDelta{Type: "content_block_stop", Index: t.textBlockIndex})
-	}
+	out = t.closeText(out)
 	st.started = true
 	st.blockIndex = t.nextBlockIndex
 	t.nextBlockIndex++
@@ -1108,7 +1263,7 @@ func (t *openAIResponsesStreamTranslator) startReasoning(st *responsesReasoningS
 // finishReasoning 在 output_item.done / completed 时收尾一个 reasoning item:
 // 流式 summary 落成 thinking 块, 加密载荷落成 signature; 没有 summary 时按
 // redacted_thinking 整块保留密文。同时记入 assistantItems 供增量前缀比对。
-func (t *openAIResponsesStreamTranslator) finishReasoning(id string, item *responsesOutputItem) []types.StreamDelta {
+func (t *openAIResponsesStreamTranslator) finishReasoning(id string, item *responsesOutputItem, raw json.RawMessage) []types.StreamDelta {
 	st := t.reasoningItems[id]
 	if st == nil {
 		st = t.ensureReasoning(id)
@@ -1154,7 +1309,8 @@ func (t *openAIResponsesStreamTranslator) finishReasoning(id string, item *respo
 				types.StreamDelta{Type: "content_block_stop", Index: st.blockIndex},
 			)
 			st.stopped = true
-			t.assistantItems = append(t.assistantItems, responsesReasoningItem("", st.encrypted))
+			fallback := responsesReasoningItem("", st.encrypted)
+			t.assistantItems = append(t.assistantItems, preserveAssistantRawItem(raw, fallback))
 			return out
 		}
 		out = t.startReasoning(st, out)
@@ -1174,7 +1330,8 @@ func (t *openAIResponsesStreamTranslator) finishReasoning(id string, item *respo
 		out = append(out, types.StreamDelta{Type: "content_block_stop", Index: st.blockIndex})
 	}
 	st.stopped = true
-	t.assistantItems = append(t.assistantItems, responsesReasoningItem(summary, st.encrypted))
+	fallback := responsesReasoningItem(summary, st.encrypted)
+	t.assistantItems = append(t.assistantItems, preserveAssistantRawItem(raw, fallback))
 	return out
 }
 
@@ -1190,3 +1347,6 @@ func (t *openAIResponsesStreamTranslator) AssistantItems() []responsesInputItem 
 
 // ResponseID 返回本轮 response id (response.created/completed 里带的 id)。
 func (t *openAIResponsesStreamTranslator) ResponseID() string { return t.id }
+
+// UpstreamStatus 返回本轮 response.completed/incomplete 的上游收尾状态。
+func (t *openAIResponsesStreamTranslator) UpstreamStatus() string { return t.status }

@@ -1089,18 +1089,29 @@ func replayJSONL(path string, maxEvents int) (int, error) {
 		Labels    map[string]string `json:"labels"`
 	}
 
-	// 读取最后 maxEvents 行, 避免回放太慢
-	var lines []string
+	// 用固定大小环形缓冲只保留最后 maxEvents 行, 避免持有历史全部行。
+	ring := make([]string, maxEvents)
+	seen := 0
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 1<<20), 1<<20) // 1MB buffer for long JSONL lines
 	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
-		if len(lines) > maxEvents+100 {
-			lines = lines[len(lines)-maxEvents:]
-		}
+		ring[seen%maxEvents] = scanner.Text()
+		seen++
 	}
 	if err := scanner.Err(); err != nil {
 		return 0, fmt.Errorf("读取 %s: %w", path, err)
+	}
+	lineCount := seen
+	if lineCount > maxEvents {
+		lineCount = maxEvents
+	}
+	lines := make([]string, 0, lineCount)
+	start := 0
+	if seen > maxEvents {
+		start = seen % maxEvents
+	}
+	for i := 0; i < lineCount; i++ {
+		lines = append(lines, ring[(start+i)%maxEvents])
 	}
 
 	restored := 0

@@ -25,32 +25,32 @@ import (
 
 // trendSeries 一条 metric 序列的日折叠结果。
 type trendSeries struct {
-	Name   string          `json:"name"`
-	Points []trendPoint    `json:"points"` // 按 day 升序, 不连续日之间是断线
-	Delta  *trendDelta     `json:"delta7d"`
-	Regr   int             `json:"regression7d"` // 最近 7 天低于此前 7 天最优的天数 (rate 型)
-	Last   *float64        `json:"last"`         // 最近一个点的值 (null=无数据)
-	LastDay string         `json:"lastDay,omitempty"`
+	Name    string       `json:"name"`
+	Points  []trendPoint `json:"points"` // 按 day 升序, 不连续日之间是断线
+	Delta   *trendDelta  `json:"delta7d"`
+	Regr    int          `json:"regression7d"` // 最近 7 天低于此前 7 天最优的天数 (rate 型)
+	Last    *float64     `json:"last"`         // 最近一个点的值 (null=无数据)
+	LastDay string       `json:"lastDay,omitempty"`
 }
 
 type trendPoint struct {
-	Day   string   `json:"day"` // YYYY-MM-DD (UTC)
-	Value float64  `json:"value"`
-	Count int      `json:"count"` // 当日事件数 (暴露滑动窗/聚合密度)
+	Day   string  `json:"day"` // YYYY-MM-DD (UTC)
+	Value float64 `json:"value"`
+	Count int     `json:"count"` // 当日事件数 (暴露滑动窗/聚合密度)
 }
 
 type trendDelta struct {
-	Prev  float64  `json:"prev"`        // 前 7 天日折叠均值 (null=不可比)
-	Last  float64  `json:"last"`        // 最近 7 天日折叠均值
-	State string   `json:"state"`       // up | down | flat
-	Rel   *float64 `json:"relPct"`      // 相对变化百分比 (分母为 |prev|, 0 时 null)
+	Prev  float64  `json:"prev"`   // 前 7 天日折叠均值 (null=不可比)
+	Last  float64  `json:"last"`   // 最近 7 天日折叠均值
+	State string   `json:"state"`  // up | down | flat
+	Rel   *float64 `json:"relPct"` // 相对变化百分比 (分母为 |prev|, 0 时 null)
 }
 
 // trendRound 一条学习轮次 (learn_round_count 事件)。
 type trendRound struct {
-	TS       string   `json:"ts"`
-	Duration *float64 `json:"durationSec,omitempty"` // 邻近 join 的轮耗时 (null=未记录)
-	Proposals *int    `json:"proposals,omitempty"`
+	TS        string   `json:"ts"`
+	Duration  *float64 `json:"durationSec,omitempty"` // 邻近 join 的轮耗时 (null=未记录)
+	Proposals *int     `json:"proposals,omitempty"`
 }
 
 type evolutionTrendsResp struct {
@@ -71,12 +71,19 @@ func (s *Server) handleEvolutionTrends(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("days 取值 1..365"))
 		return
 	}
-	evts, err := s.provider.readMetricEvents("evolution")
-	if err != nil {
+	now := time.Now().UTC()
+	cutoff := now.AddDate(0, 0, -(days - 1)).Truncate(24 * time.Hour)
+	var evts []rawMetricEvent
+	if err := s.provider.scanMetricEvents("evolution", func(e rawMetricEvent) bool {
+		if !e.Timestamp.Before(cutoff) {
+			evts = append(evts, e)
+		}
+		return true
+	}); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, buildEvolutionTrends(evts, time.Now().UTC(), days))
+	writeJSON(w, http.StatusOK, buildEvolutionTrends(evts, now, days))
 }
 
 // buildEvolutionTrends 纯函数主体 (与 handler 解耦便于单测)。
@@ -86,9 +93,9 @@ func buildEvolutionTrends(evts []rawMetricEvent, now time.Time, days int) evolut
 
 	// ---- 1) 按序列收集日桶: name -> day -> (lastVal, count) ----
 	type dayBucket struct {
-		last   float64
-		count  int
-		day    time.Time // 该日 UTC 零点, 供窗口比较
+		last  float64
+		count int
+		day   time.Time // 该日 UTC 零点, 供窗口比较
 	}
 	buckets := map[string]map[string]*dayBucket{}
 	names := map[string]bool{}
@@ -159,9 +166,9 @@ func buildEvolutionTrends(evts []rawMetricEvent, now time.Time, days int) evolut
 		Series:      out,
 		Rounds:      rounds,
 		Summary: map[string]interface{}{
-			"windowDays":    days,
-			"seriesCount":   len(out),
-			"roundCount":    len(rounds),
+			"windowDays":  days,
+			"seriesCount": len(out),
+			"roundCount":  len(rounds),
 		},
 	}
 	return resp

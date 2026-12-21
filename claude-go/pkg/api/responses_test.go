@@ -164,7 +164,7 @@ func TestParseOpenAIResponsesResponse(t *testing.T) {
 	if string(resp.Content[1].Input) != `{"q":"tokyo"}` {
 		t.Fatalf("tool_use input wrong: %s", resp.Content[1].Input)
 	}
-	if resp.Usage == nil || resp.Usage.InputTokens != 1200 || resp.Usage.OutputTokens != 80 || resp.Usage.CacheReadInputTokens != 900 {
+	if resp.Usage == nil || resp.Usage.InputTokens != 300 || resp.Usage.OutputTokens != 80 || resp.Usage.CacheReadInputTokens != 900 {
 		t.Fatalf("usage wrong: %+v", resp.Usage)
 	}
 }
@@ -194,6 +194,7 @@ func TestResponsesStreamTranslator(t *testing.T) {
 		`{"type":"ping","timestamp":0}`,
 	}
 	var seq []string
+	var startID string
 	for _, ev := range events {
 		deltas, err := tr.translate([]byte(ev))
 		if err != nil {
@@ -201,6 +202,9 @@ func TestResponsesStreamTranslator(t *testing.T) {
 		}
 		for _, d := range deltas {
 			seq = append(seq, d.Type)
+			if d.Type == "message_start" && d.Message != nil {
+				startID = d.Message.ID
+			}
 		}
 	}
 	// 期望序列 (严格串行: 文本块在 tool 块之前关闭)
@@ -225,8 +229,11 @@ func TestResponsesStreamTranslator(t *testing.T) {
 		}
 	}
 	// 校验 message_delta 携带 usage + stop_reason
-	if tr.usage == nil || tr.usage.InputTokens != 100 || tr.usage.CacheReadInputTokens != 50 {
-		t.Fatalf("usage not captured: %+v", tr.usage)
+	if startID != "resp_1" {
+		t.Fatalf("message_start id should use response.created id before emitting, got %q", startID)
+	}
+	if tr.usage == nil || tr.usage.InputTokens != 50 || tr.usage.CacheReadInputTokens != 50 {
+		t.Fatalf("usage not captured (input_tokens must exclude cached_tokens): %+v", tr.usage)
 	}
 	if tr.status != "completed" {
 		t.Fatalf("status not captured: %q", tr.status)
@@ -348,6 +355,44 @@ func TestAnthropicToResponsesRequestOptions(t *testing.T) {
 	}
 	if rreq.PromptCacheRetention != "24h" {
 		t.Fatalf("cache ttl 24h 应映射 prompt_cache_retention, got %+v", rreq)
+	}
+}
+
+// TestResponsesStreamMessageIDFallbackUnique 锁定空消息 id 修复: 没有 response.created
+// 时 message_start 也必须带非空且彼此唯一的 id，否则 Claude Code 会把整段会话的
+// assistant 消息归成同一组，reactive compact 报 too_few_groups。
+func TestResponsesStreamMessageIDFallbackUnique(t *testing.T) {
+	ids := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		tr := newOpenAIResponsesStreamTranslator("m")
+		ds, err := tr.translate([]byte(`{"type":"response.output_text.delta","item_id":"msg_1","delta":"hi"}`))
+		if err != nil {
+			t.Fatalf("translate: %v", err)
+		}
+		if len(ds) == 0 || ds[0].Type != "message_start" || ds[0].Message == nil {
+			t.Fatalf("want message_start first, got %+v", ds)
+		}
+		id := ds[0].Message.ID
+		if id == "" {
+			t.Fatalf("message_start id must not be empty")
+		}
+		if ids[id] {
+			t.Fatalf("message_start ids must be unique across responses, got duplicate %q", id)
+		}
+		ids[id] = true
+	}
+}
+
+// TestResponsesContextLengthErrorIsPromptTooLong 上游 context_length_exceeded 需要
+// 归一成 Claude Code 能识别的 "prompt is too long"，否则 CLI 只会原样重试。
+func TestResponsesContextLengthErrorIsPromptTooLong(t *testing.T) {
+	rse := &ResponsesStreamError{Code: "context_length_exceeded", Message: "Your request resulted in more tokens than this model's maximum context length allows."}
+	if !strings.Contains(rse.Error(), "prompt is too long") {
+		t.Fatalf("stream error should mention prompt is too long: %s", rse.Error())
+	}
+	raw := `{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}`
+	if _, err := parseOpenAIResponsesResponse("m", []byte(raw)); err == nil || !strings.Contains(err.Error(), "prompt is too long") {
+		t.Fatalf("parse error should mention prompt is too long, got %v", err)
 	}
 }
 

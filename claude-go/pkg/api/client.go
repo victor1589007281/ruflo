@@ -79,6 +79,25 @@ type ResponsesWSObservation struct {
 	SessionID      string // 实际使用的 Console 会话键
 	ResponseID     string // 成功轮 response.completed 的 id
 	UpstreamStatus string // 上游收尾状态: completed | incomplete | failed ...
+	// 以下为全量触发与规范前缀回填观测 (见 responses_ws.go)。
+	FullReason      string // 全量原因: no_session | busy | mismatch | compaction | new_context | invariant | retry
+	DeltaBlock      string // 增量判定失败的结构原因 (仅类型计数)
+	DeltaFirstDiff  string // 增量失配的首个差异位置 (仅下标与类型标签)
+	FailureClass    string // 触发重试/回退的 WS 错误类别 (稳定短标签)
+	BusyWaitMs      int64  // 等待同链会话锁的毫秒数
+	BusyFallback    bool   // 等待超时后改走临时连接
+	StickyHTTP      bool   // 因链级粘性回退跳过本轮 WS
+	CompactionReset bool   // 本轮带 compaction_trigger, 已清空增量基线
+	MergedItems     int    // 全量轮从规范历史回填的前缀 item 数
+	MergedReasoning int    // 回填前缀里的 reasoning item 数
+	InputReasoning  int    // 客户端完整 input 里的 reasoning item 数
+	ChainKey        string // 对话链标识 (池键维度)
+
+	// HTTP 回退分支的独立观测 (不混入 WS 的 Attempts/ResponseID/UpstreamStatus)。
+	HTTPAttempts       int
+	HTTPStatus         int
+	HTTPResponseID     string
+	HTTPUpstreamStatus string
 }
 
 // LLMCallRecord 单次 LLM 调用的可观测数据, 用于采集 token / 延迟 / 成败。

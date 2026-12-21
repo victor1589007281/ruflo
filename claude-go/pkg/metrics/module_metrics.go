@@ -92,11 +92,18 @@ type MetricHistogram struct {
 	Bucket map[string]int `json:"bucket"` // bucket_upper_bound -> count
 }
 
-// Collector 指标采集器, 线程安全, 写入 Prometheus + JSONL 持久化 + 内存缓冲。
+// maxCollectorBufferEvents 是单模块事件缓冲上限 (超出后丢弃最旧事件)。
+// Summary 只用每个指标名最近 100 个值 (单独存于 byName), 缓冲只服务
+// RecentEvents / Histogram 的有界窗口。
+const maxCollectorBufferEvents = 10000
+
+// Collector 指标采集器, 线程安全, 写入 Prometheus + JSONL 持久化 + 有界内存缓冲。
 type Collector struct {
 	mu       sync.Mutex
-	buffer   map[string][]MetricEvent // 内存缓冲 (用于 Summary)
-	jsonlDir string                   // JSONL 持久化目录, 供 dashboard 按 scrape 节奏读取
+	buffer   map[string][]MetricEvent                // 有界最近事件缓冲 (RecentEvents/Histogram)
+	byName   map[string]map[string][]float64         // module -> name -> 最近 100 个值 (Summary)
+	cumul    map[string]map[string]*MetricCumulative // module -> name -> 进程内累计
+	jsonlDir string                                  // JSONL 持久化目录, 供 dashboard 按 scrape 节奏读取
 }
 
 // NewCollector 创建指标采集器, 在 stateDir/metrics/ 下持久化 JSONL。
@@ -107,6 +114,8 @@ func NewCollector(stateDir string) *Collector {
 	_ = os.MkdirAll(jsonlDir, 0o755)
 	c := &Collector{
 		buffer:   make(map[string][]MetricEvent),
+		byName:   make(map[string]map[string][]float64),
+		cumul:    make(map[string]map[string]*MetricCumulative),
 		jsonlDir: jsonlDir,
 	}
 	return c
@@ -184,7 +193,39 @@ func (c *Collector) record(evt MetricEvent) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.buffer[evt.Module] = append(c.buffer[evt.Module], evt)
+	b := append(c.buffer[evt.Module], evt)
+	if len(b) > maxCollectorBufferEvents*2 {
+		n := copy(b, b[len(b)-maxCollectorBufferEvents:])
+		for i := n; i < len(b); i++ {
+			b[i] = MetricEvent{}
+		}
+		b = b[:n]
+	}
+	c.buffer[evt.Module] = b
+
+	names := c.byName[evt.Module]
+	if names == nil {
+		names = make(map[string][]float64)
+		c.byName[evt.Module] = names
+	}
+	vals := append(names[evt.Name], evt.Value)
+	if len(vals) > 100 {
+		vals = vals[len(vals)-100:]
+	}
+	names[evt.Name] = vals
+
+	cm := c.cumul[evt.Module]
+	if cm == nil {
+		cm = make(map[string]*MetricCumulative)
+		c.cumul[evt.Module] = cm
+	}
+	mc := cm[evt.Name]
+	if mc == nil {
+		mc = &MetricCumulative{Name: evt.Name}
+		cm[evt.Name] = mc
+	}
+	mc.Total += evt.Value
+	mc.Count++
 
 	// 同时写入 Prometheus 原生指标 (注意: 只传 Labels, RunID 不进标签)
 	recordPromMetric(evt.Module, evt.Name, evt.Value, evt.Labels)
@@ -211,11 +252,15 @@ func (c *Collector) appendJSONL(module string, evt MetricEvent) {
 	f.Close()
 }
 
-// Summary 生成单模块的指标摘要 (基于最近 100 条事件)。
+// Summary 生成单模块的指标摘要 (基于每个指标名最近 100 个值)。
 func (c *Collector) Summary(module string) *ModuleSummary {
 	c.mu.Lock()
-	events := make([]MetricEvent, len(c.buffer[module]))
-	copy(events, c.buffer[module])
+	grouped := make(map[string][]float64, len(c.byName[module]))
+	for name, vals := range c.byName[module] {
+		cp := make([]float64, len(vals))
+		copy(cp, vals)
+		grouped[name] = cp
+	}
 	c.mu.Unlock()
 
 	summary := &ModuleSummary{
@@ -224,14 +269,7 @@ func (c *Collector) Summary(module string) *ModuleSummary {
 		Metrics:      make(map[string]*MetricStat),
 	}
 
-	grouped := make(map[string][]float64)
-	for _, e := range events {
-		grouped[e.Name] = append(grouped[e.Name], e.Value)
-	}
-
 	for name, values := range grouped {
-		// 注意: 这里的 100 只是**读取时**的截断, buffer 本身从不淘汰 ——
-		// 长跑进程的内存里累积着进程启动以来的全部事件 (见 record 的 append)。
 		recent := values
 		if len(recent) > 100 {
 			recent = recent[len(recent)-100:]
@@ -260,26 +298,20 @@ func (c *Collector) RecentEvents(module string, n int) []MetricEvent {
 }
 
 // Cumulative 返回某模块所有指标的累积总和 (用于 Prometheus counter)。
+// 累计值独立于有界事件缓冲, 保留进程启动以来全部事件的精确总和。
 func (c *Collector) Cumulative(module string) map[string]*MetricCumulative {
 	c.mu.Lock()
-	events := make([]MetricEvent, len(c.buffer[module]))
-	copy(events, c.buffer[module])
-	c.mu.Unlock()
-
-	grouped := make(map[string]*MetricCumulative)
-	for _, e := range events {
-		mc, ok := grouped[e.Name]
-		if !ok {
-			mc = &MetricCumulative{Name: e.Name}
-			grouped[e.Name] = mc
-		}
-		mc.Total += e.Value
-		mc.Count++
+	defer c.mu.Unlock()
+	grouped := make(map[string]*MetricCumulative, len(c.cumul[module]))
+	for name, mc := range c.cumul[module] {
+		cp := *mc
+		grouped[name] = &cp
 	}
 	return grouped
 }
 
-// Histogram 返回某模块指定指标的直方图统计 (用于 Prometheus histogram)。
+// Histogram 返回某模块指定指标在有界事件缓冲窗口内的直方图统计
+// (用于 Prometheus histogram; 超出 maxCollectorBufferEvents 的最旧事件不参与)。
 func (c *Collector) Histogram(module, name string, buckets []float64) *MetricHistogram {
 	c.mu.Lock()
 	events := make([]MetricEvent, len(c.buffer[module]))

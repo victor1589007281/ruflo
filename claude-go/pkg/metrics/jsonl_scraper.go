@@ -2,7 +2,9 @@ package metrics
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -13,18 +15,35 @@ import (
 // JSONLScraper 按 scrape 节奏读取 JSONL 文件, 将新事件注入 Prometheus 注册表。
 // 类似于 MySQL Exporter: 外部系统写 JSONL, 采集时读取最新数据。
 // 通过 byte-offset 跟踪每个文件, 避免重复计数。
+//
+// 构造时把已存在文件的当前大小记为起始 offset: 首次 /metrics 只采集启动后
+// 新追加的事件, 不重放历史 (历史累计由 RestorePromFromJSONL 有界回放)。
+// 之后新建的文件从 0 开始读; 检测到截断或 inode 更换时也从头重读。
 type JSONLScraper struct {
 	mu          sync.Mutex
 	jsonlDir    string
-	fileOffsets map[string]int64 // module -> byte offset
+	fileOffsets map[string]int64       // module -> byte offset
+	fileInfos   map[string]os.FileInfo // module -> 上次观察到的文件身份
 }
 
 // NewJSONLScraper 创建 scraper, 监控 stateDir/metrics/ 下的 JSONL 文件。
 func NewJSONLScraper(stateDir string) *JSONLScraper {
-	return &JSONLScraper{
+	s := &JSONLScraper{
 		jsonlDir:    filepath.Join(stateDir, "metrics"),
 		fileOffsets: make(map[string]int64),
+		fileInfos:   make(map[string]os.FileInfo),
 	}
+	entries, _ := filepath.Glob(filepath.Join(s.jsonlDir, "*.jsonl"))
+	for _, path := range entries {
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		module := moduleFromPath(path)
+		s.fileOffsets[module] = info.Size()
+		s.fileInfos[module] = info
+	}
+	return s
 }
 
 // Scrape 读取所有 JSONL 文件的新行, 注入到当前进程的 Prometheus 注册表。
@@ -40,15 +59,17 @@ func (s *JSONLScraper) Scrape() {
 	total := 0
 	for _, path := range entries {
 		module := moduleFromPath(path)
-		off := s.fileOffsets[module]
-		n, newOff, err := s.scrapeFile(path, off)
+		n, newOff, info, err := s.scrapeFile(path, module)
 		if err != nil {
 			continue
 		}
-		if newOff > off {
-			s.fileOffsets[module] = newOff
-			total += n
+		if info != nil {
+			s.fileInfos[module] = info
 		}
+		if newOff != s.fileOffsets[module] {
+			s.fileOffsets[module] = newOff
+		}
+		total += n
 	}
 
 	if total > 0 {
@@ -56,20 +77,29 @@ func (s *JSONLScraper) Scrape() {
 	}
 }
 
-// scrapeFile 从指定 offset 开始读取 JSONL 文件, 回放事件到 Prometheus。
-func (s *JSONLScraper) scrapeFile(path string, offset int64) (int, int64, error) {
+// scrapeFile 从已记录的 offset 开始读取 JSONL 文件, 回放完整的新行到 Prometheus。
+// 只消费以换行结束的行, 正在追加的尾行留到下次 scrape, 避免跳过半行。
+func (s *JSONLScraper) scrapeFile(path, module string) (int, int64, os.FileInfo, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, offset, err
+		return 0, s.fileOffsets[module], nil, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, s.fileOffsets[module], nil, err
+	}
 
-	// Seek 到上次读取的位置
-	if offset > 0 {
-		_, err = f.Seek(offset, 0)
-		if err != nil {
-			return 0, offset, err
+	offset := s.fileOffsets[module]
+	if saved := s.fileInfos[module]; saved != nil {
+		// 换文件 (rename/rotate) 或截断: 从头读新文件。
+		if !os.SameFile(saved, info) || info.Size() < offset {
+			offset = 0
 		}
+	}
+
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return 0, offset, info, err
 	}
 
 	type jsonlEvent struct {
@@ -81,28 +111,28 @@ func (s *JSONLScraper) scrapeFile(path string, offset int64) (int, int64, error)
 	}
 
 	count := 0
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 1<<20), 1<<20)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		line, rerr := reader.ReadBytes('\n')
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				var evt jsonlEvent
+				if json.Unmarshal(trimmed, &evt) == nil {
+					recordPromMetric(evt.Module, evt.Name, evt.Value, evt.Labels)
+					count++
+				}
+			}
+			offset += int64(len(line))
 		}
-		var evt jsonlEvent
-		if err := json.Unmarshal(line, &evt); err != nil {
-			continue
+		if rerr != nil {
+			if rerr == io.EOF {
+				break
+			}
+			return count, offset, info, rerr
 		}
-		recordPromMetric(evt.Module, evt.Name, evt.Value, evt.Labels)
-		count++
 	}
-
-	// 获取最终 offset
-	finalOff, _ := f.Seek(0, 1)
-	if finalOff < offset {
-		return count, offset, nil
-	}
-
-	return count, finalOff, nil
+	return count, offset, info, nil
 }
 
 // ScrapeAndServe 包装 http.Handler, 在请求处理前执行一次 Scrape。

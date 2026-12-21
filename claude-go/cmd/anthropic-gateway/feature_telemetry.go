@@ -15,6 +15,12 @@ import (
 // responsesWSFeatureID 是遥测里的特性标识，与 webapp 引擎特性注册表一致。
 const responsesWSFeatureID = "responses_ws"
 
+// usageSemanticsAnthropicSplit 标记网关遥测里的 token 口径：input_tokens 是
+// 未命中缓存的输入，cache_read_tokens 是命中缓存的输入（Anthropic 拆分口径），
+// 总输入 = input + cache_read。旧版本网关写的事件没有该字段，按包含口径或
+// 时间点兼容解析。
+const usageSemanticsAnthropicSplit = "anthropic_split"
+
 // responsesWSFeatureEvent 是一次 Responses WebSocket 别名请求的检测与质量事件。
 // 只记录观测元数据，不记录请求体、响应正文或鉴权信息。
 type responsesWSFeatureEvent struct {
@@ -48,29 +54,57 @@ type responsesWSFeatureEvent struct {
 	DurationMs int64   `json:"duration_ms"`
 	TTFTMs     float64 `json:"ttft_ms"`
 
-	InputTokens         int  `json:"input_tokens"`
-	InputEstimated      bool `json:"input_estimated"`
-	OutputTokens        int  `json:"output_tokens"`
-	CacheReadTokens     int  `json:"cache_read_tokens"`
-	CacheCreationTokens int  `json:"cache_creation_tokens"`
-	OutputChars         int  `json:"output_chars"`
-	ThinkingChars       int  `json:"thinking_chars"`
-	ToolCalls           int  `json:"tool_calls"`
+	UsageSemantics      string `json:"usage_semantics,omitempty"`
+	InputTokens         int    `json:"input_tokens"`
+	InputEstimated      bool   `json:"input_estimated"`
+	OutputTokens        int    `json:"output_tokens"`
+	CacheReadTokens     int    `json:"cache_read_tokens"`
+	CacheCreationTokens int    `json:"cache_creation_tokens"`
+	OutputChars         int    `json:"output_chars"`
+	ThinkingChars       int    `json:"thinking_chars"`
+	ToolCalls           int    `json:"tool_calls"`
 
-	UsedWS          bool   `json:"used_ws"`
-	FallbackHTTP    bool   `json:"fallback_http"`
-	FallbackReason  string `json:"fallback_reason,omitempty"`
-	WSDelta         bool   `json:"ws_delta"`
-	WSEphemeral     bool   `json:"ws_ephemeral"`
-	WSAttempts      int    `json:"ws_attempts"`
-	ItemsSent       int    `json:"items_sent"`
-	ItemsTotal      int    `json:"items_total"`
-	ItemsSaved      int    `json:"items_saved"`
-	WSSessionID     string `json:"ws_session_id,omitempty"`
-	WSResponseID    string `json:"ws_response_id,omitempty"`
-	WSUpstreamState string `json:"ws_upstream_state,omitempty"`
-	Retries         int    `json:"retries"`
-	Degraded        bool   `json:"degraded"`
+	UsedWS         bool   `json:"used_ws"`
+	FallbackHTTP   bool   `json:"fallback_http"`
+	FallbackReason string `json:"fallback_reason,omitempty"`
+	WSDelta        bool   `json:"ws_delta"`
+	WSEphemeral    bool   `json:"ws_ephemeral"`
+	WSAttempts     int    `json:"ws_attempts"`
+	// WS 全量触发原因与规范前缀回填观测 (不记录内容):
+	//   ws_full_reason: no_session | busy | mismatch | compaction | new_context | invariant | retry
+	//   ws_delta_block: 增量判定失败的结构计数 (missing/new × item 类型)
+	//   ws_delta_first_diff: 失配时按序比较的首个差异位置 (仅下标+类型)
+	//   ws_merged_*:    全量轮从规范历史回填的前缀 item 数 (含 reasoning 数)
+	//   ws_input_reasoning: 客户端完整 input 里自带的 reasoning item 数
+	//   ws_failure_class: 触发重试/回退的稳定错误分类
+	//   ws_busy_wait_ms / ws_busy_fallback: 同链排队等待与超时降级临时连接
+	//   ws_sticky_http: 链级粘性 HTTP 回退跳过本轮 WS
+	//   ws_compaction_reset: compaction_trigger 后清空增量基线
+	WSFullReason      string `json:"ws_full_reason,omitempty"`
+	WSDeltaBlock      string `json:"ws_delta_block,omitempty"`
+	WSDeltaFirstDiff  string `json:"ws_delta_first_diff,omitempty"`
+	WSFailureClass    string `json:"ws_failure_class,omitempty"`
+	WSBusyWaitMs      int64  `json:"ws_busy_wait_ms,omitempty"`
+	WSBusyFallback    bool   `json:"ws_busy_fallback,omitempty"`
+	WSStickyHTTP      bool   `json:"ws_sticky_http,omitempty"`
+	WSCompactionReset bool   `json:"ws_compaction_reset,omitempty"`
+	WSMergedItems     int    `json:"ws_merged_items,omitempty"`
+	WSMergedReasoning int    `json:"ws_merged_reasoning,omitempty"`
+	WSInputReasoning  int    `json:"ws_input_reasoning,omitempty"`
+	WSChainKey        string `json:"ws_chain_key,omitempty"`
+	ItemsSent         int    `json:"items_sent"`
+	ItemsTotal        int    `json:"items_total"`
+	ItemsSaved        int    `json:"items_saved"`
+	WSSessionID       string `json:"ws_session_id,omitempty"`
+	WSResponseID      string `json:"ws_response_id,omitempty"`
+	WSUpstreamState   string `json:"ws_upstream_state,omitempty"`
+	// HTTP 回退分支独立观测 (不混入上面的 WS 字段)。
+	HTTPAttempts      int    `json:"http_attempts,omitempty"`
+	HTTPStatus        int    `json:"http_status,omitempty"`
+	HTTPResponseID    string `json:"http_response_id,omitempty"`
+	HTTPUpstreamState string `json:"http_upstream_state,omitempty"`
+	Retries           int    `json:"retries"`
+	Degraded          bool   `json:"degraded"`
 }
 
 // setFeatureContext 在模型解析完成、真正分派前补齐特性检测所需的元数据。
@@ -182,6 +216,9 @@ func (g *gateway) recordFeatureEvent(tr *gatewayRequestTrace, downstreamStatus i
 }
 
 func (t *gatewayRequestTrace) featureEvent(store *gatewaytelemetry.Store, downstreamStatus int, started, now time.Time) *responsesWSFeatureEvent {
+	if t == nil {
+		return nil
+	}
 	t.mu.Lock()
 	requestedModel := t.requestedModel
 	model := t.model
@@ -225,6 +262,10 @@ func (t *gatewayRequestTrace) featureEvent(store *gatewaytelemetry.Store, downst
 			status = rec.Status
 		} else if rec.ErrorKind != "" {
 			status = "error"
+		} else if downstreamStatus >= 400 || upstreamStatus >= 400 || rec.HTTPStatus >= 400 {
+			status = "error"
+		} else if downstreamStatus == 0 {
+			status = "cancelled"
 		}
 	} else if downstreamStatus == 0 {
 		status = "cancelled"
@@ -258,6 +299,12 @@ func (t *gatewayRequestTrace) featureEvent(store *gatewaytelemetry.Store, downst
 	usedWS, fallbackHTTP, fallbackReason := false, false, ""
 	wsDelta, wsEphemeral := false, false
 	wsSessionID, wsResponseID, wsUpstreamState := "", "", ""
+	httpAttempts, httpStatus, httpResponseID, httpUpstreamState := 0, 0, "", ""
+	wsFullReason, wsDeltaBlock, wsDeltaFirstDiff, wsChainKey := "", "", "", ""
+	wsFailureClass := ""
+	wsBusyWaitMs := int64(0)
+	wsBusyFallback, wsStickyHTTP, wsCompactionReset := false, false, false
+	wsMergedItems, wsMergedReasoning, wsInputReasoning := 0, 0, 0
 	if obs != nil {
 		usedWS = obs.UsedWS
 		fallbackHTTP = obs.FallbackHTTP
@@ -267,9 +314,29 @@ func (t *gatewayRequestTrace) featureEvent(store *gatewaytelemetry.Store, downst
 		wsAttempts = obs.Attempts
 		itemsSent, itemsTotal, itemsSaved = obs.SentItems, obs.TotalItems, obs.DeltaItems
 		wsSessionID, wsResponseID, wsUpstreamState = obs.SessionID, obs.ResponseID, obs.UpstreamStatus
+		httpAttempts, httpStatus = obs.HTTPAttempts, obs.HTTPStatus
+		httpResponseID, httpUpstreamState = obs.HTTPResponseID, obs.HTTPUpstreamStatus
+		wsFullReason, wsDeltaBlock, wsChainKey = obs.FullReason, obs.DeltaBlock, obs.ChainKey
+		wsDeltaFirstDiff, wsFailureClass = obs.DeltaFirstDiff, obs.FailureClass
+		wsBusyWaitMs, wsBusyFallback = obs.BusyWaitMs, obs.BusyFallback
+		wsStickyHTTP, wsCompactionReset = obs.StickyHTTP, obs.CompactionReset
+		wsMergedItems, wsMergedReasoning, wsInputReasoning = obs.MergedItems, obs.MergedReasoning, obs.InputReasoning
 	}
 	if wsSessionID == "" {
 		wsSessionID = sessionID
+	}
+
+	// usage_semantics 只在采样源确定是 Anthropic 拆分口径时标记:
+	// input_tokens 为未命中缓存输入, cache_read_tokens 单列。OpenAI 系
+	// usage 已由 anthropicUsageFromOpenAI 归一成该口径; 但 InputEstimated
+	// 是 prompt 字符估算的总输入, 不能声称拆分口径，否则下游按
+	// input + cache_read 求总和时会重复计入缓存部分。
+	usageSemantics := ""
+	if !rec.InputEstimated && rec.InputTokens > 0 {
+		switch strings.TrimSpace(firstNonEmpty(rec.Transport, dispatch, configured, protocol)) {
+		case api.ProtocolAnthropic, api.ProtocolOpenAI, api.ProtocolOpenAIResponses, api.ProtocolOpenAIResponsesWS:
+			usageSemantics = usageSemanticsAnthropicSplit
+		}
 	}
 
 	ev := &responsesWSFeatureEvent{
@@ -297,6 +364,7 @@ func (t *gatewayRequestTrace) featureEvent(store *gatewaytelemetry.Store, downst
 		StopReason:          stopReason,
 		DurationMs:          now.Sub(started).Milliseconds(),
 		TTFTMs:              rec.TTFTMs,
+		UsageSemantics:      usageSemantics,
 		InputTokens:         rec.InputTokens,
 		InputEstimated:      rec.InputEstimated,
 		OutputTokens:        rec.OutputTokens,
@@ -311,12 +379,28 @@ func (t *gatewayRequestTrace) featureEvent(store *gatewaytelemetry.Store, downst
 		WSDelta:             wsDelta,
 		WSEphemeral:         wsEphemeral,
 		WSAttempts:          wsAttempts,
+		WSFullReason:        wsFullReason,
+		WSDeltaBlock:        wsDeltaBlock,
+		WSDeltaFirstDiff:    wsDeltaFirstDiff,
+		WSFailureClass:      wsFailureClass,
+		WSBusyWaitMs:        wsBusyWaitMs,
+		WSBusyFallback:      wsBusyFallback,
+		WSStickyHTTP:        wsStickyHTTP,
+		WSCompactionReset:   wsCompactionReset,
+		WSMergedItems:       wsMergedItems,
+		WSMergedReasoning:   wsMergedReasoning,
+		WSInputReasoning:    wsInputReasoning,
+		WSChainKey:          wsChainKey,
 		ItemsSent:           itemsSent,
 		ItemsTotal:          itemsTotal,
 		ItemsSaved:          itemsSaved,
 		WSSessionID:         wsSessionID,
 		WSResponseID:        wsResponseID,
 		WSUpstreamState:     wsUpstreamState,
+		HTTPAttempts:        httpAttempts,
+		HTTPStatus:          httpStatus,
+		HTTPResponseID:      httpResponseID,
+		HTTPUpstreamState:   httpUpstreamState,
 		Retries:             rec.Retries,
 		Degraded:            fallbackHTTP || wsAttempts > 1,
 	}

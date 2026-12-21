@@ -89,6 +89,20 @@ func TestParseOpenAIResponse(t *testing.T) {
 	}
 }
 
+func TestParseOpenAIResponseCacheUsageAndID(t *testing.T) {
+	raw := `{"id":"","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":500,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":200}}}`
+	resp, err := parseOpenAIResponse("m", []byte(raw))
+	if err != nil {
+		t.Fatalf("parseOpenAIResponse: %v", err)
+	}
+	if resp.ID == "" {
+		t.Fatalf("empty upstream id should fall back to a generated non-empty id")
+	}
+	if resp.Usage.InputTokens != 300 || resp.Usage.CacheReadInputTokens != 200 || resp.Usage.OutputTokens != 20 {
+		t.Fatalf("usage should subtract cached tokens from input: %+v", resp.Usage)
+	}
+}
+
 func TestOpenAIStreamTranslator(t *testing.T) {
 	tr := newOpenAIStreamTranslator("mimo-v2.5")
 	chunks := []string{

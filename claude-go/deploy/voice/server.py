@@ -16,6 +16,8 @@ gf-voice 通用语音服务 (claude-go 生态能力件)
 转发器对外稳定 127.0.0.1:38795 / 100.111.70.76:38795 —— 任何重建外部配置不变。
 """
 import base64
+import ctypes
+import gc
 import io
 import json
 import logging
@@ -25,6 +27,7 @@ import tempfile
 import threading
 import time
 import wave
+from contextlib import contextmanager
 from collections import deque
 
 import numpy as np
@@ -40,6 +43,12 @@ TTS_ENABLED = os.environ.get("TTS_ENABLED", "1") != "0"
 TTS_MODEL_ID = os.environ.get("TTS_MODEL_ID", "iic/CosyVoice2-0.5B")
 TTS_HOME = os.environ.get("COSYVOICE_HOME", "/opt/CosyVoice")
 OMP_NUM_THREADS = os.environ.get("OMP_NUM_THREADS", "4")
+# 懒加载 + 空闲卸载: 模型不再常驻, 请求到来时按需加载, 空闲超过该秒数后释放内存。
+# <=0 表示禁用空闲卸载 (仅懒加载)。默认 300s (5min)。
+try:
+    VOICE_IDLE_SECONDS = float(os.environ.get("VOICE_IDLE_SECONDS", "300"))
+except ValueError:
+    VOICE_IDLE_SECONDS = 300.0
 torch.set_num_threads(int(OMP_NUM_THREADS))
 
 logging.basicConfig(
@@ -59,8 +68,34 @@ COSY_SR = 22050         # 合成采样率 (模型自带属性, 加载后校正)
 VAD = None              # silero-vad (流式端点检测)
 TTS_LOADING = threading.Event()
 TTS_LOAD_ERR = None
-
+ASR_LOADING = threading.Event()
+ASR_LOAD_ERR = None
 ASR_READY = False
+
+# 请求/流式连接活跃计数: 有活跃使用时绝不做空闲卸载。
+STATE_LOCK = threading.Lock()
+ACTIVE_USES = 0
+LAST_USED = time.monotonic()
+_REAPER_STARTED = False
+_LAST_UNLOAD_LOG = 0.0
+
+
+class ModelLoadError(RuntimeError):
+    """模型加载失败 (返回 503, 而不是混淆成推理 500)。"""
+
+
+@contextmanager
+def active_use():
+    global ACTIVE_USES, LAST_USED
+    with STATE_LOCK:
+        ACTIVE_USES += 1
+        LAST_USED = time.monotonic()
+    try:
+        yield
+    finally:
+        with STATE_LOCK:
+            ACTIVE_USES = max(0, ACTIVE_USES - 1)
+            LAST_USED = time.monotonic()
 
 # SenseVoiceSmall 输出文本自带 <|zh|><|HAPPY|><|withitn|> 元信息标签, 解析成结构化字段
 LANG_TAGS = {"zh", "yue", "en", "ja", "ko", "auto"}
@@ -103,32 +138,62 @@ def check_auth(req) -> bool:
     return hmac.compare_digest(token.encode(), VOICE_TOKEN.encode())
 
 
+def _load_asr_locked():
+    """在持有 INFER_LOCK 时加载 ASR 模型。失败抛 ModelLoadError。"""
+    global MODEL, ASR_READY, ASR_LOAD_ERR
+    if MODEL is not None:
+        return MODEL
+    if ASR_LOAD_ERR:
+        raise ModelLoadError(ASR_LOAD_ERR)
+    ASR_LOADING.set()
+    try:
+        from funasr import AutoModel
+
+        log.info("loading asr model %s ...", VOICE_MODEL)
+        MODEL = AutoModel(
+            model=VOICE_MODEL,
+            device="cpu",
+            disable_update=True,
+            # SenseVoiceSmall 生成时用贪心解码即可, 输出已含标点 (ITN)
+        )
+        ASR_READY = True
+        ASR_LOAD_ERR = None
+        log.info("asr model ready")
+        return MODEL
+    except Exception as e:
+        ASR_READY = False
+        MODEL = None
+        ASR_LOAD_ERR = repr(e)
+        log.exception("asr load failed: %s", e)
+        raise ModelLoadError(ASR_LOAD_ERR) from e
+    finally:
+        ASR_LOADING.clear()
+
+
 def load_asr():
-    global MODEL, ASR_READY
-    from funasr import AutoModel
-
-    log.info("loading asr model %s ...", VOICE_MODEL)
-    MODEL = AutoModel(
-        model=VOICE_MODEL,
-        device="cpu",
-        disable_update=True,
-        # SenseVoiceSmall 生成时用贪心解码即可, 输出已含标点 (ITN)
-    )
-    ASR_READY = True
-    log.info("asr model ready")
+    """公开加载入口 (保留给测试/冒烟; 服务运行期由 ensure_asr_locked 懒加载)。"""
+    with INFER_LOCK:
+        return _load_asr_locked()
 
 
-def load_tts():
-    """CosyVoice2 懒加载: ASR 就绪后在后台线程加载, 不拖慢就绪探针"""
+def _load_tts_locked():
+    """在持有 INFER_LOCK 时加载 CosyVoice2。失败抛 ModelLoadError。"""
     global COSY, COSY_SR, TTS_LOAD_ERR
     if not TTS_ENABLED:
-        return
+        return None
+    if COSY is not None:
+        return COSY
+    if TTS_LOAD_ERR:
+        raise ModelLoadError(TTS_LOAD_ERR)
     TTS_LOADING.set()
     try:
         log.info("loading cosyvoice tts %s ...", TTS_MODEL_ID)
         # CosyVoice 是"仓库即包"形态, 本体 + third_party/Matcha-TTS 都要进 sys.path
-        sys.path.insert(0, TTS_HOME)
-        sys.path.insert(0, os.path.join(TTS_HOME, "third_party", "Matcha-TTS"))
+        if TTS_HOME not in sys.path:
+            sys.path.insert(0, TTS_HOME)
+        matcha_dir = os.path.join(TTS_HOME, "third_party", "Matcha-TTS")
+        if matcha_dir not in sys.path:
+            sys.path.insert(0, matcha_dir)
         from cosyvoice.cli.cosyvoice import CosyVoice2  # noqa: E402
         from modelscope import snapshot_download
 
@@ -150,28 +215,130 @@ def load_tts():
         cosy.frontend.frontend_sft = _frontend_sft
         COSY = cosy
         COSY_SR = int(getattr(cosy, "sample_rate", 24000) or 24000)
+        TTS_LOAD_ERR = None
         log.info("cosyvoice ready sample_rate=%s spks=%s", COSY_SR, cosy.list_available_spks())
+        return cosy
     except Exception as e:  # TTS 挂了不影响 ASR 主能力
         TTS_LOAD_ERR = repr(e)
+        COSY = None
         log.exception("cosyvoice load failed: %s", e)
+        raise ModelLoadError(TTS_LOAD_ERR) from e
     finally:
         TTS_LOADING.clear()
 
 
-def load_vad():
+def load_tts():
+    """公开加载入口 (保留给 Dockerfile 合成冒烟); 运行期由 ensure_tts_locked 懒加载。"""
+    with INFER_LOCK:
+        try:
+            return _load_tts_locked()
+        except ModelLoadError:
+            return None
+
+
+def _load_vad_locked():
     global VAD
+    if VAD is not None:
+        return VAD
     from silero_vad import load_silero_vad
 
     VAD = load_silero_vad()
     log.info("silero-vad ready")
+    return VAD
+
+
+def load_vad():
+    with INFER_LOCK:
+        return _load_vad_locked()
+
+
+def ensure_asr_locked():
+    """在持有 INFER_LOCK 时确保 ASR 已加载并返回模型。"""
+    if MODEL is None:
+        return _load_asr_locked()
+    return MODEL
+
+
+def ensure_tts_locked():
+    """在持有 INFER_LOCK 时确保 TTS 已加载并返回模型。"""
+    if not TTS_ENABLED:
+        raise ModelLoadError("tts disabled")
+    if COSY is None:
+        return _load_tts_locked()
+    return COSY
+
+
+def ensure_vad():
+    with INFER_LOCK:
+        return _load_vad_locked()
+
+
+def _release_model_memory():
+    """丢弃模型引用后回收 Python/torch/glibc 内存, 让 RSS 真正下降。"""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _unload_models_if_idle(force=False):
+    """空闲时释放三个模型; 推理/请求进行中或未空闲则不动。"""
+    global MODEL, COSY, VAD, ASR_READY, _LAST_UNLOAD_LOG
+    if not force and VOICE_IDLE_SECONDS <= 0:
+        return False
+    now = time.monotonic()
+    with STATE_LOCK:
+        if not force:
+            if ACTIVE_USES > 0:
+                return False
+            if now - LAST_USED < VOICE_IDLE_SECONDS:
+                return False
+    # 非阻塞抢推理锁: 有请求正在推理/加载就直接跳过。
+    if not INFER_LOCK.acquire(blocking=False):
+        return False
+    try:
+        if not force:
+            now = time.monotonic()
+            with STATE_LOCK:
+                if ACTIVE_USES > 0 or now - LAST_USED < VOICE_IDLE_SECONDS:
+                    return False
+        had_any = MODEL is not None or COSY is not None or VAD is not None
+        if not had_any:
+            return False
+        MODEL = None
+        COSY = None
+        VAD = None
+        ASR_READY = False
+        _release_model_memory()
+        _LAST_UNLOAD_LOG = time.monotonic()
+        log.info("[gf-voice] idle unload: 模型已释放 (idle>=%.0fs, active=%d)",
+                 VOICE_IDLE_SECONDS, ACTIVE_USES)
+        return True
+    finally:
+        INFER_LOCK.release()
+
+
+def _idle_reaper():
+    interval = 1.0 if VOICE_IDLE_SECONDS <= 0 else max(1.0, min(30.0, VOICE_IDLE_SECONDS / 4.0))
+    while True:
+        time.sleep(interval)
+        try:
+            _unload_models_if_idle()
+        except Exception as e:
+            log.exception("idle reaper error: %s", e)
 
 
 @app.on_event("startup")
 def startup():
-    load_asr()
-    load_vad()
-    # TTS 2-3GB 模型后台慢加载, 首个 /v1/tts 请求可能撞上 warmup
-    threading.Thread(target=load_tts, daemon=True).start()
+    """只启动空闲回收线程; 模型按首个请求懒加载, 不在启动时占内存。"""
+    global _REAPER_STARTED, LAST_USED
+    with STATE_LOCK:
+        LAST_USED = time.monotonic()
+        if VOICE_IDLE_SECONDS > 0 and not _REAPER_STARTED:
+            _REAPER_STARTED = True
+            threading.Thread(target=_idle_reaper, name="voice-idle-reaper", daemon=True).start()
+    log.info("gf-voice lazy models enabled (idle_seconds=%.0f)", VOICE_IDLE_SECONDS)
 
 
 @app.get("/healthz")
@@ -181,15 +348,26 @@ def healthz():
 
 @app.get("/readyz")
 def readyz():
-    ok = ASR_READY and VAD is not None
+    # 懒加载模式下就绪 = 进程能接请求并可按需加载模型, 不再要求模型已驻留。
+    # 同时暴露各模型当前加载态/加载中/错误, 便于运维观察。
+    with STATE_LOCK:
+        active = ACTIVE_USES
     body = {
-        "asr": ASR_READY,
+        "ok": True,
+        "ready": True,
+        "lazy": True,
+        "asr": MODEL is not None,
         "vad": VAD is not None,
         "tts": COSY is not None,
+        "asr_loading": ASR_LOADING.is_set(),
+        "tts_loading": TTS_LOADING.is_set(),
+        "asr_error": ASR_LOAD_ERR,
         "tts_error": TTS_LOAD_ERR,
         "model": VOICE_MODEL,
+        "active": active,
+        "idle_seconds": VOICE_IDLE_SECONDS,
     }
-    return JSONResponse(body, status_code=200 if ok else 503)
+    return JSONResponse(body, status_code=200)
 
 
 def pcm_to_wav(pcm16: np.ndarray, sample_rate: int) -> bytes:
@@ -228,7 +406,8 @@ def transcribe_pcm16(pcm16: np.ndarray) -> dict:
         if "SenseVoice" in VOICE_MODEL:
             kwargs.update(language="auto", use_itn=True)
         with INFER_LOCK:
-            result = MODEL.generate(**kwargs)
+            model = ensure_asr_locked()
+            result = model.generate(**kwargs)
     finally:
         os.unlink(path)
     raw_text = result[0]["text"]
@@ -265,8 +444,6 @@ async def asr(req: Request):
             return JSONResponse({"error": "invalid json/base64"}, status_code=400)
     if len(body) > 5 * 1024 * 1024:
         return JSONResponse({"error": "too large"}, status_code=413)
-    if not ASR_READY:
-        return JSONResponse({"error": "model not ready"}, status_code=503)
     try:
         pcm16 = wav_to_pcm16(body)
     except ValueError as e:
@@ -278,7 +455,11 @@ async def _run_transcribe(pcm16: np.ndarray):
     import asyncio
 
     try:
-        result = await asyncio.get_event_loop().run_in_executor(None, transcribe_pcm16, pcm16)
+        with active_use():
+            result = await asyncio.get_event_loop().run_in_executor(None, transcribe_pcm16, pcm16)
+    except ModelLoadError as e:
+        log.exception("asr load failed: %s", e)
+        return JSONResponse({"error": f"asr not ready ({e})"}, status_code=503)
     except Exception as e:
         log.exception("asr failed: %s", e)
         return JSONResponse({"error": "asr failed"}, status_code=500)
@@ -300,13 +481,15 @@ def synth_wav(text: str, spk: str) -> bytes:
 
     t0 = time.time()
     with INFER_LOCK:
-        outputs = COSY.inference_sft(text, spk, stream=False, speed=1.0, text_frontend=True)
+        cosy = ensure_tts_locked()
+        sr = COSY_SR
+        outputs = cosy.inference_sft(text, spk, stream=False, speed=1.0, text_frontend=True)
         audio = next(iter(outputs))["tts_speech"].squeeze(0).cpu().numpy()
     pcm16 = (audio * 32767.0).clip(-32768, 32767).astype("<i2")
-    wav = pcm_to_wav(pcm16, COSY_SR)
+    wav = pcm_to_wav(pcm16, sr)
     log.info(
         "[gf-voice] tts chars=%d audio=%dms@%.1fk gen=%dms",
-        len(text), int(len(pcm16) / 32), COSY_SR / 1000, int((time.time() - t0) * 1000),
+        len(text), int(len(pcm16) / 32), sr / 1000, int((time.time() - t0) * 1000),
     )
     return wav
 
@@ -317,10 +500,8 @@ async def tts(req: Request):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     if not TTS_ENABLED:
         return JSONResponse({"error": "tts disabled"}, status_code=404)
-    if COSY is None:
-        return JSONResponse(
-            {"error": f"tts not ready ({TTS_LOAD_ERR or 'warming up'})"}, status_code=503,
-        )
+    if TTS_LOAD_ERR:
+        return JSONResponse({"error": f"tts not ready ({TTS_LOAD_ERR})"}, status_code=503)
     try:
         body = await req.json()
     except Exception:
@@ -336,7 +517,11 @@ async def tts(req: Request):
     import asyncio
 
     try:
-        wav = await asyncio.get_event_loop().run_in_executor(None, synth_wav, text, spk)
+        with active_use():
+            wav = await asyncio.get_event_loop().run_in_executor(None, synth_wav, text, spk)
+    except ModelLoadError as e:
+        log.exception("tts load failed: %s", e)
+        return JSONResponse({"error": f"tts not ready ({e})"}, status_code=503)
     except Exception as e:
         log.exception("tts failed: %s", e)
         return JSONResponse({"error": "tts failed"}, status_code=500)
@@ -369,7 +554,8 @@ STREAM_CONNS_LOCK = threading.Lock()
 class VadSession:
     """单连接的词边界检测状态机。buf 只在 in_speech 期间增长, 20s 硬顶 640KB。"""
 
-    def __init__(self):
+    def __init__(self, vad_model=None):
+        self.vad = vad_model if vad_model is not None else VAD
         self.leftover = np.zeros(0, dtype=np.float32)
         self.in_speech = False
         self.silence_win = 0
@@ -397,7 +583,7 @@ class VadSession:
         n_win = (len(buf) - VAD_WINDOW) // VAD_STRIDE + 1
         for i in range(n_win):
             w = buf[i * VAD_STRIDE : i * VAD_STRIDE + VAD_WINDOW]
-            prob = float(VAD(torch.from_numpy(w), 16000).item())
+            prob = float(self.vad(torch.from_numpy(w), 16000).item())
             if prob >= VAD_SPEECH_TH:
                 if not self.in_speech:
                     self.in_speech = True
@@ -457,14 +643,18 @@ async def asr_stream(ws: WebSocket):
             await ws.close(code=4429)
             return
         STREAM_CONNS += 1
+    # 流式连接全程算活跃使用: 防止空闲回收在连接存活时释放 VAD/ASR。
+    active_ctx = active_use()
+    active_ctx.__enter__()
     try:
         await ws.accept()
         await ws.send_json({"type": "ready"})
         sample_rate, fmt = 16000, "pcm_s16le"
-        vad = VadSession()
         import asyncio
 
         loop = asyncio.get_running_loop()
+        vad_model = await loop.run_in_executor(None, ensure_vad)
+        vad = VadSession(vad_model)
 
         async def emit_utt(utt: np.ndarray):
             result = await loop.run_in_executor(None, transcribe_pcm16, utt)
@@ -515,6 +705,7 @@ async def asr_stream(ws: WebSocket):
         except Exception:
             pass
     finally:
+        active_ctx.__exit__(None, None, None)
         with STREAM_CONNS_LOCK:
             STREAM_CONNS -= 1
         try:

@@ -59,6 +59,8 @@ type fakeFrame struct {
 	PreviousResponseID string            `json:"previous_response_id"`
 	ToolChoice         any               `json:"tool_choice"`
 	PromptCacheKey     string            `json:"prompt_cache_key"`
+	Store              *bool             `json:"store"`
+	Include            []string          `json:"include"`
 }
 
 func newFakeConsole(t *testing.T) *fakeConsole {
@@ -335,10 +337,10 @@ func TestResponsesWS_PrefixMismatchFallsBackToFull(t *testing.T) {
 	if _, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"))); err != nil {
 		t.Fatalf("turn1: %v", err)
 	}
-	// 历史首条被改写 → 前缀失配, 必须发全量。
+	// 同一对话链内改写助手历史 → 前缀失配, 必须发全量。
 	req2 := userReq(
-		textMsg("user", "different"),
-		textMsg("assistant", "items=1"),
+		textMsg("user", "hello"),
+		textMsg("assistant", "changed"),
 		textMsg("user", "again"),
 	)
 	r2, text2, err := runTurn(t, pool, f, req2)
@@ -348,11 +350,60 @@ func TestResponsesWS_PrefixMismatchFallsBackToFull(t *testing.T) {
 	if r2.Delta {
 		t.Fatalf("前缀失配时不应走增量")
 	}
+	if r2.FullReason != "mismatch" || !strings.HasPrefix(r2.DeltaFirstDiff, "idx=1") {
+		t.Fatalf("失配诊断不完整: reason=%q first_diff=%q block=%q", r2.FullReason, r2.DeltaFirstDiff, r2.DeltaBlock)
+	}
 	if r2.SentItems != 3 {
 		t.Fatalf("全量应发 3 条, got %d", r2.SentItems)
 	}
 	if text2 != "items=3" {
 		t.Fatalf("turn2 text=%q", text2)
+	}
+}
+
+// TestResponsesWS_CompactionSummaryClassified 确认 Claude Code 自动压缩
+// 摘要请求触发的前缀失配标记为 compaction, 不混入真实代理失配; 普通历史改写
+// 仍标记为 mismatch。
+func TestResponsesWS_CompactionSummaryClassified(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+	if _, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"))); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	summaryPrompt := "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n" +
+		"Your task is to create a detailed summary of the conversation so far."
+	req2 := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "changed"),
+		textMsg("user", summaryPrompt),
+	)
+	r2, _, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if r2.Delta || r2.FullReason != "compaction" {
+		t.Fatalf("压缩摘要失配应标记 compaction: delta=%v reason=%q", r2.Delta, r2.FullReason)
+	}
+	if !strings.Contains(r2.DeltaFirstDiff, "idx=1") {
+		t.Fatalf("仍应保留结构诊断: %q", r2.DeltaFirstDiff)
+	}
+	// 普通消息即使含相似字眼, 也不能误归类为 Claude Code 摘要指令。
+	f2 := newFakeConsole(t)
+	pool2 := NewResponsesWSPool()
+	if _, _, err := runTurn(t, pool2, f2, userReq(textMsg("user", "hello"))); err != nil {
+		t.Fatalf("turn3: %v", err)
+	}
+	req3 := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "changed"),
+		textMsg("user", "please write a summary of the conversation so far"),
+	)
+	r3, _, err := runTurn(t, pool2, f2, req3)
+	if err != nil {
+		t.Fatalf("turn4: %v", err)
+	}
+	if r3.Delta || r3.FullReason != "mismatch" {
+		t.Fatalf("普通历史改写应标记 mismatch: delta=%v reason=%q", r3.Delta, r3.FullReason)
 	}
 }
 
@@ -381,6 +432,9 @@ func TestResponsesWS_RejectedDeltaRetriesFull(t *testing.T) {
 	}
 	if len(f.snapshot()) != 3 {
 		t.Fatalf("帧数=%d, want 3 (turn1 + 被拒增量 + 全量)", len(f.snapshot()))
+	}
+	if r2.FailureClass != "previous_response_not_found" {
+		t.Fatalf("重试原因分类=%q, want previous_response_not_found", r2.FailureClass)
 	}
 }
 
@@ -464,10 +518,13 @@ func TestResponsesWS_EvictedWhileBusyConnClosed(t *testing.T) {
 	f := newFakeConsole(t)
 	pool := NewResponsesWSPool()
 
-	if _, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"))); err != nil {
+	req1 := userReq(textMsg("user", "hello"))
+	if _, _, err := runTurn(t, pool, f, req1); err != nil {
 		t.Fatalf("turn1: %v", err)
 	}
-	key := poolKey(f.cfg(), "deepseek-v4.1-flash")
+	cfg := f.cfg()
+	cfg.ChainKey = ConversationChainKey(req1)
+	key := poolKey(cfg, "deepseek-v4.1-flash")
 	sess := pool.lookup(key)
 	if sess == nil {
 		t.Fatalf("turn1 后会话未入池")
@@ -626,6 +683,161 @@ func TestConversationFingerprint(t *testing.T) {
 	}
 }
 
+// TestConversationChainKey 锁定 WS 连接池的链隔离键: 同一会话头下主链/子代理
+// 共享 SessionID 但系统提示或首条消息不同 → ChainKey 分开; 同一链追加后续回合
+// 保持稳定。链键只影响本地池键, 不影响上游 prompt_cache_key。
+func TestConversationChainKey(t *testing.T) {
+	a := userReq(textMsg("user", "kickoff A"))
+	aNext := userReq(textMsg("user", "kickoff A"), textMsg("assistant", "ok"), textMsg("user", "next"))
+	b := userReq(textMsg("user", "kickoff B"))
+	withSys := userReq(textMsg("user", "kickoff A"))
+	withSys.System = "你是子代理"
+
+	if got := ConversationChainKey(a); got == "" || len(got) != 16 {
+		t.Fatalf("ChainKey 应为 16 位十六进制, got %q", got)
+	}
+	if ConversationChainKey(a) != ConversationChainKey(aNext) {
+		t.Fatalf("同一链后续回合 ChainKey 应稳定")
+	}
+	if ConversationChainKey(a) == ConversationChainKey(b) {
+		t.Fatalf("首条消息不同的链应分开")
+	}
+	if ConversationChainKey(a) == ConversationChainKey(withSys) {
+		t.Fatalf("系统提示不同的链应分开")
+	}
+}
+
+// TestResponsesWS_ChainsShareSessionStayDelta 锁定 H2 的池键隔离: 两个对话链
+// 共用同一个 X-Claude-Code-Session-Id 时, 各自持有独立 WS 连接与上下文,
+// 交替调用仍都走增量而不是互相覆盖上下文退化成全量。
+func TestResponsesWS_ChainsShareSessionStayDelta(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	a1 := userReq(textMsg("user", "chain A opener"))
+	b1 := userReq(textMsg("user", "chain B opener"))
+	ra1, textA1, err := runTurn(t, pool, f, a1)
+	if err != nil {
+		t.Fatalf("A1: %v", err)
+	}
+	rb1, textB1, err := runTurn(t, pool, f, b1)
+	if err != nil {
+		t.Fatalf("B1: %v", err)
+	}
+	if ra1.Delta || rb1.Delta {
+		t.Fatalf("首轮都应为全量: A=%+v B=%+v", ra1, rb1)
+	}
+	if got := atomic.LoadInt32(&f.connections); got != 2 {
+		t.Fatalf("两条链应各建一条连接, connections=%d", got)
+	}
+
+	a2 := userReq(
+		textMsg("user", "chain A opener"),
+		textMsg("assistant", textA1),
+		textMsg("user", "A follow-up"),
+	)
+	b2 := userReq(
+		textMsg("user", "chain B opener"),
+		textMsg("assistant", textB1),
+		textMsg("user", "B follow-up"),
+	)
+	ra2, textA2, err := runTurn(t, pool, f, a2)
+	if err != nil {
+		t.Fatalf("A2: %v", err)
+	}
+	rb2, textB2, err := runTurn(t, pool, f, b2)
+	if err != nil {
+		t.Fatalf("B2: %v", err)
+	}
+	if !ra2.Delta || ra2.SentItems != 1 || textA2 != "items=3" {
+		t.Fatalf("A 链第二轮应增量 1/3: res=%+v text=%q", ra2, textA2)
+	}
+	if !rb2.Delta || rb2.SentItems != 1 || textB2 != "items=3" {
+		t.Fatalf("B 链第二轮应增量 1/3: res=%+v text=%q", rb2, textB2)
+	}
+	if got := atomic.LoadInt32(&f.connections); got != 2 {
+		t.Fatalf("同链后续轮应复用各自连接, connections=%d", got)
+	}
+}
+
+// TestMergeCanonicalFull 锁定全量重放时的规范前缀回填:
+//   - 客户端不回显上一轮 reasoning 时, 从规范历史补回原位置;
+//   - 客户端回显 reasoning 时去重, 不重复保留;
+//   - 历史开头改写 (system 变化/裁剪) 时从首个失配处截断, 不做跨项拼接;
+//   - 完全无共同开头时 ok=false, 退回原样全量。
+func TestMergeCanonicalFull(t *testing.T) {
+	msg := func(role, text string) responsesInputItem {
+		if role == "assistant" {
+			return responsesAssistantText(text)
+		}
+		return responsesItem(map[string]interface{}{
+			"role": role, "content": []map[string]interface{}{{"type": "input_text", "text": text}},
+		})
+	}
+	prev := []responsesInputItem{
+		msg("developer", "sys"),
+		msg("user", "hello"),
+		responsesReasoningItem("先分析", "ENC"),
+		msg("assistant", "answer"),
+	}
+	newUser := msg("user", "next")
+	// 客户端不回显 reasoning: 规范前缀整体复用, 只在尾部接新 user。
+	merged, reused, reusedReasoning, ok := mergeCanonicalFull(prev, []responsesInputItem{
+		msg("developer", "sys"),
+		msg("user", "hello"),
+		msg("assistant", "answer"),
+		newUser,
+	})
+	if !ok || reused != 4 || reusedReasoning != 1 || len(merged) != 5 {
+		t.Fatalf("missing reasoning merge: ok=%v reused=%d reusedRev=%d len=%d", ok, reused, reusedReasoning, len(merged))
+	}
+	if !isReasoningInputItem(merged[2]) || !responsesItemsComparable(merged[3], prev[3]) || !responsesItemsComparable(merged[4], newUser) {
+		t.Fatalf("merge 顺序错误: %s", rawInputItems(merged))
+	}
+	// 客户端回显 reasoning: 以规范历史为准, 结果与上同且不重复。
+	mergedEcho, reusedEcho, _, okEcho := mergeCanonicalFull(prev, []responsesInputItem{
+		msg("developer", "sys"),
+		msg("user", "hello"),
+		responsesReasoningItem("客户端版本", ""),
+		msg("assistant", "answer"),
+		newUser,
+	})
+	if !okEcho || reusedEcho != 4 || len(mergedEcho) != 5 || !isReasoningInputItem(mergedEcho[2]) {
+		t.Fatalf("echo reasoning merge: ok=%v reused=%d len=%d", okEcho, reusedEcho, len(mergedEcho))
+	}
+	// system 变化导致首项失配: 不回填任何前缀, 退回原样全量。
+	if m, _, _, ok := mergeCanonicalFull(prev, []responsesInputItem{
+		msg("developer", "sys2"),
+		msg("user", "hello"),
+		msg("assistant", "answer"),
+		newUser,
+	}); ok || m != nil {
+		t.Fatalf("首项失配不应回填: ok=%v merged=%s", ok, rawInputItems(m))
+	}
+	// 前缀匹配到中途后 client 历史被改写: 只复用已一致的规范前缀, 其余用客户端 item。
+	changedAssistant := responsesAssistantText("changed")
+	mergedDiv, reusedDiv, _, okDiv := mergeCanonicalFull(prev, []responsesInputItem{
+		msg("developer", "sys"),
+		msg("user", "hello"),
+		changedAssistant,
+		newUser,
+	})
+	if !okDiv || reusedDiv != 2 || len(mergedDiv) != 4 {
+		t.Fatalf("中途失配 merge: ok=%v reused=%d len=%d", okDiv, reusedDiv, len(mergedDiv))
+	}
+	if !responsesItemsComparable(mergedDiv[1], prev[1]) || !responsesItemsComparable(mergedDiv[2], changedAssistant) {
+		t.Fatalf("中途失配应保留规范前缀+客户端尾部: %s", rawInputItems(mergedDiv))
+	}
+}
+
+func rawInputItems(items []responsesInputItem) string {
+	parts := make([]string, 0, len(items))
+	for _, it := range items {
+		parts = append(parts, string(it.Raw))
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
 func TestResponsesWS_PoolEvictsIdle(t *testing.T) {
 	f := newFakeConsole(t)
 	pool := NewResponsesWSPool()
@@ -752,6 +964,12 @@ func TestResponsesWS_PromptCacheKeyBetaHeaderAndSystem(t *testing.T) {
 	if frames[0].Instructions != "" {
 		t.Fatalf("顶层 instructions 应为空, got %q", frames[0].Instructions)
 	}
+	if frames[0].Store == nil || *frames[0].Store {
+		t.Fatalf("请求应带 store=false, got %v", frames[0].Store)
+	}
+	if len(frames[0].Include) != 1 || frames[0].Include[0] != "reasoning.encrypted_content" {
+		t.Fatalf("请求应带 include=[reasoning.encrypted_content], got %v", frames[0].Include)
+	}
 	if len(frames[0].Input) != 2 {
 		t.Fatalf("input 应为 developer+user 两条, got %d", len(frames[0].Input))
 	}
@@ -779,15 +997,80 @@ func TestResponsesWS_ConnectionRotation(t *testing.T) {
 	}
 	time.Sleep(5 * time.Millisecond)
 	req2 := userReq(textMsg("user", "hello"), textMsg("assistant", "items=1"), textMsg("user", "again"))
-	r2, _, err := runTurn(t, pool, f, req2)
+	r2, text2, err := runTurn(t, pool, f, req2)
 	if err != nil {
 		t.Fatalf("turn2: %v", err)
 	}
 	if r2.Delta {
 		t.Fatalf("连接轮换后应发全量, res=%+v", r2)
 	}
+	if text2 != "items=3" {
+		t.Fatalf("turn2 text=%q", text2)
+	}
 	if got := atomic.LoadInt32(&f.connections); got != 2 {
 		t.Fatalf("连接数=%d, want 2", got)
+	}
+}
+
+// TestResponsesWS_FullReplayReusesCanonicalHistory 锁定 H1 的核心修复:
+// 连接轮换/淘汰后只能发全量, 但上一链的 reasoning item 在客户端不回显时
+// 仍应从规范历史回填到原位置, 让上游 prompt cache 接得上整段历史前缀,
+// 而不是只命中系统提示基座。
+func TestResponsesWS_FullReplayReusesCanonicalHistory(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+	pool.rotateAfter = time.Millisecond
+
+	if _, text1, err := runTurn(t, pool, f, userReq(textMsg("user", "REASON hello"))); err != nil || text1 != "items=2" {
+		t.Fatalf("turn1: text=%q err=%v", text1, err)
+	}
+	time.Sleep(5 * time.Millisecond)
+
+	// 客户端只回显 assistant 文本 (不带 reasoning item), 触发全量重放。
+	req2 := userReq(
+		textMsg("user", "REASON hello"),
+		textMsg("assistant", "items=2"),
+		textMsg("user", "next"),
+	)
+	r2, text2, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if r2.Delta {
+		t.Fatalf("连接轮换后应发全量, res=%+v", r2)
+	}
+	if text2 != "items=4" {
+		t.Fatalf("Console 历史应保留 reasoning+assistant+user 共 4 条, text=%q", text2)
+	}
+	frames := f.snapshot()
+	if len(frames) != 2 {
+		t.Fatalf("frames=%d, want 2", len(frames))
+	}
+	in := frames[1].Input
+	foundReasoning, reasoningIdx, assistantIdx, newUserIdx := false, -1, -1, -1
+	for i, raw := range in {
+		var v struct {
+			Type    string `json:"type"`
+			Role    string `json:"role"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(raw, &v) != nil {
+			continue
+		}
+		if v.Type == "reasoning" {
+			foundReasoning, reasoningIdx = true, i
+		}
+		if v.Type == "message" && v.Role == "assistant" && len(v.Content) > 0 && v.Content[0].Text == "items=2" {
+			assistantIdx = i
+		}
+		if v.Role == "user" && len(v.Content) > 0 && v.Content[0].Text == "next" {
+			newUserIdx = i
+		}
+	}
+	if !foundReasoning || reasoningIdx >= assistantIdx || assistantIdx >= newUserIdx {
+		t.Fatalf("全量 input 应回填 reasoning 且顺序为 reasoning→assistant→new user: %s", in)
 	}
 }
 
@@ -818,6 +1101,95 @@ func TestItemsPrefixCanonical(t *testing.T) {
 	diff[1] = responsesInputItem{Raw: json.RawMessage(`{"type":"function_call","call_id":"call_1","name":"calc","arguments":"{\"a\":9,\"b\":2}"}`)}
 	if itemsPrefix(prefix, diff) {
 		t.Fatalf("参数不同不应匹配")
+	}
+}
+
+// TestResponsesWS_ToolSchemaDefaultsStayDelta 客户端 (Claude Code) 会按工具
+// JSON Schema 给省略的可选字段补默认值 (Edit.replace_all=false、
+// ToolSearch.max_results=5) 再回显到下一轮 input；上游原始 function_call
+// arguments 没有这些字段。比较时必须按 schema 补默认后归一，否则每遇到一次
+// 省略默认值的工具调用就误判失配并退化为全量。
+func TestResponsesWS_ToolSchemaDefaultsStayDelta(t *testing.T) {
+	spec := &responsesWSTurnSpec{tools: []responsesTool{
+		{
+			Type: "function", Name: "Edit",
+			Parameters: json.RawMessage(`{"type":"object","properties":{"file_path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean","default":false}},"required":["file_path","old_string","new_string"]}`),
+		},
+		{
+			Type: "function", Name: "ToolSearch",
+			Parameters: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer","default":5}},"required":["query"]}`),
+		},
+	}}
+	schemas := spec.toolSchemas()
+	prefix := []responsesInputItem{
+		responsesUserText("fix"),
+		responsesInputItem{Raw: json.RawMessage(`{"type":"function_call","call_id":"call_1","name":"Edit","arguments":"{\"file_path\":\"/tmp/a.ts\",\"old_string\":\"旧\",\"new_string\":\"新\"}"}`)},
+		responsesInputItem{Raw: json.RawMessage(`{"type":"function_call_output","call_id":"call_1","output":"ok"}`)},
+	}
+	full := []responsesInputItem{
+		responsesUserText("fix"),
+		responsesInputItem{Raw: json.RawMessage(`{"type":"function_call","call_id":"call_1","name":"Edit","arguments":"{\"file_path\":\"/tmp/a.ts\",\"old_string\":\"旧\",\"new_string\":\"新\",\"replace_all\":false}"}`)},
+		responsesInputItem{Raw: json.RawMessage(`{"type":"function_call_output","call_id":"call_1","output":"ok"}`)},
+		responsesUserText("next"),
+	}
+	if _, ok := responsesDeltaItems(prefix, full); ok {
+		t.Fatalf("无 schema 归一前应判失配 (复现客户端补默认值)")
+	}
+	delta, ok := responsesDeltaItemsWithSchemas(prefix, full, schemas)
+	if !ok || len(delta) != 1 || responsesItemKind(delta[0]) != "message.user" {
+		t.Fatalf("按 schema 补默认后应仅增量发送新 user 文本: ok=%v delta=%d", ok, len(delta))
+	}
+	merged, reused, _, okMerge := mergeCanonicalFullWithSchemas(prefix, full, schemas)
+	if !okMerge || reused != 3 || len(merged) != 4 {
+		t.Fatalf("全量回填应复用 3 个规范前缀 item: ok=%v reused=%d merged=%d", okMerge, reused, len(merged))
+	}
+	if !bytes.Contains(merged[1].Raw, []byte(`old_string`)) || bytes.Contains(merged[1].Raw, []byte(`replace_all`)) {
+		t.Fatalf("回填应保留上游规范 item (不含客户端补的 replace_all): %s", merged[1].Raw)
+	}
+	// 客户端显式非默认值仍是真实差异，不能被默认值吞掉。
+	trueFull := append([]responsesInputItem(nil), full...)
+	trueFull[1] = responsesInputItem{Raw: json.RawMessage(`{"type":"function_call","call_id":"call_1","name":"Edit","arguments":"{\"file_path\":\"/tmp/a.ts\",\"old_string\":\"旧\",\"new_string\":\"新\",\"replace_all\":true}"}`)}
+	if _, ok := responsesDeltaItemsWithSchemas(prefix, trueFull, schemas); ok {
+		t.Fatalf("replace_all=true 与省略默认 false 语义不同，应判失配")
+	}
+	// ToolSearch 的默认 max_results=5 同理。
+	tsPrefix := []responsesInputItem{
+		responsesInputItem{Raw: json.RawMessage(`{"type":"function_call","call_id":"call_ts","name":"ToolSearch","arguments":"{\"query\":\"github\"}"}`)},
+	}
+	tsFull := []responsesInputItem{
+		responsesInputItem{Raw: json.RawMessage(`{"type":"function_call","call_id":"call_ts","name":"ToolSearch","arguments":"{\"query\":\"github\",\"max_results\":5}"}`)},
+		responsesUserText("next"),
+	}
+	if d, ok := responsesDeltaItemsWithSchemas(tsPrefix, tsFull, schemas); !ok || len(d) != 1 {
+		t.Fatalf("ToolSearch.max_results 默认值应按 schema 归一: ok=%v delta=%d", ok, len(d))
+	}
+}
+
+// TestResponsesWS_ToolSchemaDefaultsUnavailableStillStrict 没有工具 schema 时
+// 保持严格比较，避免把未声明默认值的字段差异误当成等价。
+func TestResponsesWS_ToolSchemaDefaultsUnavailableStillStrict(t *testing.T) {
+	prefix := []responsesInputItem{
+		responsesInputItem{Raw: json.RawMessage(`{"type":"function_call","call_id":"call_1","name":"Edit","arguments":"{\"file_path\":\"/tmp/a.ts\"}"}`)},
+	}
+	full := []responsesInputItem{
+		responsesInputItem{Raw: json.RawMessage(`{"type":"function_call","call_id":"call_1","name":"Edit","arguments":"{\"file_path\":\"/tmp/a.ts\",\"replace_all\":false}"}`)},
+		responsesUserText("next"),
+	}
+	if _, ok := responsesDeltaItemsWithSchemas(prefix, full, nil); ok {
+		t.Fatalf("没有 schema 时不应猜测字段默认值")
+	}
+	// schema 没有声明 default 的可选字段也不能被忽略。
+	schemas := map[string]interface{}{
+		"Edit": map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"file_path":   map[string]interface{}{"type": "string"},
+				"replace_all": map[string]interface{}{"type": "boolean"},
+			},
+		},
+	}
+	if _, ok := responsesDeltaItemsWithSchemas(prefix, full, schemas); ok {
+		t.Fatalf("schema 未声明 default 时不应吞掉额外字段")
 	}
 }
 
@@ -1068,5 +1440,507 @@ func TestResponsesWS_ClientOmitsReasoningStillDelta(t *testing.T) {
 	}
 	if text3 != "items=6" {
 		t.Fatalf("turn3 text=%q", text3)
+	}
+}
+
+// TestResponsesWS_EffortChangeStillDeltaButServiceTierForcesFull 锁定不变式的边界:
+// reasoning 可按轮变化保持增量; 链级服务档位变化则退化为全量并给出原因。
+func TestResponsesWS_ServiceTierChangeForcesFull(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	req1 := userReq(textMsg("user", "hello"))
+	req1.ServiceTier = "flex"
+	if _, _, err := runTurn(t, pool, f, req1); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	req2 := userReq(textMsg("user", "hello"), textMsg("assistant", "items=1"), textMsg("user", "next"))
+	req2.ServiceTier = "priority"
+	r2, text2, err := runTurn(t, pool, f, req2)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if r2.Delta || r2.FullReason != "invariant" || r2.DeltaBlock != "request_invariant_changed" {
+		t.Fatalf("服务档位变化应触发不变式全量, res=%+v", r2)
+	}
+	if text2 != "items=3" {
+		t.Fatalf("turn2 text=%q", text2)
+	}
+	// 新基线建立后下一轮恢复增量。
+	req3 := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "items=1"),
+		textMsg("user", "next"),
+		textMsg("assistant", "items=3"),
+		textMsg("user", "after"),
+	)
+	req3.ServiceTier = "priority"
+	r3, _, err := runTurn(t, pool, f, req3)
+	if err != nil {
+		t.Fatalf("turn3: %v", err)
+	}
+	if !r3.Delta {
+		t.Fatalf("建立新基线后应恢复增量, res=%+v", r3)
+	}
+}
+
+// TestResponsesWS_BusyWaitReusesSession 锁定短暂排队: 同链并发回合在等待窗口内
+// 拿到锁后复用原连接继续增量, 而不是立刻新建临时连接全量。
+func TestResponsesWS_BusyWaitReusesSession(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+	if _, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"))); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+
+	started := make(chan struct{}, 1)
+	f.setTurnDelay(180*time.Millisecond, func() {
+		f.setTurnDelay(0, nil)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	})
+
+	slowReq := userReq(textMsg("user", "hello"), textMsg("assistant", "items=1"), textMsg("user", "slow"))
+	nextReq := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "items=1"),
+		textMsg("user", "slow"),
+		textMsg("assistant", "items=3"),
+		textMsg("user", "next"),
+	)
+
+	type result struct {
+		res  ResponsesWSTurnResult
+		text string
+		err  error
+	}
+	slowCh := make(chan result, 1)
+	go func() {
+		r, text, err := runTurn(t, pool, f, slowReq)
+		slowCh <- result{r, text, err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("slow 回合未开始")
+	}
+	nextCh := make(chan result, 1)
+	go func() {
+		r, text, err := runTurn(t, pool, f, nextReq)
+		nextCh <- result{r, text, err}
+	}()
+	slow := <-slowCh
+	next := <-nextCh
+	if slow.err != nil || slow.text != "items=3" {
+		t.Fatalf("slow 回合失败: text=%q err=%v", slow.text, slow.err)
+	}
+	if next.err != nil {
+		t.Fatalf("next 回合失败: %v", next.err)
+	}
+	if !next.res.Delta || next.res.BusyWaitMs <= 0 || next.res.BusyFallback || next.res.Ephemeral {
+		t.Fatalf("等待后应复用会话增量: res=%+v", next.res)
+	}
+	if next.text != "items=5" {
+		t.Fatalf("next text=%q", next.text)
+	}
+	if got := atomic.LoadInt32(&f.connections); got != 1 {
+		t.Fatalf("连接数=%d, want 1", got)
+	}
+}
+
+// TestResponsesWS_BusyWaitTimeoutFallsBackEphemeral 锁定排队超时后改走临时连接并
+// 上报 BusyFallback/BusyWaitMs。
+func TestResponsesWS_BusyWaitTimeoutFallsBackEphemeral(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+	pool.busyWait = 20 * time.Millisecond
+	if _, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"))); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	started := make(chan struct{}, 1)
+	f.setTurnDelay(180*time.Millisecond, func() {
+		f.setTurnDelay(0, nil)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	})
+	type result struct {
+		res  ResponsesWSTurnResult
+		text string
+		err  error
+	}
+	slowCh := make(chan result, 1)
+	go func() {
+		r, text, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"), textMsg("assistant", "items=1"), textMsg("user", "slow")))
+		slowCh <- result{r, text, err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("slow 回合未开始")
+	}
+	r2, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"), textMsg("assistant", "items=1"), textMsg("user", "next")))
+	slow := <-slowCh
+	if slow.err != nil {
+		t.Fatalf("slow 回合失败: %v", slow.err)
+	}
+	if err != nil {
+		t.Fatalf("旁路回合失败: %v", err)
+	}
+	if !r2.BusyFallback || !r2.Ephemeral || r2.BusyWaitMs <= 0 {
+		t.Fatalf("等待超时应走临时连接: res=%+v", r2)
+	}
+	if got := atomic.LoadInt32(&f.connections); got != 2 {
+		t.Fatalf("连接数=%d, want 2", got)
+	}
+}
+
+// TestResponsesWS_CompactionTriggerResetsBaseline 锁定 compaction_trigger 后保留
+// 连接但清空增量基线/规范历史, 下一轮以全量重建。
+func TestResponsesWS_CompactionTriggerResetsBaseline(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+	cfg := f.cfg()
+	emit := func(types.StreamDelta) error { return nil }
+	spec := func(items ...responsesInputItem) *responsesWSTurnSpec {
+		return &responsesWSTurnSpec{
+			model:          "deepseek-v4.1-flash",
+			promptCacheKey: "sess-test",
+			maxOutput:      128,
+			fullInput:      items,
+		}
+	}
+	user := func(t string) responsesInputItem { return responsesUserText(t) }
+	assistant := func(t string) responsesInputItem { return responsesAssistantText(t) }
+	trigger := responsesItem(map[string]any{"type": "compaction_trigger"})
+
+	if r1, err := pool.streamTurn(context.Background(), cfg, spec(user("hello")), emit); err != nil || r1.Delta {
+		t.Fatalf("turn1: res=%+v err=%v", r1, err)
+	}
+	r2, err := pool.streamTurn(context.Background(), cfg, spec(
+		user("hello"), assistant("items=1"), user("next"), trigger,
+	), emit)
+	if err != nil {
+		t.Fatalf("turn2: %v", err)
+	}
+	if !r2.CompactionReset {
+		t.Fatalf("应标记 CompactionReset: %+v", r2)
+	}
+	key := poolKey(cfg, "deepseek-v4.1-flash")
+	if h := pool.cachedHistory(key); len(h) != 0 {
+		t.Fatalf("compaction 后规范历史应清空, got %d items", len(h))
+	}
+	sess := pool.lookup(key)
+	if sess == nil {
+		t.Fatalf("compaction 后应保留连接会话")
+	}
+	sess.mu.Lock()
+	ctxLen, respID := len(sess.ctxItems), sess.respID
+	sess.mu.Unlock()
+	if ctxLen != 0 || respID != "" {
+		t.Fatalf("compaction 后基线应清空: ctx=%d respID=%q", ctxLen, respID)
+	}
+	r3, err := pool.streamTurn(context.Background(), cfg, spec(
+		user("hello"), assistant("items=1"), user("next"), assistant("items=4"), user("after"),
+	), emit)
+	if err != nil {
+		t.Fatalf("turn3: %v", err)
+	}
+	if r3.Delta || r3.FullReason != "new_context" {
+		t.Fatalf("compaction 后下一轮应全量重建: %+v", r3)
+	}
+	if got := atomic.LoadInt32(&f.connections); got != 1 {
+		t.Fatalf("compaction 应保留同一连接, connections=%d", got)
+	}
+}
+
+// newWSFailureServer 模拟连接成功后立刻关闭/1009 关闭的服务端。
+func newWSFailureServer(t *testing.T, mode string, count *int32) *httptest.Server {
+	t.Helper()
+	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		atomic.AddInt32(count, 1)
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		if mode == "toolarge" {
+			_ = conn.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseMessageTooBig, "too large"),
+				time.Now().Add(time.Second))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestResponsesWS_StickyFallbackAfterConnectFailure 锁定建连失败后的粘性 HTTP 回退:
+// 同一对话链后续请求直接跳过 WS, 不再反复撞失败端点。
+func TestResponsesWS_StickyFallbackAfterConnectFailure(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	pool := NewResponsesWSPool()
+	cfg := ResponsesWSConfig{BaseURL: srv.URL, APIKey: "k", SessionID: "sess-sticky"}
+	req := userReq(textMsg("user", "hello"))
+
+	res1, err := StreamResponsesWS(context.Background(), pool, cfg, req, nil)
+	if err == nil || res1.FailureClass != "connect_failed" {
+		t.Fatalf("首次建连应失败并分类 connect_failed: res=%+v err=%v", res1, err)
+	}
+	res2, err2 := StreamResponsesWS(context.Background(), pool, cfg, req, nil)
+	if err2 == nil {
+		t.Fatalf("粘性回退应返回跳过错误")
+	}
+	if !res2.StickyHTTP || res2.FailureClass != "connect_failed" || !strings.Contains(err2.Error(), "sticky_http_fallback") {
+		t.Fatalf("第二次应命中粘性回退: res=%+v err=%v", res2, err2)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("粘性回退不应再次建连, hits=%d", got)
+	}
+}
+
+// TestResponsesWS_StickyAfterStreamFailures 锁定连续流失败达到阈值后启用粘性回退。
+func TestResponsesWS_StickyAfterStreamFailures(t *testing.T) {
+	var hits int32
+	srv := newWSFailureServer(t, "close", &hits)
+	pool := NewResponsesWSPool()
+	cfg := ResponsesWSConfig{BaseURL: srv.URL, APIKey: "k", SessionID: "sess-fail"}
+	req := userReq(textMsg("user", "hello"))
+	for i := 0; i < responsesWSMaxStreamFailures; i++ {
+		if _, err := StreamResponsesWS(context.Background(), pool, cfg, req, nil); err == nil {
+			t.Fatalf("第 %d 次应失败", i+1)
+		}
+	}
+	res, err := StreamResponsesWS(context.Background(), pool, cfg, req, nil)
+	if err == nil || !res.StickyHTTP || !strings.Contains(err.Error(), "stream_failures") {
+		t.Fatalf("连续失败后应命中粘性回退: res=%+v err=%v", res, err)
+	}
+	if got := atomic.LoadInt32(&hits); got != responsesWSMaxStreamFailures {
+		t.Fatalf("粘性回退不应再次建连, hits=%d", got)
+	}
+}
+
+// TestResponsesWS_MessageTooLargeSticky 锁定 1009 关闭归类为 message_too_large 并启用粘性回退。
+func TestResponsesWS_MessageTooLargeSticky(t *testing.T) {
+	var hits int32
+	srv := newWSFailureServer(t, "toolarge", &hits)
+	pool := NewResponsesWSPool()
+	cfg := ResponsesWSConfig{BaseURL: srv.URL, APIKey: "k", SessionID: "sess-large"}
+	req := userReq(textMsg("user", "hello"))
+	res1, err := StreamResponsesWS(context.Background(), pool, cfg, req, nil)
+	if err == nil || res1.FailureClass != "message_too_large" {
+		t.Fatalf("1009 应归类 message_too_large: res=%+v err=%v", res1, err)
+	}
+	res2, err2 := StreamResponsesWS(context.Background(), pool, cfg, req, nil)
+	if err2 == nil || !res2.StickyHTTP || !strings.Contains(err2.Error(), "message_too_large") {
+		t.Fatalf("1009 后应启用粘性回退: res=%+v err=%v", res2, err2)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("粘性回退不应再次建连, hits=%d", got)
+	}
+}
+
+// TestResponsesWS_ClassifyFailure 覆盖失败分类的稳定短标签。
+func TestResponsesWS_ClassifyFailure(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{&ResponsesStreamError{Type: "error", Code: "previous_response_not_found"}, "previous_response_not_found"},
+		{&ResponsesStreamError{Type: "error", Code: "websocket_connection_limit_reached"}, "connection_limit"},
+		{&ResponsesStreamError{Type: "invalid_request_error", Code: "invalid_request"}, "invalid_request"},
+		{&wsConnError{websocket.ErrReadLimit}, "message_too_large"},
+		{context.DeadlineExceeded, "timeout"},
+	}
+	for _, c := range cases {
+		if got := classifyWSFailure(c.err); got != c.want {
+			t.Fatalf("classify(%v)=%q, want %q", c.err, got, c.want)
+		}
+	}
+}
+
+// TestResponsesWS_DeltaFirstDiff 验证失配定位只给下标和类型标签。
+func TestResponsesWS_DeltaFirstDiff(t *testing.T) {
+	prefix := []responsesInputItem{responsesUserText("a"), responsesAssistantText("b")}
+	full := []responsesInputItem{responsesUserText("a"), responsesUserText("changed")}
+	got := responsesDeltaFirstDiff(prefix, full)
+	if !strings.Contains(got, "idx=1") || !strings.Contains(got, "prev=message.assistant") || !strings.Contains(got, "full=message.user") {
+		t.Fatalf("first diff=%q", got)
+	}
+	// function_call 失配给出安全的字段级诊断: 只含字段/键名/长度，不含参数值。
+	fcPrefix := []responsesInputItem{responsesInputItem{Raw: json.RawMessage(`{"type":"function_call","call_id":"call_1","name":"Edit","arguments":"{\"secret_text\":\"TOP_SECRET\"}"}`)}}
+	fcFull := []responsesInputItem{responsesInputItem{Raw: json.RawMessage(`{"type":"function_call","call_id":"call_1","name":"Edit","arguments":"{\"secret_text\":\"TOP_SECRET\",\"replace_all\":false}"}`)}}
+	gotFC := responsesDeltaFirstDiff(fcPrefix, fcFull)
+	if !strings.Contains(gotFC, "arguments=neq") || !strings.Contains(gotFC, "keys_b=replace_all") || !strings.Contains(gotFC, "call_id=eq") || !strings.Contains(gotFC, "name=eq") {
+		t.Fatalf("function_call diff=%q", gotFC)
+	}
+	if strings.Contains(gotFC, "TOP_SECRET") {
+		t.Fatalf("诊断不应泄漏参数内容: %q", gotFC)
+	}
+}
+
+// TestResponsesWS_EvictedWaiterNeverSendsDelta 锁定 sweep 摘表与等待锁之间的
+// TOCTOU：上一轮持锁时 sweep 摘表但 TryLock 失败，上一轮收尾关闭连接后，等待中
+// 的调用方拿到锁必须发现会话已失效并改走临时连接全量，不能用旧的 respID/ctxItems
+// 先算增量再被 reconnect 清空，最终发出 previous_response_id="" 的纯增量帧。
+func TestResponsesWS_EvictedWaiterNeverSendsDelta(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+	pool.busyWait = 2 * time.Second
+	waiterReady := make(chan struct{}, 1)
+	pool.onBusyWait = func() {
+		select {
+		case waiterReady <- struct{}{}:
+		default:
+		}
+	}
+	if _, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"))); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+
+	started := make(chan struct{}, 1)
+	f.setTurnDelay(250*time.Millisecond, func() {
+		f.setTurnDelay(0, nil)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	})
+	slowReq := userReq(textMsg("user", "hello"), textMsg("assistant", "items=1"), textMsg("user", "slow"))
+	nextReq := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "items=1"),
+		textMsg("user", "slow"),
+		textMsg("assistant", "items=3"),
+		textMsg("user", "next"),
+	)
+	type result struct {
+		res  ResponsesWSTurnResult
+		text string
+		err  error
+	}
+	slowCh := make(chan result, 1)
+	go func() {
+		r, text, err := runTurn(t, pool, f, slowReq)
+		slowCh <- result{r, text, err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("slow 回合未开始")
+	}
+
+	nextCh := make(chan result, 1)
+	go func() {
+		r, text, err := runTurn(t, pool, f, nextReq)
+		nextCh <- result{r, text, err}
+	}()
+	// 等 next 完成 lookup 并进入 acquireSessionLock 排队, 不用固定 sleep。
+	select {
+	case <-waiterReady:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("next 未进入等待会话锁")
+	}
+
+	// 容量淘汰摘表：slow 仍持锁，sweep 的 TryLock 失败，不会立即关连接。
+	pool.maxSess = 0
+	pool.sweep()
+
+	slow := <-slowCh
+	if slow.err != nil || slow.text != "items=3" {
+		t.Fatalf("slow 回合失败: text=%q err=%v", slow.text, slow.err)
+	}
+	next := <-nextCh
+	if next.err != nil {
+		t.Fatalf("next 回合失败: %v", next.err)
+	}
+	if next.res.Delta || next.res.FullReason != "evicted" || !next.res.Ephemeral {
+		t.Fatalf("被淘汰会话的等待者应改走临时连接全量: res=%+v", next.res)
+	}
+	if next.text != "items=5" {
+		t.Fatalf("next text=%q, want items=5（历史不能丢）", next.text)
+	}
+	frames := f.snapshot()
+	if len(frames) < 3 {
+		t.Fatalf("frames=%d, want >=3", len(frames))
+	}
+	last := frames[len(frames)-1]
+	if last.PreviousResponseID != "" || len(last.Input) != 5 {
+		t.Fatalf("最终帧应为全量 5 items 且无 previous_response_id: prev=%q input=%d",
+			last.PreviousResponseID, len(last.Input))
+	}
+}
+
+// TestResponsesWS_RunTurnReconnectForcesFull 锁定 runTurn 的纵深防御：即使调用方
+// 误传 deltaMode 而 sess.conn 为 nil，reconnect 清空上下文后也必须降级全量，
+// 不能发送无 previous_response_id 的增量帧。
+func TestResponsesWS_RunTurnReconnectForcesFull(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+	req := userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "items=1"),
+		textMsg("user", "next"),
+	)
+	rreq, err := anthropicToResponses(req, false)
+	if err != nil {
+		t.Fatalf("anthropicToResponses: %v", err)
+	}
+	spec := &responsesWSTurnSpec{
+		model:          rreq.Model,
+		instructions:   rreq.Instructions,
+		tools:          rreq.Tools,
+		maxOutput:      rreq.MaxOutputTokens,
+		reasoning:      rreq.Reasoning,
+		serviceTier:    rreq.ServiceTier,
+		store:          rreq.Store,
+		include:        rreq.Include,
+		fullInput:      rreq.Input,
+		inputReasoning: countReasoningItems(rreq.Input),
+	}
+	if len(spec.fullInput) != 3 {
+		t.Fatalf("fullInput=%d, want 3", len(spec.fullInput))
+	}
+	sess := &responsesWSSession{
+		respID:    "resp_stale",
+		ctxItems:  append([]responsesInputItem(nil), spec.fullInput[:2]...),
+		invariant: spec.requestInvariant(),
+	}
+	var text strings.Builder
+	res, committed, err := pool.runTurn(context.Background(), sess, f.cfg(), spec,
+		true, spec.fullInput[2:], spec.fullInput[:2],
+		func(d types.StreamDelta) error {
+			if d.Delta != nil {
+				text.WriteString(d.Delta.Text)
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("runTurn: %v", err)
+	}
+	if !committed || res.Delta || res.FullReason != "reconnect" || res.DeltaBlock != "connection_lost" {
+		t.Fatalf("reconnect 后应强制全量: res=%+v", res)
+	}
+	if text.String() != "items=3" {
+		t.Fatalf("text=%q, want items=3（历史不能丢）", text.String())
+	}
+	frames := f.snapshot()
+	if len(frames) != 1 {
+		t.Fatalf("frames=%d, want 1", len(frames))
+	}
+	if frames[0].PreviousResponseID != "" || len(frames[0].Input) != 3 {
+		t.Fatalf("帧应为全量 3 items 且无 previous_response_id: prev=%q input=%d",
+			frames[0].PreviousResponseID, len(frames[0].Input))
 	}
 }

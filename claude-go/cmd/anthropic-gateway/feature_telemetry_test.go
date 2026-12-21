@@ -97,6 +97,9 @@ func TestFeatureEventRecordsWebSocketSuccess(t *testing.T) {
 	if ev.DurationMs < 1000 || ev.TTFTMs != 123 || ev.CacheReadTokens != 80 {
 		t.Fatalf("unexpected timing/token fields: %+v", ev)
 	}
+	if ev.UsageSemantics != usageSemanticsAnthropicSplit {
+		t.Fatalf("usage semantics marker missing: %q", ev.UsageSemantics)
+	}
 }
 
 func TestFeatureEventRecordsFallbackAndEmptyQuality(t *testing.T) {
@@ -173,5 +176,49 @@ func TestFeatureEventRecordsDegenerateAndIgnoresNonWS(t *testing.T) {
 	ev := events[0]
 	if ev.Quality != "degenerate" || ev.Status != "error" || !ev.Degraded || ev.WSAttempts != 2 {
 		t.Fatalf("unexpected degenerate event: %+v", ev)
+	}
+}
+
+func TestFeatureEventRecordsWSOptimizationMetrics(t *testing.T) {
+	g, store := newFeatureTestGateway(t)
+	tr := &gatewayRequestTrace{id: "req-ws-opt"}
+	tr.setModel("alias-ws", "opencode:deepseek-v4.1-flash", true)
+	tr.setFeatureContext(
+		"alias-ws", "opencode:deepseek-v4.1-flash", "deepseek-v4.1-flash",
+		"opencode", api.ProtocolOpenAIResponses, api.ProtocolOpenAIResponsesWS,
+		api.ProtocolOpenAIResponsesWS, "webapp", "sess-opt",
+	)
+	tr.observeAPI(api.LLMCallRecord{
+		Status:       "success",
+		Transport:    api.ProtocolOpenAIResponsesWS,
+		InputTokens:  10,
+		OutputTokens: 5,
+		ResponsesWS: &api.ResponsesWSObservation{
+			UsedWS:          true,
+			Delta:           false,
+			Ephemeral:       true,
+			Attempts:        2,
+			TotalItems:      4,
+			FullReason:      "invariant",
+			DeltaBlock:      "request_invariant_changed",
+			DeltaFirstDiff:  "idx=0(prev=message.user,full=message.user)",
+			FailureClass:    "connect_failed",
+			BusyWaitMs:      126,
+			BusyFallback:    true,
+			StickyHTTP:      true,
+			CompactionReset: true,
+		},
+	})
+	g.recordFeatureEvent(tr, 200, time.Now().Add(-200*time.Millisecond))
+	events := readFeatureEvents(t, store.Path())
+	if len(events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(events))
+	}
+	ev := events[0]
+	if ev.WSFullReason != "invariant" || ev.WSDeltaBlock != "request_invariant_changed" ||
+		ev.WSDeltaFirstDiff != "idx=0(prev=message.user,full=message.user)" ||
+		ev.WSFailureClass != "connect_failed" || ev.WSBusyWaitMs != 126 ||
+		!ev.WSBusyFallback || !ev.WSStickyHTTP || !ev.WSCompactionReset {
+		t.Fatalf("optimization metrics missing: %+v", ev)
 	}
 }
