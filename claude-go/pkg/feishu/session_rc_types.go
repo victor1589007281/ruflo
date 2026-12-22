@@ -20,6 +20,32 @@ type SteerLeftover struct {
 	EnqueuedAt time.Time
 }
 
+type rcReserveHookKey struct{}
+
+// WithRCReserveHook 注入占位成功回调：ReserveAndRunStream 在原子占位 + processing=true
+// 完成并释放 sess.mu 之后、开始调用引擎流式接口之前同步调用一次（单次运行最多一次）。
+// 遇到 ErrSessionBusy 立即返回时绝不触发。RC TurnController 用它在占位真正成功后
+// 再广播 turn_start，避免占用失败后重复发 turn_start。
+func WithRCReserveHook(ctx context.Context, fn func(runID string)) context.Context {
+	if ctx == nil || fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, rcReserveHookKey{}, fn)
+}
+
+func rcReserveHookFromContext(ctx context.Context) func(runID string) {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(rcReserveHookKey{}).(func(runID string))
+	return fn
+}
+
+// RCReserveHookFromContext 供同包 session_rc.go 读取回调。
+func RCReserveHookFromContext(ctx context.Context) func(runID string) {
+	return rcReserveHookFromContext(ctx)
+}
+
 // RCStreamRunner 是 SessionManager 提供给 Remote Control（inprocess / native-detached）
 // 的原子回合方法集合。具体实现位于 pkg/feishu/session_rc.go（由 WP3 交付，编译期用
 // `var _ RCStreamRunner = (*SessionManager)(nil)` 断言核对签名）。
