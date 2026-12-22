@@ -19,6 +19,7 @@ package tool
 import (
 	"bufio"
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/anthropic/claude-go/pkg/logging"
 	"github.com/anthropic/claude-go/pkg/textutil"
+	"github.com/anthropic/claude-go/pkg/trace"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -346,7 +348,15 @@ func RunToolUse(
 		if reason == "" {
 			reason = "需要用户确认后方可执行该工具"
 		}
-		if tctx != nil && !tctx.IsNonInteractive {
+		if tctx != nil && tctx.Interactor != nil {
+			updatedInput, approved, errMsg := remoteApproveToolUse(ctx, t, tctx, block.Input, toolUseID, toolName, reason)
+			if !approved {
+				return makeErrorResult(errMsg)
+			}
+			// block 是值参数（RunToolUse 的局部副本），回写 updatedInput 后下方
+			// t.Call / IdempotencyKey / PostToolUse hooks 全部读到更新后的参数。
+			block.Input = updatedInput
+		} else if tctx != nil && !tctx.IsNonInteractive {
 			approved, alwaysAllow := promptUserApproval(toolName, block.Input, reason)
 			if !approved {
 				return makeErrorResult("用户拒绝: " + toolName)
@@ -887,6 +897,117 @@ func summarizeLongToolResult(raw string, maxChars int) string {
 	out := strings.Join(picked, "\n")
 	out = textutil.Truncate(out, maxChars, "\n...(summary truncated)")
 	return out
+}
+
+// maxRemoteApprovalRounds 是 updatedInput 触发重审的最大轮数（防 A→B→A 参数震荡死循环）。
+const maxRemoteApprovalRounds = 3
+
+// remoteMaxMessageRunes 是远程拒绝理由的最大字符数（与 Broker/契约 2000 上限一致）。
+const remoteMaxMessageRunes = 2000
+
+// remoteApproveToolUse 通过 tctx.Interactor 远程请求工具审批。
+//
+// 边界：只在原 PermissionAsk 分支且 Interactor != nil 时进入，不参与 owner 闸、
+// NeedsConfirmation 同步闸或 hooks。返回的 finalInput 是最终放行执行用的参数。
+func remoteApproveToolUse(
+	ctx context.Context,
+	t Tool,
+	tctx *ToolContext,
+	input json.RawMessage,
+	toolUseID, toolName, reason string,
+) (finalInput json.RawMessage, approved bool, errMsg string) {
+	effectiveInput := input
+	for round := 0; round < maxRemoteApprovalRounds; round++ {
+		req := ApprovalRequest{
+			RequestID: remoteApprovalRequestID(toolUseID, round),
+			SessionID: tctx.SessionID,
+			ToolUseID: toolUseID,
+			ToolName:  toolName,
+			TurnID:    trace.From(ctx).TurnID,
+			Input:     effectiveInput,
+			Reason:    reason,
+			CreatedAt: time.Now(),
+		}
+		dec, err := tctx.Interactor.Approve(ctx, req)
+		// ctx 取消或通道错误一律 fail-closed：绝不把错误当放行。
+		if ctx.Err() != nil {
+			return effectiveInput, false, "interrupted by user"
+		}
+		if err != nil {
+			return effectiveInput, false, "远程审批已中断或失败"
+		}
+
+		if !dec.Allow {
+			msg := dec.Message
+			if msg == "" {
+				msg = "用户拒绝了该工具操作"
+			}
+			return effectiveInput, false, truncateRemoteMessage(msg, remoteMaxMessageRunes)
+		}
+
+		if dec.Always && tctx.GlobalPerm != nil {
+			tctx.GlobalPerm.AddSessionAllowRule(toolName)
+		}
+
+		// 无 updatedInput（或仅空白）：按当前 effectiveInput 直接放行。
+		if len(dec.UpdatedInput) == 0 || strings.TrimSpace(string(dec.UpdatedInput)) == "" {
+			return effectiveInput, true, ""
+		}
+
+		// 有 updatedInput：必须是合法 JSON 对象，否则当轮按拒绝处理。
+		trimmed := strings.TrimSpace(string(dec.UpdatedInput))
+		if trimmed == "" || trimmed[0] != '{' || !json.Valid([]byte(trimmed)) {
+			return effectiveInput, false, "updatedInput 不是合法 JSON 对象"
+		}
+		candidate := json.RawMessage(trimmed)
+
+		// 防越权核心：改参后必须重跑权限判定，不能因为用户点了 allow 就绕过策略硬拒。
+		merged := checkPermissionMerged(toolName, candidate, t, tctx)
+		switch merged.Behavior {
+		case types.PermissionDeny:
+			denyReason := merged.Reason
+			if denyReason == "" {
+				denyReason = "权限被拒绝"
+			}
+			return effectiveInput, false, denyReason
+		case types.PermissionAllow:
+			return candidate, true, ""
+		default:
+			// 仍为 PermissionAsk：用新参数再发一轮审批（最多 maxRemoteApprovalRounds 轮）。
+			effectiveInput = candidate
+			continue
+		}
+	}
+	return effectiveInput, false, "参数调整后仍需审批，已达最大重试次数，本次未执行"
+}
+
+// checkPermissionMerged 复用 RunToolUse 的 CheckPermissions + GlobalPerm.CheckGlobal 合并规则。
+func checkPermissionMerged(toolName string, input json.RawMessage, t Tool, tctx *ToolContext) types.PermissionResult {
+	toolPerm := t.CheckPermissions(input, tctx)
+	if tctx != nil && tctx.GlobalPerm != nil {
+		return tctx.GlobalPerm.CheckGlobal(toolName, input, t.IsReadOnly(input), toolPerm)
+	}
+	final := types.PermissionResult{Behavior: types.PermissionAllow}
+	if toolPerm != nil {
+		final = *toolPerm
+	}
+	return final
+}
+
+func remoteApprovalRequestID(toolUseID string, round int) string {
+	var b [8]byte
+	if _, err := cryptorand.Read(b[:]); err == nil {
+		return toolUseID + "-r" + strconv.Itoa(round) + "-" + hex.EncodeToString(b[:])
+	}
+	return toolUseID + "-r" + strconv.Itoa(round) + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+}
+
+func truncateRemoteMessage(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
 }
 
 // promptUserApproval 在终端上询问是否允许执行; 返回 (是否允许, 是否"始终允许")。

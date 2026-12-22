@@ -930,6 +930,12 @@ func (e *QueryEngine) newToolContext(ctx context.Context, messages []types.Messa
 		SessionID:             e.sessionFrom(ctx), OwnerID: e.ownerFrom(ctx), PlanFileDir: e.Config.PlanFileDir,
 		Team: e.Config.Team, Role: e.Config.Role, Confirmed: ov.Confirmation, Idempotency: ov.Idempotency,
 	}
+	applyInteractor(tctx, ov)
+	// 若 ctx 上带有本 run 的 RunOverrides（例如 RunIsolated 子代理派生 ctx），以 ctx 为准，
+	// 保证剥离/装饰后的 Interactor 与运行上下文严格一致。
+	if ctxOv, ok := RunOverridesFromContext(ctx); ok {
+		applyInteractor(tctx, ctxOv)
+	}
 	// 不把 typed nil 装进接口，否则 RunToolUse 会直接空调用。
 	if e.PermChecker != nil {
 		tctx.GlobalPerm = e.PermChecker

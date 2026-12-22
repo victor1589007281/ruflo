@@ -17,13 +17,18 @@ package builtin
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/anthropic/claude-go/pkg/tool"
+	"github.com/anthropic/claude-go/pkg/trace"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -100,6 +105,11 @@ func (t *AskUserQuestionTool) IsConcurrencySafe(_ json.RawMessage) bool { return
 
 // CheckPermissions 非交互模式下拒绝执行，避免挂起或读到意外 stdin。
 func (t *AskUserQuestionTool) CheckPermissions(_ json.RawMessage, tctx *tool.ToolContext) *types.PermissionResult {
+	// 有远程提问通道时不在此拒绝：nil 表示工具层不拦截，交由 GlobalPerm/权限模式合并，
+	// 随后 Call 会走 Interactor.Ask 而不是终端 stdin。
+	if tctx != nil && tctx.Interactor != nil {
+		return nil
+	}
 	if tctx != nil && tctx.IsNonInteractive {
 		return &types.PermissionResult{
 			Behavior: types.PermissionDeny,
@@ -110,7 +120,10 @@ func (t *AskUserQuestionTool) CheckPermissions(_ json.RawMessage, tctx *tool.Too
 }
 
 // Call 打印问题并从 stdin 读取用户选择。
-func (t *AskUserQuestionTool) Call(_ context.Context, input json.RawMessage, tctx *tool.ToolContext) (*tool.ToolResult, error) {
+func (t *AskUserQuestionTool) Call(ctx context.Context, input json.RawMessage, tctx *tool.ToolContext) (*tool.ToolResult, error) {
+	if tctx != nil && tctx.Interactor != nil {
+		return t.callRemote(ctx, input, tctx)
+	}
 	if tctx != nil && tctx.IsNonInteractive {
 		return &tool.ToolResult{
 			Content: "错误: 非交互模式下无法执行 AskUserQuestion",
@@ -209,6 +222,128 @@ func (t *AskUserQuestionTool) Call(_ context.Context, input json.RawMessage, tct
 	}
 
 	return &tool.ToolResult{Content: strings.TrimSpace(out.String())}, nil
+}
+
+// callRemote 走 tctx.Interactor 远程提问，不触碰终端 stdout/stdin。
+func (t *AskUserQuestionTool) callRemote(ctx context.Context, input json.RawMessage, tctx *tool.ToolContext) (*tool.ToolResult, error) {
+	questions, err := buildRemoteQuestions(input)
+	if err != nil {
+		return &tool.ToolResult{Content: fmt.Sprintf("错误: %v", err), IsError: true}, nil
+	}
+	req := tool.AskRequest{
+		RequestID: askRemoteRequestID(),
+		SessionID: tctx.SessionID,
+		TurnID:    trace.From(ctx).TurnID,
+		Questions: questions,
+		CreatedAt: time.Now(),
+	}
+	dec, err := tctx.Interactor.Ask(ctx, req)
+	if err != nil || ctx.Err() != nil {
+		return &tool.ToolResult{Content: "提问已取消或中断", IsError: true}, nil
+	}
+	if dec.Cancelled {
+		msg := dec.Message
+		if msg == "" {
+			msg = "用户取消了提问"
+		}
+		return &tool.ToolResult{Content: truncateRunes(msg, 2000), IsError: true}, nil
+	}
+	answers := strings.TrimSpace(string(dec.Answers))
+	if answers == "" {
+		answers = "null"
+	}
+	return &tool.ToolResult{Content: answers, IsError: false}, nil
+}
+
+// buildRemoteQuestions 把 native {question, options, allow_multiple}（或已带
+// questions 数组的输入）规范为 canonical questions JSON 数组，保留选项 id/label/description 等字段。
+func buildRemoteQuestions(input json.RawMessage) (json.RawMessage, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(input, &m); err != nil || m == nil {
+		return nil, fmt.Errorf("输入解析错误")
+	}
+
+	if rawQ, ok := m["questions"]; ok && len(rawQ) > 0 {
+		var arr []map[string]json.RawMessage
+		if err := json.Unmarshal(rawQ, &arr); err == nil && arr != nil {
+			out, err := json.Marshal(arr)
+			if err != nil {
+				return nil, err
+			}
+			return out, nil
+		}
+	}
+
+	var question string
+	if rawText, ok := m["question"]; ok {
+		_ = json.Unmarshal(rawText, &question)
+	}
+	if strings.TrimSpace(question) == "" {
+		return nil, fmt.Errorf("question 不能为空")
+	}
+
+	var options []map[string]any
+	if rawOpts, ok := m["options"]; ok && len(rawOpts) > 0 {
+		if err := json.Unmarshal(rawOpts, &options); err != nil {
+			return nil, fmt.Errorf("options 解析错误")
+		}
+	}
+	if len(options) == 0 {
+		return nil, fmt.Errorf("options 至少需要 1 项")
+	}
+	for i, opt := range options {
+		if opt == nil {
+			opt = map[string]any{}
+		}
+		if _, ok := opt["label"]; !ok || opt["label"] == nil {
+			// 兼容少数模型把选项文字放在 text/title 字段的情况。
+			if txt, ok := opt["text"]; ok {
+				opt["label"] = txt
+			} else if ttl, ok := opt["title"]; ok {
+				opt["label"] = ttl
+			} else {
+				opt["label"] = ""
+			}
+		}
+		options[i] = opt
+	}
+
+	item := map[string]any{
+		"question": question,
+		"options":  options,
+	}
+	for _, k := range []string{"header", "description", "multiSelect"} {
+		if v, ok := m[k]; ok {
+			var val any
+			if err := json.Unmarshal(v, &val); err == nil {
+				item[k] = val
+			}
+		}
+	}
+	if _, hasMulti := item["multiSelect"]; !hasMulti {
+		if v, ok := m["allow_multiple"]; ok {
+			var b bool
+			if err := json.Unmarshal(v, &b); err == nil {
+				item["multiSelect"] = b
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode([]map[string]any{item}); err != nil {
+		return nil, err
+	}
+	return json.RawMessage(bytes.TrimSpace(buf.Bytes())), nil
+}
+
+func askRemoteRequestID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "ask-" + hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("ask-%x", time.Now().UnixNano())
 }
 
 // uniquePreserveOrder 在保留首次出现顺序的前提下去重。
