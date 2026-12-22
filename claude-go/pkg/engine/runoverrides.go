@@ -64,6 +64,10 @@ type RunOverrides struct {
 	// run 的凭据都会被面板当作探针过滤掉。run 级覆盖让探针可以把标签收窄到
 	// 自己那一次运行；环境变量仅作兼容的兜底（见 engine.edgFixtureTag）。
 	Fixture string
+	// Interactor 本 run 的远程审批/提问通道（RC）；nil = 不接入，走既有分支。
+	Interactor tool.Interactor
+	// AllowSubagentInteractor 是否允许 RunIsolated 子代理继承 Interactor（值拷贝上包装 decorator）。
+	AllowSubagentInteractor bool
 }
 
 // IsZero 报告没有覆盖项。
@@ -78,7 +82,8 @@ type RunOverrides struct {
 // "建成未通电"反复出现的那一类缺陷，所以判据必须与字段同步增长。
 func (o RunOverrides) IsZero() bool {
 	return o.Model == "" && o.MaxTurns <= 0 && o.MaxTokens <= 0 && o.MaxToolCalls <= 0 &&
-		o.AllowedTools == nil && o.Confirmation == nil && o.Idempotency == nil && o.Fixture == ""
+		o.AllowedTools == nil && o.Confirmation == nil && o.Idempotency == nil && o.Fixture == "" &&
+		o.Interactor == nil && !o.AllowSubagentInteractor
 }
 
 // runOverridesKey 是未导出的 ctx 键类型：只有本包能写，别的包无法伪造。

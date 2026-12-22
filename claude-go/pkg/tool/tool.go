@@ -206,6 +206,8 @@ type ToolContext struct {
 	// 错误 tool_result。nil = 没有确认能力，此时声明了 NeedsConfirmation 的工具
 	// 一律被拒 —— 正是 fail-closed 想要的方向（"没有确认机制"不等于"默认批准"）。
 	Confirmed ConfirmationChecker `json:"-"`
+	// Interactor 远程交互审批/提问通道（Remote Control）；nil 时保持全部既有本地/非交互行为。
+	Interactor Interactor `json:"-"`
 	// Idempotency 是本 run 的结果去重闸（Moqi R-H9 的 IdempotencyKey）。
 	//
 	// 只有同时声明了 Idempotent()==true 的工具才会走它 —— 见 IdempotentTool 注释：
