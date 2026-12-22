@@ -245,9 +245,14 @@ func (b *SessionBus) Seq() uint64 {
 // Subscribe 在同一把 b.mu 内完成回放计算、回放入队与 live 注册（单 channel 直挂监听表，
 // 无中间 pump goroutine 与二级缓冲，避免消费端正常排空时因调度抖动把中转队列塞满而误驱逐）。
 // 锁内回放帧已全部写入 out，解锁后 Publish 在同一临界区追加 live 帧，严格排在回放之后。
+// 缓冲下限 1024：既不阻塞 Publish（超限仍立即关闭慢订阅者），又避免高负载机器上正常 SSE
+// 消费者因数十毫秒调度抖动在 128/256 槽缓冲上被误关闭（重连虽可 Last-Event-ID 补帧但体验抖动）。
 func (b *SessionBus) Subscribe(after *uint64, bufSize int) (<-chan Frame, func()) {
 	if bufSize <= 0 {
 		bufSize = ListenerQueueCap
+	}
+	if bufSize < 1024 {
+		bufSize = 1024
 	}
 
 	b.mu.Lock()
