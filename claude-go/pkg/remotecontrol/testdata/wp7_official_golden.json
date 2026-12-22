@@ -1,0 +1,88 @@
+{
+  "description": "WP7 Codec B official envelope golden cases (client_event / control_response / unknown payload.type).",
+  "cases": [
+    {
+      "name": "client_event text_delta canonical roundtrip",
+      "envelope": {
+        "event_type": "client_event",
+        "sequence_num": 42,
+        "payload": {
+          "type": "client_event",
+          "subtype": "text_delta",
+          "canonicalType": "text_delta",
+          "turnId": "turn_x",
+          "text": "hello 官方",
+          "event": {
+            "type": "text_delta",
+            "turnId": "turn_x",
+            "text": "hello 官方"
+          }
+        }
+      },
+      "wantKnown": true,
+      "wantMsg": {
+        "type": "text_delta",
+        "turnId": "turn_x",
+        "text": "hello 官方"
+      },
+      "encodeRoundtrip": true
+    },
+    {
+      "name": "client_event permission_resolved via control_response encode",
+      "encodeMsg": {
+        "type": "permission_resolved",
+        "id": "perm_7",
+        "allow": false,
+        "message": "deny"
+      },
+      "seq": 43,
+      "wantEnvelopeEventType": "control_response",
+      "wantPayloadType": "control_response",
+      "wantRequestID": "perm_7"
+    },
+    {
+      "name": "external official control_response without event wrapper",
+      "envelope": {
+        "event_type": "control_response",
+        "sequence_num": 44,
+        "payload": {
+          "type": "control_response",
+          "request_id": "req_ext_1",
+          "behavior": "allow"
+        }
+      },
+      "wantKnown": true,
+      "wantMsg": {
+        "type": "control_response",
+        "request_id": "req_ext_1",
+        "behavior": "allow"
+      },
+      "encodeRoundtrip": false
+    },
+    {
+      "name": "unknown payload.type passthrough",
+      "envelope": {
+        "event_type": "future_envelope_v9",
+        "sequence_num": 45,
+        "payload": {
+          "type": "brand_new_x",
+          "foo": 123,
+          "nested": {
+            "a": true,
+            "list": [1, "two"]
+          }
+        }
+      },
+      "wantKnown": false,
+      "wantMsg": {
+        "type": "brand_new_x",
+        "foo": 123,
+        "nested": {
+          "a": true,
+          "list": [1, "two"]
+        }
+      },
+      "encodeRoundtrip": false
+    }
+  ]
+}
