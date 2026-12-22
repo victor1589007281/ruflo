@@ -997,9 +997,15 @@ func emitToolDoneEvents(streamCh chan<- types.StreamEvent, toolUseBlocks []types
 			if len(summary) > 200 {
 				summary = summary[:200] + "..."
 			}
+			// 携带该 tool_result 块所在的单块 Message：native/native_detached 等消费方通过
+			// ev.Message 判定 isError（此前仅填摘要字段导致 tool_done.isError 恒为 false）。
+			// 消费方均按 ToolUseID 配对读取，不会把 ToolDone 的 Message 重复追加进 transcript。
+			msg := result
+			msg.Content = []types.ContentBlock{cb}
 			streamCh <- types.StreamEvent{Kind: types.StreamEventToolDone,
 				ToolName: toolNameForUseID(toolUseBlocks, cb.ToolUseID), ToolUseID: cb.ToolUseID,
 				ToolResult: summary, ToolResultFull: cb.Content, ToolResultBytes: len(cb.Content),
+				Message:   &msg,
 				ToolTrust: cb.Trust, ToolSource: cb.SourceURI}
 		}
 	}
