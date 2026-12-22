@@ -179,6 +179,21 @@ type QueryEngine struct {
 //   - false —— 没有循环在跑 (见 InjectQueue.Inject 关于"不降级成新 run"的论证)。
 func (e *QueryEngine) InjectMessage(msg types.Message) bool { return e.inbox.Inject(msg) }
 
+// InjectMessageWithID 同 InjectMessage, 但带路由层消息 id —— 多 worker 会话的
+// steer 注入走这条, Drain 时按 id 产生送达回执 (见 inject.go 文件头的扩展说明)。
+func (e *QueryEngine) InjectMessageWithID(messageID string, msg types.Message) bool {
+	return e.inbox.InjectWithID(messageID, msg)
+}
+
+// RemoveInjected 取消一条还在队列里、尚未被模型读走的注入 (多 worker 会话的
+// 消息取消端点用)。返回 true = 摘到了。
+func (e *QueryEngine) RemoveInjected(messageID string) bool { return e.inbox.Remove(messageID) }
+
+// ReclaimLeftovers 取走本次 run 结束时仍留在注入队列里的全部条目 (未被消费的 steer)。
+// 路由层负责把它们塞回该 worker 的持久 inbox 头部, 保证"已受理的 steer 不随 run 死亡"。
+// 幂等: 重复调用返回空 —— 队列已被取空。
+func (e *QueryEngine) ReclaimLeftovers() []InjectedMessage { return e.inbox.DrainLeftovers() }
+
 // Running 报告主循环当前是否在跑 (即 InjectMessage 会不会被接受)。
 //
 // ★ 存在的理由是**取信是破坏性的**: 中继必须先问"现在能不能接"再取信, 否则引擎
@@ -1787,9 +1802,10 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		//     消息再退出, 消息落进 inbox 无人消费 —— 而它本该被 CountInjectionsDropped
 		//     如实报出来。放在之前, 同样的处境下消息**根本没被收下** (InjectMessage
 		//     已经拒了), 少一条路径。
-		for _, m := range e.inbox.Drain() {
-			logging.For("engine").Info("运行中注入 user 消息", "turn", turnCount, "len", len(m.Content))
-			messages = append(messages, m)
+		for _, im := range e.inbox.Drain() {
+			logging.For("engine").Info("运行中注入 user 消息", "turn", turnCount,
+				"len", len(im.Message.Content), "messageId", im.MessageID)
+			messages = append(messages, im.Message)
 		}
 
 		// ============================================================

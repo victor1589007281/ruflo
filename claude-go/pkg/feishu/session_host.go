@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
@@ -442,8 +443,17 @@ func (s *Session) reservedRunIDFor() string {
 }
 
 // specFor 取会话的 spec (没有则返回零值 + false)。
+// 先查 workerSpecs (worker 执行体身份, 内存态), 再查 specs (落盘的会话身份)。
 func (sm *SessionManager) specFor(chatID string) (sessionapi.Spec, bool) {
-	if sm == nil || sm.specs == nil {
+	if sm == nil {
+		return sessionapi.Spec{}, false
+	}
+	if sp, ok := sm.workerSpecs.Load(chatID); ok {
+		if spec, ok := sp.(sessionapi.Spec); ok {
+			return spec, true
+		}
+	}
+	if sm.specs == nil {
 		return sessionapi.Spec{}, false
 	}
 	return sm.specs.get(chatID)
@@ -458,3 +468,61 @@ func (sm *SessionManager) pinnedProfileFor(chatID string) (builtin.ToolProfile, 
 	}
 	return builtin.NormalizeToolProfile(builtin.ToolProfile(sp.ToolProfile)), true
 }
+
+// ── sessionapi.WorkersHost 委托 ────────────────────────────────────────────
+//
+// 多 worker (slots/bunny) 端点的通电开关: 真身全部在 SessionManager
+// (session_workers.go), 那里才持有 Router/Admission/Workspace 三件套。
+// sessionapi.Server 对 host 做 WorkersHost 接口断言 —— host 是 sessionHost
+// 而不是 SessionManager, 所以这里逐条委托 (不加这层, 端点会 404 且原因难查:
+// 接口明明"实现了", 只是实现在被包装者身上)。
+
+var _ sessionapi.WorkersHost = (*sessionHost)(nil)
+
+func (h *sessionHost) SubmitWorkerMessage(r *http.Request, sessionID string, msg sessionapi.WorkerIncoming) (*sessionapi.WorkerSubmission, error) {
+	return h.sm.SubmitWorkerMessage(r, sessionID, msg)
+}
+
+func (h *sessionHost) ListWorkers(sessionID string) ([]sessionapi.WorkerInfo, error) {
+	return h.sm.ListWorkers(sessionID)
+}
+
+func (h *sessionHost) GetWorker(sessionID, workerID string) (*sessionapi.WorkerInfo, error) {
+	return h.sm.GetWorker(sessionID, workerID)
+}
+
+func (h *sessionHost) CancelWorker(sessionID, workerID string) error {
+	return h.sm.CancelWorker(sessionID, workerID)
+}
+
+func (h *sessionHost) IntegrateWorker(sessionID, workerID string, confirm bool) (map[string]any, error) {
+	return h.sm.IntegrateWorker(sessionID, workerID, confirm)
+}
+
+func (h *sessionHost) WorkerWorktree(sessionID, workerID string) (*sessionapi.WorktreeView, error) {
+	return h.sm.WorkerWorktree(sessionID, workerID)
+}
+
+func (h *sessionHost) CancelWorkerMessage(sessionID, messageID string) error {
+	return h.sm.CancelWorkerMessage(sessionID, messageID)
+}
+
+func (h *sessionHost) ReassignWorkerMessage(sessionID, messageID, targetWorkerID string) error {
+	return h.sm.ReassignWorkerMessage(sessionID, messageID, targetWorkerID)
+}
+
+func (h *sessionHost) WorkerStreamSnapshot(sessionID string, after int) ([]sessionapi.WorkerEvent, int, chan struct{}, bool, []sessionapi.WorkerInfo) {
+	return h.sm.WorkerStreamSnapshot(sessionID, after)
+}
+
+func (h *sessionHost) WorkerStreamExists(sessionID string) bool {
+	return h.sm.WorkerStreamExists(sessionID)
+}
+
+func (h *sessionHost) WorkersSnapshot() any { return h.sm.WorkersSnapshot() }
+
+func (h *sessionHost) SlotsSnapshot() any { return h.sm.SlotsSnapshot() }
+
+func (h *sessionHost) ApplySlots(body map[string]any) (any, error) { return h.sm.ApplySlots(body) }
+
+func (h *sessionHost) WorktreesSnapshot() any { return h.sm.WorktreesSnapshot() }

@@ -2149,6 +2149,14 @@ JSON 配置文件示例:
 			}
 			botRef = bot
 
+			// 会话级多 worker (slots/bunny, 方案: bunny-claude-go-slots-plan.html):
+			// 配置带 sseWorkers.enabled=true 时装配 Router/Admission/Workspace 三件套,
+			// /api/slots、/api/sessions/{id}/workers、/api/worktrees、/stream 随之通电;
+			// 段缺失或 enabled=false → 不装配, 端点 404 (显式 opt-in)。
+			if sm := bot.Sessions(); sm != nil {
+				feishu.AssembleWorkerRouter(sm, jsonCfg.Slots, jsonCfg.SSEWorkers)
+			}
+
 			// 真实 webapp Claude 会话节点接线：SessionBinding.Backend=webapp-claude 的
 			// 节点走 WebappExecutor 调用 webapp 内部会话服务（真实 sessions 行 + RC 进程）。
 			agent.SetWebappSessionExecutor(sessionapi.NewWebappExecutor())

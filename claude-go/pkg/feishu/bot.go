@@ -1158,7 +1158,15 @@ func (b *Bot) ApplyEngineSwitches(path string) error {
 	if err != nil {
 		return fmt.Errorf("加载配置失败: %w", err)
 	}
-	if jc == nil || jc.Engine == nil {
+	if jc == nil {
+		return nil
+	}
+	// 多 worker 槽位与路由配置 (slots/sseWorkers 段): 在线生效, 不重建 Router。
+	// 放在 engine 段早退**之前** —— 只配 slots 不配 engine 是合法形态。
+	if err := b.applyWorkerSwitches(jc); err != nil {
+		return err
+	}
+	if jc.Engine == nil {
 		return nil // 未配置 = 不动 (不是"关"; 关要显式写 false)
 	}
 	if jc.Engine.MemoryIndexMode != nil {
@@ -1172,6 +1180,31 @@ func (b *Bot) ApplyEngineSwitches(path string) error {
 		cfg := edg.Config{Enabled: *jc.Engine.EDG.Enabled, Roles: jc.Engine.EDG.Roles}
 		b.sessions.SetEDGConfig(cfg)
 		log.Printf("[HotReload] 决策图已切换: enabled=%v roles=%v", cfg.Enabled, cfg.Roles)
+	}
+	return nil
+}
+
+// applyWorkerSwitches 应用 slots/sseWorkers 两段的运行期调整。
+//
+// 幂等语义与上面 engine 段一致: 段缺失 = 不动; 段在 = 以段为准整体生效。
+// 缩容不回溯已授予 Lease (admission.Apply 的纪律), 扩容会立即 pump 等待队列。
+func (b *Bot) applyWorkerSwitches(jc *JSONConfig) error {
+	if b.sessions != nil && b.sessions.WorkerAdmit() != nil && jc.Slots != nil {
+		admit := b.sessions.WorkerAdmit()
+		cfg := applySlotsSection(admit.Config(), jc.Slots)
+		snap, err := admit.Apply(cfg, "config")
+		if err != nil {
+			return fmt.Errorf("slots 段应用失败: %w", err)
+		}
+		log.Printf("[HotReload] 槽位已切换: active=%d/%d queued=%d (enabled=%v)",
+			snap.Active, snap.Config.MaxActive, snap.Queued, snap.Config.Enabled)
+	}
+	if b.sessions != nil && b.sessions.WorkerRouter() != nil && jc.SSEWorkers != nil {
+		router := b.sessions.WorkerRouter()
+		cfg := applySSEWorkersSection(router.Config(), jc.SSEWorkers)
+		router.SetConfig(cfg)
+		log.Printf("[HotReload] 多 worker 路由已切换: enabled=%v route=%v inbox=%v worktree=%v sse=%v",
+			cfg.Enabled, cfg.Route, cfg.Inbox, cfg.Worktree, cfg.SSE)
 	}
 	return nil
 }

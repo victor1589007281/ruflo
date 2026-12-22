@@ -22,24 +22,56 @@
 // 所以入站通道的身份是 **run**, 不是 engine: 每次 RunIsolated 自己拿一个队列
 // (IsolatedRunOptions.Inject), 主循环那条 (queryLoop) 用引擎自己那一个 —— 它天然
 // 一次只有一个 run (SubmitMessage 是串行的)。同一个类型, 两种生命期。
+//
+// ---------------------------------------------------------------------------
+// 多 worker 会话的收据扩展 (bunny-claude-go-slots-plan §7.6)
+// ---------------------------------------------------------------------------
+//
+// 队列条目升级为 InjectedMessage (带 messageId + 入队时刻):
+//   - steer 注入后, 路由层需要知道"这条消息**真的**在第几个轮次边界被模型读走"
+//     (route.decided 只承诺"塞进了 InjectQueue", 不承诺送达)。Drain 返回条目的
+//     同时把条目标记为 consumed —— 这就是送达回执;
+//   - run 结束时还没被消费的条目经 DrainLeftovers 取出, 由路由层 RequeueFront
+//     塞回该 worker 的持久 inbox 头部 (下一 turn 必然先看到它), 而不是随 run
+//     一起死掉 —— 那是 steer 消息的"未消费不丢失"保证;
+//   - Remove(messageId) 支持"消息取消": 还在队列里没进 Drain 的, 直接摘掉;
+//   - 四条计数 (injected/consumed/reclaimed/removed) 是 /api/workers 监控面的
+//     注入健康度。
 package engine
 
 import (
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/anthropic/claude-go/pkg/logging"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
+// InjectedMessage 一条入队待注入的消息及其路由元数据。
+type InjectedMessage struct {
+	// MessageID 路由层分配的消息 id。空 = 旧式裸注入 (无收据需求)。
+	MessageID string
+	// Message 引擎消息本体。只可能是 role=user (Inject 按 role 拒)。
+	Message types.Message
+	// EnqueuedAt 入队时刻。steer 消息的"等待时长"从这一刻起算。
+	EnqueuedAt time.Time
+}
+
 // InjectQueue 一次运行的入站队列。
 //
 // 零值可用 (msgs 为 nil 切片, running 为 0 = 没在跑)。所有方法都持锁: 生产方
-// (信箱中继) 与消费方 (queryLoop / RunIsolated) 在不同的 goroutine 上。
+// (信箱中继 / worker 路由) 与消费方 (queryLoop / RunIsolated) 在不同的 goroutine 上。
 type InjectQueue struct {
 	mu      sync.Mutex
-	msgs    []types.Message
+	msgs    []InjectedMessage
 	running int // 正在跑的循环数; >0 表示队列有人接
+
+	// 计数面 (监控用, 单调增)
+	injected  uint64
+	consumed  uint64
+	reclaimed uint64
+	removed   uint64
 }
 
 // NewInjectQueue 建一个入站队列。
@@ -80,7 +112,13 @@ func (q *InjectQueue) Active() bool {
 	return q.running > 0
 }
 
-// Inject 往**正在运行的**循环注入一条 user 消息。
+// Inject 旧式裸注入: 不带 messageId, 没有送达回执。等价 InjectWithID("", msg)。
+// 保留给信箱中继等不需要收据的调用方。
+func (q *InjectQueue) Inject(msg types.Message) bool {
+	return q.InjectWithID("", msg)
+}
+
+// InjectWithID 往**正在运行的**循环注入一条 user 消息, 带路由 id。
 //
 // 返回值:
 //   - true  —— 已入队, 下一个轮次边界会被取走并投递给模型;
@@ -89,13 +127,8 @@ func (q *InjectQueue) Active() bool {
 //     落盘与快照。静默把注入降级成新 run 会让调用方以为消息在**当前**上下文里,
 //     实际却起了一个新会话 —— 那是一次无声的语义替换。
 //
-// 只接受 role=user, 且正文非空:
-//   - assistant 注入 = **伪造模型自己的发言**, 它落进 Messages 后参与后续所有轮;
-//   - system 注入会破坏 system/user 的分界, 并与 TaskInstruction 那条"把指令放进
-//     system prompt"的正规路径分岔成两条; 两者都不是"调用方粗心", 是语义上不该
-//     存在的东西, 所以在入口按 role 拒, 而不是相信调用方。
-//   - 空正文会白白改变前缀缓存 (与 injectHookContext 里"空内容直接不注入"同一条理由)。
-func (q *InjectQueue) Inject(msg types.Message) bool {
+// 只接受 role=user, 且正文非空 (与 Inject 同一套入口纪律, 见上)。
+func (q *InjectQueue) InjectWithID(messageID string, msg types.Message) bool {
 	if q == nil {
 		return false
 	}
@@ -115,16 +148,52 @@ func (q *InjectQueue) Inject(msg types.Message) bool {
 		// 还是重试。这里不能吞掉后返回 true, 那会让"消息没送到"看起来像送到了。
 		return false
 	}
-	q.msgs = append(q.msgs, msg)
+	q.msgs = append(q.msgs, InjectedMessage{MessageID: messageID, Message: msg, EnqueuedAt: time.Now()})
+	q.injected++
 	return true
 }
 
-// Drain 取走并清空待注入消息。只在循环的轮次边界调用。
+// Drain 取走并清空待注入消息, 把取到的条目标记为 consumed (送达回执)。
+// 只在循环的轮次边界调用。
 //
 // 没有 `len(q.msgs)==0` 的早退分支: 空队列取到的就是 nil, 加那个分支是**等价代码**
 // (变异测试里删掉它一条用例都不变红, 因为它真的没做事)。一个不做事的守卫比没有
 // 守卫更糟 —— 读的人会以为它在挡什么。
-func (q *InjectQueue) Drain() []types.Message {
+func (q *InjectQueue) Drain() []InjectedMessage {
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := q.msgs
+	q.msgs = nil
+	q.consumed += uint64(len(out))
+	return out
+}
+
+// Remove 按 messageId 摘掉一条**还没被 Drain 取走**的注入 (消息取消)。
+// 返回 true = 摘到了; false = 不存在或已被 Drain (已被 Drain 意味着模型已看见,
+// 取消无从谈起, 如实报 false)。
+func (q *InjectQueue) Remove(messageID string) bool {
+	if q == nil || messageID == "" {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i, m := range q.msgs {
+		if m.MessageID == messageID {
+			q.msgs = append(q.msgs[:i], q.msgs[i+1:]...)
+			q.removed++
+			return true
+		}
+	}
+	return false
+}
+
+// DrainLeftovers 取走 run 结束时仍留在队列里的全部条目 (未被消费的部分)。
+// 与 Drain 的区别: 不计 consumed —— 这些条目没有被模型读到。路由层随后应
+// RequeueFront 把它们塞回 worker inbox, 而不是丢弃。
+func (q *InjectQueue) DrainLeftovers() []InjectedMessage {
 	if q == nil {
 		return nil
 	}
@@ -133,6 +202,18 @@ func (q *InjectQueue) Drain() []types.Message {
 	out := q.msgs
 	q.msgs = nil
 	return out
+}
+
+// RequeueFront 把 DrainLeftovers 取出的条目塞回队列头部, 保持原有顺序。
+// 供"steer 回收"路径使用: 下一个 turn 的 Drain 会先取到它们。计数 reclaimed。
+func (q *InjectQueue) RequeueFront(msgs []InjectedMessage) {
+	if q == nil || len(msgs) == 0 {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.msgs = append(append([]InjectedMessage{}, msgs...), q.msgs...)
+	q.reclaimed += uint64(len(msgs))
 }
 
 // Pending 报告队列里还没被取走的条数。
@@ -149,6 +230,16 @@ func (q *InjectQueue) Pending() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return len(q.msgs)
+}
+
+// Stats 注入队列的计数快照 (监控面)。
+func (q *InjectQueue) Stats() (injected, consumed, reclaimed, removed uint64) {
+	if q == nil {
+		return 0, 0, 0, 0
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.injected, q.consumed, q.reclaimed, q.removed
 }
 
 // textOfMessage 拼出一条消息的全部 text block 正文。

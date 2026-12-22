@@ -468,6 +468,48 @@ type JSONConfig struct {
 
 	// Search 检索数据面配置 (零成本 WebSearch/WebFetch 的凭据与出口)。
 	Search *SearchSection `json:"search,omitempty"`
+
+	// Slots 会话级多 worker 的全局并发槽位 (bunny 方案 §4)。
+	// 控制全进程同时活跃的 turn 上限; 超出的消息在 worker 内 FIFO 排队 (不占槽)。
+	Slots *SlotsSection `json:"slots,omitempty"`
+
+	// SSEWorkers 会话级多 worker 的路由/收件箱/worktree/流 开关与分类器护栏
+	// (bunny 方案 §7.2)。未配置 = 整套多 worker 不装配 (端点 404)。
+	SSEWorkers *SSEWorkersSection `json:"sseWorkers,omitempty"`
+}
+
+// SlotsSection 全局并发槽位配置 (GET/PATCH /api/slots 可读回, PATCH 在线生效)。
+type SlotsSection struct {
+	// Enabled 总开关 (默认 true)。false = 所有 turn 直接放行 (监控面仍工作)。
+	Enabled *bool `json:"enabled,omitempty"`
+	// MaxActive 全进程同时活跃 turn 上限 (默认 20)。
+	MaxActive int `json:"maxActive,omitempty"`
+	// MaxQueued 全局 FIFO 等待队列长度 (默认 500; 满时新 turn 拒绝)。
+	MaxQueued int `json:"maxQueued,omitempty"`
+	// MaxWorkersPerSession 单会话 worker 上限 (默认 8; 与 sseWorkers 段取严的)。
+	MaxWorkersPerSession int `json:"maxWorkersPerSession,omitempty"`
+}
+
+// SSEWorkersSection 会话级多 worker (路由 + 收件箱 + worktree 隔离 + 会话级 SSE)。
+type SSEWorkersSection struct {
+	// Enabled 总开关 (默认 false —— 不装配整套多 worker)。
+	Enabled bool `json:"enabled,omitempty"`
+	// Route 开启消息路由 (false = 全进 default worker, 退回旧单工行为)。
+	Route bool `json:"route,omitempty"`
+	// Inbox 持久 FIFO 收件箱 (false = 退回覆盖式 pendingMsg 行为 —— 会丢消息)。
+	Inbox bool `json:"inbox,omitempty"`
+	// Worktree 同仓并行 worker 的 worktree 隔离。
+	Worktree bool `json:"worktree,omitempty"`
+	// SSE 会话级 /stream 端点。
+	SSE bool `json:"sse,omitempty"`
+	// MinConfidence 分类器最低置信度 (默认 0.72)。
+	MinConfidence float64 `json:"minConfidence,omitempty"`
+	// MinMargin 分类器与第二名的最小差距 (默认 0.12)。
+	MinMargin float64 `json:"minMargin,omitempty"`
+	// ClassifyTimeoutMs 分类超时毫秒 (默认 1500)。
+	ClassifyTimeoutMs int `json:"classifyTimeoutMs,omitempty"`
+	// MaxWorkersPerSession 单会话 worker 上限 (默认 8)。
+	MaxWorkersPerSession int `json:"maxWorkersPerSession,omitempty"`
 }
 
 // SearchSection 检索数据面配置段。

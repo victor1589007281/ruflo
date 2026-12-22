@@ -14,6 +14,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/agent"
 	"github.com/anthropic/claude-go/pkg/agent/modelconfig"
 	"github.com/anthropic/claude-go/pkg/agentbind"
+	"github.com/anthropic/claude-go/pkg/admission"
 	"github.com/anthropic/claude-go/pkg/api"
 	"github.com/anthropic/claude-go/pkg/asset"
 	"github.com/anthropic/claude-go/pkg/compact"
@@ -31,12 +32,14 @@ import (
 	"github.com/anthropic/claude-go/pkg/prompt"
 	sessionstore "github.com/anthropic/claude-go/pkg/session"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
+	"github.com/anthropic/claude-go/pkg/sessionworker"
 	"github.com/anthropic/claude-go/pkg/skills"
 	"github.com/anthropic/claude-go/pkg/statestore"
 	"github.com/anthropic/claude-go/pkg/tool"
 	"github.com/anthropic/claude-go/pkg/tool/builtin"
 	"github.com/anthropic/claude-go/pkg/types"
 	"github.com/anthropic/claude-go/pkg/weakmodel"
+	"github.com/anthropic/claude-go/pkg/workspace"
 )
 
 // Session 单个飞书会话。
@@ -60,9 +63,10 @@ type Session struct {
 	// 由 spec 装配 (session_spec.go) 在构造期写一次, 之后只读, 故不纳入 mu 保护。
 	DisplayName string
 
-	// 消息队列: 当 processing=true 时, 后续消息入队等待, 处理完自动消费
-	pendingMsg   *string      // 最多缓存 1 条待处理消息 (最新的覆盖旧的)
-	pendingReply func(string) // 队列消息的回复回调
+	// 消息队列: 当 processing=true 时, 后续消息入队等待, 处理完自动消费。
+	// FIFO 切片而不是单槽 —— 旧行为"最新覆盖最旧"会静默丢用户消息 (bunny 方案的
+	// 缺口清单第 ① 条); 链式消费: 每条消息跑完 defer 里 DequeuePending 取下一条。
+	pendingMsgs []pendingItem
 
 	// reservedRunID 是 HTTP 面 (pkg/sessionapi) **同步**占位时分配的这次运行的
 	// runID (见 session_host.go 的 Reserve)。非空 = 已被占住, 后续消息一律 409。
@@ -87,6 +91,12 @@ type Session struct {
 	transcript *sessionstore.StateStoreTranscript
 }
 
+// pendingItem 排队消息 + 它的回复回调。
+type pendingItem struct {
+	text  string
+	reply func(string)
+}
+
 // IsProcessing 检查当前会话是否正在处理消息
 func (s *Session) IsProcessing() bool {
 	s.mu.Lock()
@@ -101,23 +111,23 @@ func (s *Session) SetProcessing(v bool) {
 	s.processing = v
 }
 
-// EnqueuePending 将消息加入等待队列 (仅保留最新一条, 覆盖旧消息)
+// EnqueuePending 将消息追加到等待队列尾部 (FIFO, 不覆盖)。
 func (s *Session) EnqueuePending(text string, reply func(string)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pendingMsg = &text
-	s.pendingReply = reply
+	s.pendingMsgs = append(s.pendingMsgs, pendingItem{text: text, reply: reply})
 }
 
-// DequeuePending 取出并清空等待队列, 返回 nil 表示队列为空
+// DequeuePending 取出队首并弹出, 返回 nil 表示队列为空。
 func (s *Session) DequeuePending() (*string, func(string)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	msg := s.pendingMsg
-	reply := s.pendingReply
-	s.pendingMsg = nil
-	s.pendingReply = nil
-	return msg, reply
+	if len(s.pendingMsgs) == 0 {
+		return nil, nil
+	}
+	head := s.pendingMsgs[0]
+	s.pendingMsgs = s.pendingMsgs[1:]
+	return &head.text, head.reply
 }
 
 // Touch 更新最后活跃时间
@@ -166,6 +176,20 @@ type SessionManager struct {
 	teamMgr         *agent.ProductionTeamManager // 团队管理器 (供 TeamQuery 工具使用)
 	searcher        builtin.WebSearcher          // Web 搜索适配器 (浏览器)
 	defaultResolved modelconfig.ResolvedConfig   // 默认模型解析配置 (从 alias 解析)
+
+	// workerSpecs 会话级多 worker (slots/bunny) 的 worker 身份声明:
+	// worker 会话 id (`<会话>:w:<worker>`) → Spec。与 specs 分离的两个理由:
+	//  1. worker id 含 `:`, 过不了 ValidSessionID, 走不了 specs 的 HTTP 写路径;
+	//  2. 纯内存 —— worker 是执行体不是资产, 不该落盘成会话身份。
+	// createSessionWithClient 经 specFor 读到这里 (cwd=worktree 路径/模型别名),
+	// 同一套装配逻辑零分叉。
+	workerSpecs sync.Map
+
+	// 会话级多 worker 三件套 (slots/bunny; cmd/claude-go 按配置装配, 未启用全 nil —
+	// 端点层经 WorkersHost 接口断言 404, 建成未通电假开关不存在)。
+	workerAdmit  *admission.Controller // 进程级槽位控制器
+	workerWS     *workspace.Manager    // worktree 管理器
+	workerRouter *sessionworker.Router // 会话路由 (SessionRouter)
 
 	// modelResolver 是默认模型的**解析器**, 与 defaultResolved 配对: 后者是
 	// "默认别名解析成了什么", 只有前者能回答"另一个别名会解析成什么"。

@@ -567,10 +567,10 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		// 位置在 MaxTurns 计数**之内**: 注入不额外送一轮, 它搭下一个轮次的便车。
 		// 一个已经跑满的 run 收到注入时不会被延长 —— 那是止损线的语义, 不该由一条
 		// 外部消息改写。
-		for _, m := range opts.Inject.Drain() {
+		for _, im := range opts.Inject.Drain() {
 			logging.For("engine").Info("运行中注入 user 消息 (隔离运行)",
-				"turn", turn, "stage", opts.Stage, "len", len(m.Content))
-			messages = append(messages, m)
+				"turn", turn, "stage", opts.Stage, "len", len(im.Message.Content), "messageId", im.MessageID)
+			messages = append(messages, im.Message)
 		}
 
 		// H3-2 折叠: 与主循环 PhasePreCompact 同序 (micro → fold)。放在**请求之前**

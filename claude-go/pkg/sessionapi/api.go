@@ -518,6 +518,11 @@ func Mount(mux *http.ServeMux, host func() Host) *Server {
 	s := New(host)
 	mux.HandleFunc("/api/sessions", s.handleSessions)
 	mux.HandleFunc("/api/sessions/", s.handleSessionItem)
+	// 全局 worker / 槽位 / worktree 监控面 (slots/bunny)。Host 未实现
+	// WorkersHost 时这些端点 404 —— 行为与未注册等价, 但语义更直白。
+	mux.HandleFunc("/api/slots", s.handleSlots)
+	mux.HandleFunc("/api/workers", s.handleWorkersGlobal)
+	mux.HandleFunc("/api/worktrees", s.handleWorktreesGlobal)
 	// 轨迹导出 (G2): 按 runID 直查, 不挂在会话路径下 —— 评价器手里只有 runId
 	// (postMessage 的返回值), 不该要求它再记一遍会话 id 才能取轨迹。
 	mux.HandleFunc("/api/traces/", s.handleTrace)
@@ -704,6 +709,41 @@ func (s *Server) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.postInject(w, r, h, id)
+
+	case "workers":
+		// 会话级多 worker (slots/bunny): Host 实现 WorkersHost 才通电。
+		wh := s.workersHost()
+		if wh == nil {
+			writeErr(w, http.StatusNotFound, "多 worker 未启用")
+			return
+		}
+		if len(sub) == 1 && r.Method == http.MethodGet {
+			infos, err := wh.ListWorkers(id)
+			if err != nil {
+				writeErr(w, http.StatusNotFound, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"workers": infos})
+			return
+		}
+		s.handleWorkers(w, r, wh, id, sub[1:])
+
+	case "stream":
+		// 会话级 SSE: 一条流看全 session 的 worker 事件。
+		wh := s.workersHost()
+		if wh == nil {
+			writeErr(w, http.StatusNotFound, "多 worker 未启用")
+			return
+		}
+		if len(sub) != 1 {
+			writeErr(w, http.StatusNotFound, "stream 不接受子路径")
+			return
+		}
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "只支持 GET")
+			return
+		}
+		s.handleWorkerStream(w, r, wh, id)
 
 	case "runs":
 		if len(sub) < 2 || sub[1] == "" {

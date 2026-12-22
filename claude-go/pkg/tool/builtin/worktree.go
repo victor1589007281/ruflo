@@ -158,6 +158,7 @@ func (t *EnterWorktreeTool) Call(_ context.Context, input json.RawMessage, tctx 
 
 type exitWorktreeInput struct {
 	Action         string `json:"action"`
+	Name           string `json:"name,omitempty"`
 	DiscardChanges *bool  `json:"discard_changes,omitempty"`
 }
 
@@ -174,7 +175,7 @@ func (t *ExitWorktreeTool) Name() string { return ExitWorktreeToolName }
 
 // Description 返回工具说明 (action=remove 时删除 worktree)。
 func (t *ExitWorktreeTool) Description() string {
-	return `退出 worktree：action 为 remove 时删除由 EnterWorktree 创建的目录（git worktree remove）；discard_changes 为 true 时附加 --force。`
+	return `退出 worktree：action 为 remove 时删除 worktree 目录（git worktree remove）；name 指定则只删这一个（缺省删 .claude-go-worktrees 下全部）；discard_changes 为 true 时附加 --force。`
 }
 
 // InputSchema 返回工具入参的 JSON Schema。
@@ -186,6 +187,7 @@ func (t *ExitWorktreeTool) InputSchema() json.RawMessage {
 				"type": "string",
 				"description": "例如 remove（移除 worktree）、list（列出 worktree，只读查询）"
 			},
+			"name": {"type": "string", "description": "可选，remove 时按名字只移除这一个（EnterWorktree 的名字，或 slots worktree 的 dash 形目录名）"},
 			"discard_changes": {"type": "boolean", "description": "可选，remove 时是否强制丢弃本地修改"}
 		},
 		"required": ["action"]
@@ -208,10 +210,9 @@ func (t *ExitWorktreeTool) CheckPermissions(input json.RawMessage, tctx *tool.To
 	return denyIfPlan(tctx)
 }
 
-// Call 按 action 退出工作树: list 列出全部 worktree, remove 删除 .claude-go-worktrees 下的全部工作树。
-//
-// 注意：remove 的语义是删除**基目录下的所有** worktree, 而不是调用方指定的那一个 —— 调用方
-// 无法按 name 精确移除某一个, 与工具说明里"删除由 EnterWorktree 创建的目录"并不完全对应。
+// Call 按 action 退出工作树: list 列出全部 worktree; remove 默认删
+// .claude-go-worktrees 下全部, **传了 name 就只删指定那一个** —— 多 worker 并行
+// (slots/bunny) 时一名 worker 退出绝不能带走别人的工作树。
 func (t *ExitWorktreeTool) Call(_ context.Context, input json.RawMessage, tctx *tool.ToolContext) (*tool.ToolResult, error) {
 	var in exitWorktreeInput
 	if err := json.Unmarshal(input, &in); err != nil {
@@ -235,7 +236,13 @@ func (t *ExitWorktreeTool) Call(_ context.Context, input json.RawMessage, tctx *
 		return &tool.ToolResult{Content: string(out)}, nil
 
 	case "remove":
-		// 移除 .claude-go-worktrees 下全部 worktree（简化语义），或文档说明需配合 name——此处移除所有子项
+		force := in.DiscardChanges != nil && *in.DiscardChanges
+		// 按名移除: 在两类基目录下按原名与 dash 形 (Bunny 分支 feat/auto-xxx →
+		// 目录 feat-auto-xxx) 各找一个候选, 命中第一个存在的。
+		if name := strings.TrimSpace(in.Name); name != "" {
+			return removeOneWorktree(cwd, name, force)
+		}
+		// 移除 .claude-go-worktrees 下全部 worktree（旧语义, 向后兼容）。
 		base := filepath.Join(cwd, ".claude-go-worktrees")
 		entries, err := filepath.Glob(filepath.Join(base, "*"))
 		if err != nil {
@@ -244,18 +251,10 @@ func (t *ExitWorktreeTool) Call(_ context.Context, input json.RawMessage, tctx *
 		if len(entries) == 0 {
 			return &tool.ToolResult{Content: "未找到 .claude-go-worktrees 下的 worktree。"}, nil
 		}
-		force := in.DiscardChanges != nil && *in.DiscardChanges
 		var b strings.Builder
 		for _, p := range entries {
-			args := []string{"-C", cwd, "worktree", "remove"}
-			// 只有显式传 discard_changes=true 才加 --force: 否则带未提交修改的 worktree 会被 git 拒绝移除并留在原地。
-			if force {
-				args = append(args, "--force")
-			}
-			args = append(args, p)
-			out, err := exec.Command("git", args...).CombinedOutput()
-			if err != nil {
-				fmt.Fprintf(&b, "移除 %s 失败: %v %s\n", p, err, strings.TrimSpace(string(out)))
+			if err := gitWorktreeRemove(cwd, p, force); err != nil {
+				fmt.Fprintf(&b, "移除 %s 失败: %v\n", p, err)
 				continue
 			}
 			fmt.Fprintf(&b, "已移除 %s\n", p)
@@ -265,6 +264,47 @@ func (t *ExitWorktreeTool) Call(_ context.Context, input json.RawMessage, tctx *
 	default:
 		return &tool.ToolResult{Content: fmt.Sprintf("未知 action: %q（支持 list、remove）", in.Action), IsError: true}, nil
 	}
+}
+
+// removeOneWorktree 按名字精确移除一个 worktree。名字可以是 EnterWorktree 的原名
+// (段内 [a-zA-Z0-9._-]+), 也可以是 Bunny 分支的 dash 形目录名。
+func removeOneWorktree(cwd, name string, force bool) (*tool.ToolResult, error) {
+	if !worktreeNameRe.MatchString(strings.ReplaceAll(name, "/", "-")) {
+		return &tool.ToolResult{Content: fmt.Sprintf("非法 worktree 名 %q", name), IsError: true}, nil
+	}
+	candidates := []string{
+		filepath.Join(cwd, ".claude-go-worktrees", name),
+		filepath.Join(cwd, ".worktrees", name),
+	}
+	// Bunny 分支形 (feat/auto-20261222-abc) → dash 目录形。
+	if dash := strings.ReplaceAll(name, "/", "-"); dash != name {
+		candidates = append(candidates, filepath.Join(cwd, ".worktrees", dash))
+	}
+	for _, p := range candidates {
+		st, err := os.Stat(p)
+		if err != nil || !st.IsDir() {
+			continue
+		}
+		if err := gitWorktreeRemove(cwd, p, force); err != nil {
+			return &tool.ToolResult{Content: fmt.Sprintf("移除 %s 失败: %v (可传 discard_changes=true 强制)", p, err), IsError: true}, nil
+		}
+		return &tool.ToolResult{Content: "已移除 " + p}, nil
+	}
+	return &tool.ToolResult{Content: fmt.Sprintf("找不到名为 %q 的 worktree (.claude-go-worktrees / .worktrees 都查过)", name), IsError: true}, nil
+}
+
+// gitWorktreeRemove 执行 git worktree remove; force=true 附加 --force。
+func gitWorktreeRemove(cwd, path string, force bool) error {
+	args := []string{"-C", cwd, "worktree", "remove"}
+	if force {
+		args = append(args, "--force")
+	}
+	args = append(args, path)
+	out, err := exec.Command("git", args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // --- Cron 共享存储 ---
