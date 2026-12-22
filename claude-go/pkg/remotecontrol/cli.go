@@ -272,7 +272,9 @@ func cliCwdFor(cfg SessionConfig) string {
 // cliBuildArgs 构造 Claude CLI stream-json 持久会话命令行参数（对齐 webapp 配方）。
 func cliBuildArgs(cfg SessionConfig, cwd, sessionID, storeDir, mcpCfgPath string) ([]string, error) {
 	cwd = cliCwdFor(SessionConfig{Cwd: cwd})
-	args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose"}
+	// --setting-sources ""：不加载 user/project/local settings 文件，防止宿主 ~/.claude/settings.json
+	// 里的 permissions.allow（如 Bash）或 defaultMode=dontAsk 合并后绕过 RC 自己的权限档与 permission-prompt 工具。
+	args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose", "--setting-sources", ""}
 	model := strings.TrimSpace(cfg.Model)
 	if model == "" {
 		model = strings.TrimSpace(os.Getenv("RC_CLAUDE_DEFAULT_MODEL"))
