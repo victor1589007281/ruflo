@@ -11,10 +11,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/admission"
 	"github.com/anthropic/claude-go/pkg/agent"
 	"github.com/anthropic/claude-go/pkg/agent/modelconfig"
 	"github.com/anthropic/claude-go/pkg/agentbind"
-	"github.com/anthropic/claude-go/pkg/admission"
 	"github.com/anthropic/claude-go/pkg/api"
 	"github.com/anthropic/claude-go/pkg/asset"
 	"github.com/anthropic/claude-go/pkg/compact"
@@ -772,6 +772,11 @@ func (sm *SessionManager) newProfileRegistry(profile builtin.ToolProfile, opts r
 	// Advisor 顾问工具: 仅主会话 (chatID 非空) 注册; 嵌套 agent 不注册避免预算翻倍。
 	if advTool := sm.advisorToolFor(opts.chatID); advTool != nil {
 		reg.Register(advTool)
+	}
+	if opts.chatID != "" {
+		if hook := getSessionRCToolsHook(); hook != nil {
+			hook(sm, opts.chatID, reg)
+		}
 	}
 	return reg
 }

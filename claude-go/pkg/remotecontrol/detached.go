@@ -932,7 +932,6 @@ func detachedHandleIngest(ctx context.Context, sessionID string, req BridgeInges
 	}
 
 	hasNormal := false
-	hasInternal := false
 	for _, raw := range req.Frames {
 		var m map[string]any
 		if err := json.Unmarshal(raw, &m); err != nil {
@@ -940,7 +939,6 @@ func detachedHandleIngest(ctx context.Context, sessionID string, req BridgeInges
 		}
 		typ, _ := m["type"].(string)
 		if strings.HasPrefix(typ, "__rc_") {
-			hasInternal = true
 			if typ == "__rc_turn_result" {
 				_, d := detachedParseResultFrame(m)
 				detachedGlobalEarly.put(sid, detachedResultKeys(d.turnID, d.itemID), d.res)
@@ -950,24 +948,12 @@ func detachedHandleIngest(ctx context.Context, sessionID string, req BridgeInges
 		hasNormal = true
 	}
 
-	if hasNormal && !hasInternal {
-		// 让 WP5 Manager 走自己的 RunnerID 校验与 Bus.Publish（重启窗口期帧绝不丢）。
+	if hasNormal {
+		// 纯正常批或混合批：__rc_turn_result 已在上面写入全局缓存；
+		// 交 WP5 Manager 走自己的 RunnerID 校验、普通帧 Bus.Publish、__rc_*/生命周期帧过滤与 offset 去重。
 		return BridgeIngestResp{OK: true, CommittedOffset: req.Offset}, false
 	}
-	// 纯控制帧或混合批：控制帧已缓存，混合批为防御兜底正常帧也尝试放入全局缓存后吞掉。
-	if hasNormal && hasInternal {
-		for _, raw := range req.Frames {
-			var m map[string]any
-			if err := json.Unmarshal(raw, &m); err != nil {
-				continue
-			}
-			typ, _ := m["type"].(string)
-			if typ == MsgTurnStart || typ == MsgTurnQueued || typ == MsgAssistantMessage || typ == MsgTurnDone || strings.HasPrefix(typ, "__rc_") {
-				continue
-			}
-			// 无 proxy Emit 可用时不重放普通帧（supervisor 从不混批）。
-		}
-	}
+	// 纯控制帧批：__rc_turn_result 已缓存，无需交 Manager（其兜底不消费控制帧）。
 	return BridgeIngestResp{OK: true, CommittedOffset: req.Offset}, true
 }
 

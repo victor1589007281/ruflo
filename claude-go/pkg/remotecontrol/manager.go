@@ -528,9 +528,6 @@ func (m *Manager) Shutdown(ctx context.Context) {
 // ---------------------------------------------------------------------------
 
 func (m *Manager) handleIngest(ctx context.Context, sessionID string, req BridgeIngestReq) (BridgeIngestResp, error) {
-	if resp, handled := dispatchDetachedIngest(ctx, sessionID, req); handled {
-		return resp, nil
-	}
 	if req.SessionID != "" && sessionID != "" && req.SessionID != sessionID {
 		return BridgeIngestResp{OK: false}, fmt.Errorf("ingest session mismatch")
 	}
@@ -539,6 +536,9 @@ func (m *Manager) handleIngest(ctx context.Context, sessionID string, req Bridge
 	}
 	if !managerValidSessionID(sessionID) {
 		return BridgeIngestResp{OK: false}, fmt.Errorf("invalid session id")
+	}
+	if resp, handled := dispatchDetachedIngest(ctx, sessionID, req); handled {
+		return resp, nil
 	}
 
 	entry, err := m.loadEntry(sessionID)

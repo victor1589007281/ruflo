@@ -603,6 +603,18 @@ func TestWP3TurnEngineFactoryRegistered(t *testing.T) {
 }
 
 func TestWP3TurnEnsureUnregisteredFactoryErrorAndEnsureBusyConflict(t *testing.T) {
+	// WP6 合入后 native-detached 已是合法注册工厂；临时摘除它以测试“未注册工厂”分支并在结束后恢复。
+	hooksMu.Lock()
+	savedFactory, hadFactory := runnerFactories["native-detached"]
+	delete(runnerFactories, "native-detached")
+	hooksMu.Unlock()
+	t.Cleanup(func() {
+		if hadFactory {
+			hooksMu.Lock()
+			runnerFactories["native-detached"] = savedFactory
+			hooksMu.Unlock()
+		}
+	})
 	store := wp3NewFakeStore("sess_unreg_wp3")
 	eng, err := NewTurnController("sess_unreg_wp3", TurnDeps{Store: store, Bus: newWP3FakeBus(), Logf: func(string, ...any) {}})
 	if err != nil {
