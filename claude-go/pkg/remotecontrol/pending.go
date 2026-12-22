@@ -1,6 +1,7 @@
 package remotecontrol
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -817,6 +818,17 @@ func (b *PendingBroker) ResolveQuestion(id string, answers json.RawMessage, canc
 		}
 		if !json.Valid(ans) {
 			return fmt.Errorf("%w: answers is not valid JSON", ErrInvalidInput)
+		}
+		// 归一：允许调用方传 {"answers":[...]} 对象（如 MCP / Web 包装），统一存为数组，
+		// 与 canonical golden question_resolved.answers 保持一致。
+		trimmed := bytes.TrimSpace(ans)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var wrap struct {
+				Answers json.RawMessage `json:"answers"`
+			}
+			if json.Unmarshal(trimmed, &wrap) == nil && len(wrap.Answers) > 0 && json.Valid(wrap.Answers) {
+				ans = wrap.Answers
+			}
 		}
 		ansCopy := append(json.RawMessage(nil), ans...)
 		v = BridgeVerdict{Behavior: "allow", Answers: ansCopy}

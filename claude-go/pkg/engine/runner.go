@@ -1166,6 +1166,9 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		if e.Config.DynamicPlanCheck != nil && e.Config.DynamicPlanCheck() {
 			effectivePerm = types.PermissionModePlan
 		}
+		if ov.PermModeOverride != nil {
+			effectivePerm = *ov.PermModeOverride
+		}
 		tctx := &tool.ToolContext{
 			Cwd:              e.Config.Cwd,
 			PermissionMode:   effectivePerm,
@@ -1180,7 +1183,7 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			PlanFileDir: e.Config.PlanFileDir, // ExitPlanMode 将计划落盘供实施阶段读取
 			Team:        e.Config.Team,        // 13.7-P1 池个性化身份 (与 queryLoop 同口径)
 			Role:        e.Config.Role,
-			GlobalPerm:  e.PermChecker,
+			GlobalPerm:  runGlobalPerm(e.PermChecker, effectivePerm, ov),
 			WriteClaim:  claim, // H3-4 并发写占用: 本次 run 的写者身份
 			BashMerge:   bashMerge,
 			WriteRoot:   writeRoot,

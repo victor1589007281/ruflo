@@ -12,17 +12,19 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
 // Checker 权限检查器
 type Checker struct {
-	Mode          types.PermissionMode
-	AllowRules    []types.PermissionRule
-	DenyRules     []types.PermissionRule
-	AskRules      []types.PermissionRule
-	ContentRules  []types.ContentRule
+	mu           sync.RWMutex
+	Mode         types.PermissionMode
+	AllowRules   []types.PermissionRule
+	DenyRules    []types.PermissionRule
+	AskRules     []types.PermissionRule
+	ContentRules []types.ContentRule
 }
 
 // NewChecker 创建权限检查器
@@ -60,6 +62,17 @@ func (c *Checker) Check(toolName string, input json.RawMessage, isReadOnly bool)
 //
 // 注意：Deny 永远优先于 Allow；Allow 规则排在模式之后，用于在「默认要确认」时仍允许特定工具/路径。
 func (c *Checker) CheckGlobal(
+	toolName string,
+	input json.RawMessage,
+	isReadOnly bool,
+	toolPerm *types.PermissionResult,
+) types.PermissionResult {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.checkGlobalLocked(toolName, input, isReadOnly, toolPerm)
+}
+
+func (c *Checker) checkGlobalLocked(
 	toolName string,
 	input json.RawMessage,
 	isReadOnly bool,
@@ -191,16 +204,22 @@ func isFileEditTool(name string) bool {
 
 // AddAllowRule 添加允许规则
 func (c *Checker) AddAllowRule(rule types.PermissionRule) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.AllowRules = append(c.AllowRules, rule)
 }
 
 // AddDenyRule 添加拒绝规则
 func (c *Checker) AddDenyRule(rule types.PermissionRule) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.DenyRules = append(c.DenyRules, rule)
 }
 
 // AddContentRule 添加基于工具输入内容的规则
 func (c *Checker) AddContentRule(rule types.ContentRule) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.ContentRules = append(c.ContentRules, rule)
 }
 
@@ -350,8 +369,48 @@ func matchPathPattern(pattern, pathVal string) bool {
 
 // AddSessionAllowRule 添加会话级别的永久允许规则 (用户交互式选择 "always allow")。
 func (c *Checker) AddSessionAllowRule(toolName string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.AllowRules = append(c.AllowRules, types.PermissionRule{
 		ToolName: toolName,
 		Source:   "session_interactive",
 	})
+}
+
+// CloneWithMode 在 RLock 下浅拷贝一份规则切片并替换 Mode（返回独立指针，供 run 级
+// PermModeOverride 并发安全使用，不修改原 Checker.Mode）。
+func (c *Checker) CloneWithMode(mode types.PermissionMode) *Checker {
+	if c == nil {
+		return NewChecker(mode)
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := &Checker{
+		Mode:         mode,
+		AllowRules:   append([]types.PermissionRule(nil), c.AllowRules...),
+		DenyRules:    append([]types.PermissionRule(nil), c.DenyRules...),
+		AskRules:     append([]types.PermissionRule(nil), c.AskRules...),
+		ContentRules: append([]types.ContentRule(nil), c.ContentRules...),
+	}
+	return out
+}
+
+// SetMode 并发安全地更新权限模式。
+func (c *Checker) SetMode(mode types.PermissionMode) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.Mode = mode
+	c.mu.Unlock()
+}
+
+// ModeValue 并发安全读取权限模式。
+func (c *Checker) ModeValue() types.PermissionMode {
+	if c == nil {
+		return ""
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Mode
 }

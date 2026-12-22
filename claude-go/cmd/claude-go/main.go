@@ -5405,7 +5405,7 @@ func runAsAgent(cmd *cobra.Command, eng *engine.QueryEngine, userPrompt string, 
 		spec.Name, spec.Source, spec.Model, effectiveTurns, spec.ToolProfile)
 	checkerMode := eng.Config.PermissionMode
 	if eng.PermChecker != nil {
-		checkerMode = eng.PermChecker.Mode
+		checkerMode = eng.PermChecker.ModeValue()
 	}
 	log.Printf("[agent] 实际权限档: config=%s checker=%s", eng.Config.PermissionMode, checkerMode)
 	// 印的是**实际发给模型的**工具数, 不是注册表里的工具总数。
@@ -5563,7 +5563,7 @@ func applyAgentToolFace(eng *engine.QueryEngine, spec *agentRunSpec) error {
 		mode := types.PermissionMode(spec.PermissionMode)
 		eng.Config.PermissionMode = mode
 		if eng.PermChecker != nil {
-			eng.PermChecker.Mode = mode
+			eng.PermChecker.SetMode(mode)
 		}
 	}
 

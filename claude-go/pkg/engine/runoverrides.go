@@ -68,6 +68,10 @@ type RunOverrides struct {
 	Interactor tool.Interactor
 	// AllowSubagentInteractor 是否允许 RunIsolated 子代理继承 Interactor（值拷贝上包装 decorator）。
 	AllowSubagentInteractor bool
+	// PermModeOverride 非 nil 时，本 run 的权限模式按此值判定（含 GlobalPerm 与
+	// ToolContext.PermissionMode），不修改共享 PermChecker.Mode。供 RC 会话
+	// 按 SessionConfig.PermMode 隔离并发执行权限档。
+	PermModeOverride *types.PermissionMode
 }
 
 // IsZero 报告没有覆盖项。
@@ -82,7 +86,7 @@ type RunOverrides struct {
 // "建成未通电"反复出现的那一类缺陷，所以判据必须与字段同步增长。
 func (o RunOverrides) IsZero() bool {
 	return o.Model == "" && o.MaxTurns <= 0 && o.MaxTokens <= 0 && o.MaxToolCalls <= 0 &&
-		o.AllowedTools == nil && o.Confirmation == nil && o.Idempotency == nil && o.Fixture == "" &&
+		o.AllowedTools == nil && o.Confirmation == nil && o.Idempotency == nil && o.Fixture == "" && o.PermModeOverride == nil &&
 		o.Interactor == nil && !o.AllowSubagentInteractor
 }
 

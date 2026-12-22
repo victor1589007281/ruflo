@@ -137,6 +137,14 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	if cfg.Model != "" {
 		ov.Model = cfg.Model
 	}
+	permMode := cfg.PermMode
+	if permMode == "" {
+		permMode = string(types.PermissionModeDefault)
+	}
+	if types.ValidPermissionMode(types.PermissionMode(permMode)) {
+		pm := types.PermissionMode(permMode)
+		ov.PermModeOverride = &pm
+	}
 	runCtx = engine.WithRunOverrides(runCtx, ov)
 
 	// 2. 组装多模态附加块与提示词。SubmitStreamBlocks 会在 extraBlocks 之后自动追加
