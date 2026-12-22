@@ -1,0 +1,369 @@
+package remotecontrol
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"unicode/utf8"
+
+	"github.com/anthropic/claude-go/pkg/engine"
+	"github.com/anthropic/claude-go/pkg/feishu"
+	"github.com/anthropic/claude-go/pkg/types"
+)
+
+// native.go — 进程内 NativeRunner（Executor="native", RunnerMode="inprocess"）。
+//
+// 帧分工契约（contract.go Runner 注释）：
+//   - NativeRunner 只产出流式过程帧（text_delta / thinking_delta / tool_start /
+//     tool_done 等）写入 deps.Emit，并返回 TurnRunResult{Reply, NumTurns, Status, ErrText}；
+//   - turn_start / assistant_message / turn_done 一律由 TurnController 发，这里绝不发。
+//
+// 返回值约定：业务终态（completed / failed / cancelled）用 res.Status 表达，Go error
+// 仅用于无法启动的基础设施异常或参数/生命周期错误（例如 runner 已 disposed、SessionManager
+// 缺失）。唯一例外是 feishu.ErrSessionBusy：原样返回 error，供 TurnController 退避重试
+// （此时 ReserveAndRunStream 尚未触发 reserve hook，未发任何 turn_start / 过程帧）。
+
+const nativeToolContentCap = 64 * 1024 // 单条 tool_done content 上限（64KB，防爆）
+
+// nativeStreamer 是 NativeRunner 对会话流式执行器的窄依赖（默认指向 *feishu.SessionManager）。
+type nativeStreamer interface {
+	ReserveAndRunStream(ctx context.Context, id string, blocks []types.ContentBlock, text string, emit func(types.StreamEvent)) (reply string, runID string, err error)
+}
+
+// NativeRunner 实现 Runner。
+type NativeRunner struct {
+	deps RunnerDeps
+
+	mu       sync.Mutex
+	cfg      SessionConfig
+	cancel   context.CancelFunc
+	started  bool
+	disposed bool
+	streamer nativeStreamer
+}
+
+var _ Runner = (*NativeRunner)(nil)
+
+func init() {
+	RegisterRunnerFactory("native-inprocess", NewNativeRunner)
+}
+
+// NewNativeRunner 构造进程内 NativeRunner。
+func NewNativeRunner(deps RunnerDeps, cfg SessionConfig) (Runner, error) {
+	cfg = nativeNormalizeConfig(cfg)
+	var st nativeStreamer
+	if deps.SM != nil {
+		st = deps.SM
+	}
+	return newNativeRunnerWithStreamer(deps, cfg, st), nil
+}
+
+func newNativeRunnerWithStreamer(deps RunnerDeps, cfg SessionConfig, st nativeStreamer) *NativeRunner {
+	cfg = nativeNormalizeConfig(cfg)
+	return &NativeRunner{
+		deps:     deps,
+		cfg:      cfg,
+		streamer: st,
+	}
+}
+
+func nativeNormalizeConfig(cfg SessionConfig) SessionConfig {
+	if cfg.RunnerMode == "" {
+		cfg.RunnerMode = RunnerModeInProcess
+	}
+	if cfg.Executor == "" {
+		cfg.Executor = ExecutorNative
+	}
+	if cfg.PermMode == "" {
+		cfg.PermMode = "default"
+	}
+	return cfg
+}
+
+// Start 标记执行器已启动（进程内模式无需拉子进程，也绝不调 Host.Ensure 卸载活会话）。
+func (r *NativeRunner) Start(ctx context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.disposed {
+		return errors.New("remotecontrol: native runner already disposed")
+	}
+	r.started = true
+	return nil
+}
+
+// RunTurn 在会话内执行一个 outbox 回合，把引擎 StreamEvent 映射成 canonical 过程帧。
+func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.Lock()
+	if r.disposed {
+		r.mu.Unlock()
+		return TurnRunResult{}, errors.New("remotecontrol: native runner disposed")
+	}
+	if r.streamer == nil {
+		r.mu.Unlock()
+		return TurnRunResult{}, errors.New("remotecontrol: native SessionManager is nil")
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	r.cancel = cancel
+	r.mu.Unlock()
+
+	defer func() {
+		cancel()
+		r.mu.Lock()
+		if r.cancel != nil {
+			r.cancel = nil
+		}
+		r.mu.Unlock()
+	}()
+
+	r.mu.Lock()
+	cfg := r.cfg
+	r.mu.Unlock()
+
+	// 1. RunOverrides：在已有覆盖基础上填 Interactor / Confirmation / 子代理审批 / 模型覆盖。
+	ov, _ := engine.RunOverridesFromContext(runCtx)
+	if r.deps.Broker != nil {
+		ov.Interactor = r.deps.Broker
+		if pc := r.deps.Broker.PreAuthChecker(); pc != nil {
+			ov.Confirmation = pc
+		}
+	}
+	ov.AllowSubagentInteractor = cfg.SubagentApprovalOn()
+	if cfg.Model != "" {
+		ov.Model = cfg.Model
+	}
+	runCtx = engine.WithRunOverrides(runCtx, ov)
+
+	// 2. 组装多模态附加块与提示词。SubmitStreamBlocks 会在 extraBlocks 之后自动追加
+	// userContent 文本块，因此这里 extraBlocks 只放图片等媒体块，文本类附件合并进 text，
+	// 避免同一段文本在 user message 里重复出现两次。
+	blocks, promptText := nativeBuildPromptBlocks(item)
+
+	// 3. 过程事件映射（与 canonical golden 字段对齐）。
+	emitFn := func(ev types.StreamEvent) {
+		switch ev.Kind {
+		case types.StreamEventDelta:
+			if ev.DeltaText == "" {
+				return
+			}
+			msgType := MsgTextDelta
+			if ev.IsThinking {
+				msgType = MsgThinkingDelta
+			}
+			r.emit(msgType, map[string]any{
+				"turnId": item.TurnID,
+				"text":   ev.DeltaText,
+			})
+		case types.StreamEventToolStart:
+			fields := map[string]any{
+				"turnId":    item.TurnID,
+				"toolUseId": ev.ToolUseID,
+				"name":      ev.ToolName,
+			}
+			if raw := strings.TrimSpace(ev.ToolInput); raw != "" {
+				var parsed any
+				if json.Unmarshal([]byte(raw), &parsed) == nil {
+					fields["input"] = parsed
+				} else {
+					// ToolInput 摘要超 200B 时会被引擎截断成非合法 JSON，此时按字符串透出。
+					fields["input"] = raw
+				}
+			}
+			r.emit(MsgToolStart, fields)
+		case types.StreamEventToolDone:
+			// 只用协议摘要字段 ToolResult（ToolResultFull 注释明确禁止进入 SSE/HTTP 出口），
+			// 并再叠加 64KB 上限兜底。
+			content := nativeTruncateUTF8(ev.ToolResult, nativeToolContentCap)
+			isErr := ev.Error != nil || nativeMessageToolError(ev.Message, ev.ToolUseID)
+			r.emit(MsgToolDone, map[string]any{
+				"turnId":    item.TurnID,
+				"toolUseId": ev.ToolUseID,
+				"isError":   isErr,
+				"content":   content,
+			})
+		default:
+			// StreamEventBlockDone / StreamEventMessageDone 无增量信息量（与 streamEventToAPI 一致）；
+			// StreamEventError 由 ReserveAndRunStream 收敛进返回 error，再由 turn_done 统一报告，
+			// 避免这里和 TurnController 重复发 error 帧。引擎 StreamEvent 无工具参数增量 Kind，
+			// 故 tool_delta 在 native 轨道不产生。
+		}
+	}
+
+	reply, _, err := r.streamer.ReserveAndRunStream(runCtx, r.deps.SessionID, blocks, promptText, emitFn)
+
+	if errors.Is(err, feishu.ErrSessionBusy) {
+		return TurnRunResult{}, feishu.ErrSessionBusy
+	}
+	if runCtx.Err() != nil || errors.Is(err, context.Canceled) {
+		errText := "interrupted by user"
+		if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			errText = "turn deadline exceeded"
+		}
+		return TurnRunResult{
+			Reply:    reply,
+			NumTurns: 1,
+			Status:   "cancelled",
+			ErrText:  errText,
+		}, nil
+	}
+	if err != nil {
+		return TurnRunResult{
+			Reply:    reply,
+			NumTurns: 1,
+			Status:   "failed",
+			ErrText:  err.Error(),
+		}, nil
+	}
+	// 对齐 webapp remoteControl 伪 result 过滤纪律：completed 回合 result 文本必须非空。
+	if strings.TrimSpace(reply) == "" {
+		reply = "(无回复内容)"
+	}
+	return TurnRunResult{
+		Reply:    reply,
+		NumTurns: 1,
+		Status:   "completed",
+	}, nil
+}
+
+func (r *NativeRunner) emit(msgType string, fields map[string]any) {
+	if r.deps.Emit != nil {
+		r.deps.Emit(msgType, fields)
+		return
+	}
+	if r.deps.Bus != nil {
+		_, _ = r.deps.Bus.Publish(msgType, fields)
+	}
+}
+
+// Interrupt 取消当前 RunTurn 的 ctx（引擎没有 QueryEngine.Interrupt()，取消沿 ctx
+// 传到 LLM 流、ToolContext.AbortCh 与嵌套子代理，最终让 streamCh 关闭并释放占位）。
+func (r *NativeRunner) Interrupt(ctx context.Context, mode string) error {
+	r.mu.Lock()
+	cancel := r.cancel
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+// Inject 运行中插话（steer）。
+func (r *NativeRunner) Inject(messageID, text string) bool {
+	if r.deps.SM == nil {
+		return false
+	}
+	return r.deps.SM.InjectSteerWithID(r.deps.SessionID, messageID, text)
+}
+
+// SetPermissionMode 更新执行器本地权限模式配置（不并发写引擎共享 Config）。
+func (r *NativeRunner) SetPermissionMode(mode string) error {
+	if strings.TrimSpace(mode) == "" {
+		return fmt.Errorf("%w: empty permMode", ErrInvalidInput)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cfg.PermMode = mode
+	return nil
+}
+
+// Health 报告执行器健康信息。
+func (r *NativeRunner) Health() RunnerInfo {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	kind := r.cfg.Executor
+	if kind == "" {
+		kind = ExecutorNative
+	}
+	mode := r.cfg.RunnerMode
+	if mode == "" {
+		mode = RunnerModeInProcess
+	}
+	return RunnerInfo{
+		Kind:  kind,
+		Mode:  mode,
+		Alive: !r.disposed,
+	}
+}
+
+// Dispose 释放执行器；kill=false 时不打断在跑外部状态，kill=true 时中断当前回合。
+func (r *NativeRunner) Dispose(ctx context.Context, kill bool) error {
+	r.mu.Lock()
+	r.disposed = true
+	cancel := r.cancel
+	r.mu.Unlock()
+	if kill && cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+func nativeBuildPromptBlocks(item OutboxItem) (blocks []types.ContentBlock, text string) {
+	text = item.Text
+	for _, att := range item.Attachments {
+		switch {
+		case strings.HasPrefix(strings.ToLower(att.MimeType), "image/") || att.Type == "image":
+			if att.URL != "" {
+				mt := att.MimeType
+				if mt == "" {
+					mt = "image/png"
+				}
+				blocks = append(blocks, types.ContentBlock{
+					Type:   types.ContentBlockImage,
+					Source: &types.MediaSource{Type: "url", MediaType: mt, URL: att.URL},
+				})
+			} else if att.Path != "" || att.Name != "" {
+				text += fmt.Sprintf("\n\n[图片附件: %s %s]", att.Name, att.Path)
+			}
+		case att.Type == "text" || att.Text != "":
+			if strings.TrimSpace(att.Text) != "" {
+				label := att.Name
+				if label == "" {
+					label = "attachment"
+				}
+				text += fmt.Sprintf("\n\n[附件 %s]\n%s", label, att.Text)
+			}
+		default:
+			label := att.Name
+			if label == "" {
+				label = att.Path
+			}
+			if label == "" {
+				label = att.URL
+			}
+			if label != "" {
+				text += fmt.Sprintf("\n\n[附件引用: %s]", label)
+			}
+		}
+	}
+	return blocks, text
+}
+
+func nativeMessageToolError(msg *types.Message, toolUseID string) bool {
+	if msg == nil {
+		return false
+	}
+	for _, b := range msg.Content {
+		if b.Type == types.ContentBlockToolResult && b.IsError {
+			if toolUseID == "" || b.ToolUseID == toolUseID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func nativeTruncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	b := []byte(s)[:maxBytes]
+	for len(b) > 0 && !utf8.Valid(b) {
+		b = b[:len(b)-1]
+	}
+	return string(b) + "\n…[截断]"
+}
