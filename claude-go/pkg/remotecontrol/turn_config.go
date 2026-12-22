@@ -1,0 +1,509 @@
+package remotecontrol
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/anthropic/claude-go/pkg/sessionapi"
+	"github.com/anthropic/claude-go/pkg/types"
+)
+
+// turn_config.go — TurnController 的配置热更、Owner 绑定、Handoff 与 Spec 写入辅助。
+// 不变量：凡修改持久化状态一律先 deps.Store.Update 成功，再 deps.Bus.Publish；
+// Store.Update 闭包内只改 s（纯内存），绝不调用 Store/Bus/Broker/Host 等外部接口。
+
+func turnNormalizeConfig(cfg SessionConfig) SessionConfig {
+	if cfg.RunnerMode == "" {
+		cfg.RunnerMode = RunnerModeInProcess
+	}
+	if cfg.Executor == "" {
+		cfg.Executor = ExecutorNative
+	}
+	if cfg.PermMode == "" {
+		cfg.PermMode = "default"
+	}
+	return cfg
+}
+
+func turnValidateConfig(cfg SessionConfig) error {
+	if cfg.RunnerMode != RunnerModeInProcess && cfg.RunnerMode != RunnerModeDetached {
+		return fmt.Errorf("%w: invalid runnerMode %q", ErrInvalidInput, cfg.RunnerMode)
+	}
+	if cfg.Executor != ExecutorNative && cfg.Executor != ExecutorClaudeCLI {
+		return fmt.Errorf("%w: invalid executor %q", ErrInvalidInput, cfg.Executor)
+	}
+	if !types.ValidPermissionMode(types.PermissionMode(cfg.PermMode)) {
+		return fmt.Errorf("%w: invalid permMode %q", ErrInvalidInput, cfg.PermMode)
+	}
+	return nil
+}
+
+// turnApplyPatch 把 patch 非空字段合并到 base；返回合并结果与是否有有效变更。
+func turnApplyPatch(base SessionConfig, patch ConfigPatch) (SessionConfig, bool) {
+	out := turnNormalizeConfig(base)
+	changed := false
+	if patch.Model != nil && *patch.Model != out.Model {
+		out.Model = *patch.Model
+		changed = true
+	}
+	if patch.PermMode != nil {
+		pm := strings.TrimSpace(*patch.PermMode)
+		if pm != out.PermMode {
+			out.PermMode = pm
+			changed = true
+		}
+	}
+	if patch.RunnerMode != nil && *patch.RunnerMode != out.RunnerMode {
+		out.RunnerMode = *patch.RunnerMode
+		changed = true
+	}
+	if patch.Executor != nil && *patch.Executor != out.Executor {
+		out.Executor = *patch.Executor
+		changed = true
+	}
+	if patch.SubagentApproval != nil {
+		v := *patch.SubagentApproval
+		if out.SubagentApproval == nil {
+			// 默认值就是 true：显式 false 才算变更；true 归一成 nil 保持简洁。
+			if !v {
+				cp := v
+				out.SubagentApproval = &cp
+				changed = true
+			}
+		} else if *out.SubagentApproval != v {
+			cp := v
+			out.SubagentApproval = &cp
+			changed = true
+		}
+	}
+	if patch.AgentInterop != nil && *patch.AgentInterop != out.AgentInterop {
+		out.AgentInterop = *patch.AgentInterop
+		changed = true
+	}
+	if patch.ClearAllowRules {
+		changed = true
+	}
+	return out, changed
+}
+
+func turnValidatePatch(patch ConfigPatch) error {
+	if patch.RunnerMode != nil {
+		rm := *patch.RunnerMode
+		if rm != RunnerModeInProcess && rm != RunnerModeDetached {
+			return fmt.Errorf("%w: invalid runnerMode %q", ErrInvalidInput, rm)
+		}
+	}
+	if patch.Executor != nil {
+		ex := *patch.Executor
+		if ex != ExecutorNative && ex != ExecutorClaudeCLI {
+			return fmt.Errorf("%w: invalid executor %q", ErrInvalidInput, ex)
+		}
+	}
+	if patch.PermMode != nil {
+		pm := *patch.PermMode
+		if len(pm) == 0 || len(pm) > 64 || strings.TrimSpace(pm) != pm || !types.ValidPermissionMode(types.PermissionMode(pm)) {
+			return fmt.Errorf("%w: invalid permMode %q", ErrInvalidInput, pm)
+		}
+	}
+	return nil
+}
+
+func (t *TurnController) UpdateConfig(ctx context.Context, patch ConfigPatch) (*ConfigResult, error) {
+	if err := turnValidatePatch(patch); err != nil {
+		return nil, err
+	}
+	if t.isDisposed() {
+		return nil, fmt.Errorf("%w: turn controller disposed", ErrConflict)
+	}
+
+	curState := t.Snapshot()
+	curCfg := turnNormalizeConfig(curState.Config)
+	base := curCfg
+	if curState.PendingConfig != nil {
+		base = turnNormalizeConfig(*curState.PendingConfig)
+	}
+	_, changed := turnApplyPatch(base, patch)
+
+	busyNow := t.isTurnRunning()
+	modeOrExecChange := (patch.RunnerMode != nil && *patch.RunnerMode != curCfg.RunnerMode) ||
+		(patch.Executor != nil && *patch.Executor != curCfg.Executor)
+
+	if busyNow && modeOrExecChange {
+		return nil, fmt.Errorf("%w: runnerMode/executor can only be changed while idle", ErrConflict)
+	}
+
+	var persisted *PersistedState
+	appliedNow := false
+	var uerr error
+
+	persisted, uerr = t.deps.Store.Update(func(s *PersistedState) {
+		s.Config = turnNormalizeConfig(s.Config)
+		isBusyNow := busyNow
+		modeOrExec := (patch.RunnerMode != nil && *patch.RunnerMode != s.Config.RunnerMode) ||
+			(patch.Executor != nil && *patch.Executor != s.Config.Executor)
+		if isBusyNow && modeOrExec {
+			uerr = fmt.Errorf("%w: runnerMode/executor can only be changed while idle", ErrConflict)
+			return
+		}
+		if isBusyNow {
+			b := s.Config
+			if s.PendingConfig != nil {
+				b = turnNormalizeConfig(*s.PendingConfig)
+			}
+			next, _ := turnApplyPatch(b, patch)
+			s.PendingConfig = &next
+			if patch.ClearAllowRules {
+				s.AllowRules = []AllowRule{}
+			}
+			return
+		}
+		// 空闲：立即应用（同时清掉残留的 PendingConfig）。
+		next, _ := turnApplyPatch(s.Config, patch)
+		s.Config = next
+		s.PendingConfig = nil
+		if patch.ClearAllowRules {
+			s.AllowRules = []AllowRule{}
+		}
+		appliedNow = true
+	})
+	if uerr != nil {
+		return nil, uerr
+	}
+	if persisted == nil {
+		persisted = t.Snapshot()
+	}
+
+	if patch.ClearAllowRules {
+		t.syncAllowRules()
+	}
+
+	if !appliedNow {
+		return &ConfigResult{
+			Applied: false,
+			Pending: true,
+			Config:  turnNormalizeConfig(*persisted.PendingConfig),
+		}, nil
+	}
+
+	t.applyRuntimeConfig(ctx, persisted.Config, modeOrExecChange)
+	if changed || patch.ClearAllowRules {
+		t.publish(MsgConfigApplied, map[string]any{
+			"config":     persisted.Config,
+			"permMode":   persisted.Config.PermMode,
+			"model":      persisted.Config.Model,
+			"runnerMode": persisted.Config.RunnerMode,
+			"executor":   persisted.Config.Executor,
+		})
+	}
+	return &ConfigResult{Applied: true, Pending: false, Config: persisted.Config}, nil
+}
+
+// applyRuntimeConfig 将已持久化的配置应用到运行期执行器与 Broker。
+func (t *TurnController) applyRuntimeConfig(ctx context.Context, cfg SessionConfig, rebuildRunner bool) {
+	cfg = turnNormalizeConfig(cfg)
+	if rebuildRunner {
+		t.runnerMu.Lock()
+		old := t.runner
+		t.runner = nil
+		t.runnerStarted = false
+		t.runnerMu.Unlock()
+		if old != nil {
+			_ = old.Dispose(ctx, false)
+		}
+		if _, err := t.ensureRunner(ctx); err != nil {
+			t.logf("remotecontrol: rebuild runner after config change failed: %v", err)
+		}
+	}
+	t.mu.Lock()
+	r := t.runner
+	t.mu.Unlock()
+	if r != nil {
+		_ = r.SetPermissionMode(cfg.PermMode)
+	}
+	t.syncAllowRules()
+}
+
+func (t *TurnController) DismissInterrupt(ctx context.Context) error {
+	var clearedTurnID string
+	_, err := t.deps.Store.Update(func(s *PersistedState) {
+		if s.Interrupted != nil {
+			clearedTurnID = s.Interrupted.TurnID
+			s.Interrupted = nil
+		}
+		if s.Phase == PhaseInterrupted {
+			s.Phase = PhaseIdle
+		}
+	})
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	t.pumpReady = true
+	t.mu.Unlock()
+	t.publish(MsgInterruptDismissed, map[string]any{
+		"turnId": clearedTurnID,
+	})
+	t.wakePump()
+	return nil
+}
+
+func (t *TurnController) Resume(ctx context.Context, instruction string) (*PostMessageResult, error) {
+	if t.isDisposed() {
+		return nil, fmt.Errorf("%w: turn controller disposed", ErrConflict)
+	}
+	var prevTurnID string
+	_, err := t.deps.Store.Update(func(s *PersistedState) {
+		if s.Interrupted != nil {
+			prevTurnID = s.Interrupted.TurnID
+			s.Interrupted = nil
+		}
+		if s.Phase == PhaseInterrupted {
+			s.Phase = PhaseIdle
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	t.pumpReady = true
+	t.mu.Unlock()
+	t.syncAllowRules()
+	msg := strings.TrimSpace(instruction)
+	if msg == "" {
+		msg = "继续"
+	}
+	t.publish(MsgResumed, map[string]any{
+		"turnId": prevTurnID,
+	})
+	t.wakePump()
+	return t.PostMessage(ctx, msg, "", nil, nil)
+}
+
+func (t *TurnController) Handoff(ctx context.Context, to string, drainOutbox bool) ([]OutboxItem, bool, error) {
+	t.handoffMu.Lock()
+	defer t.handoffMu.Unlock()
+
+	if to == "" {
+		to = TrackLocal
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 与 :w: worker 互斥（A9）：存在非终态 worker 时拒绝跨轨道切换，提示先整合/取消。
+	if t.activeWorkersCount() > 0 {
+		return nil, false, ErrWorkersActive
+	}
+
+	t.mu.Lock()
+	t.handingOff = true
+	cancel := t.turnCancel
+	r := t.runner
+	t.mu.Unlock()
+
+	// 1. 停当前回合与执行器（不标 interrupted；kill=false 不杀 detached 外部进程）。
+	if cancel != nil {
+		cancel()
+	}
+	if r != nil {
+		_ = r.Dispose(ctx, false)
+	}
+	if t.deps.Broker != nil {
+		t.deps.Broker.CancelAll("handoff", false)
+	}
+
+	// 2. 原子移出 outbox、改 ownerTrack（绝不写 Interrupted，已开始回合不重放）。
+	var moved []OutboxItem
+	stopped := cancel != nil || r != nil
+	_, err := t.deps.Store.Update(func(s *PersistedState) {
+		moved = make([]OutboxItem, 0, len(s.Outbox))
+		for _, it := range s.Outbox {
+			// 仅移交尚未开始的消息；已开跑的回合不因 handoff 在目标侧重放。
+			if it.Status == "queued" {
+				moved = append(moved, it)
+			}
+		}
+		s.Outbox = []OutboxItem{}
+		s.OwnerTrack = to
+		s.Busy = false
+		s.Turn = nil
+		s.StreamingText = ""
+		if s.Phase != PhaseInterrupted {
+			s.Phase = PhaseIdle
+		}
+		_ = drainOutbox
+	})
+	if err != nil {
+		return nil, false, err
+	}
+
+	// handoff 后本侧不再拥有 claude-go 轨道，释放 worker 外部互斥钩子引用。
+	t.releaseWorkerGuard()
+
+	return moved, stopped, nil
+}
+
+func (t *TurnController) BindOwner(ownerApp, ownerKey string) (*PersistedState, error) {
+	if ownerKey == "" {
+		// admin 只读校验：不绑定。
+		return t.Snapshot(), nil
+	}
+	mismatch := false
+	_, err := t.deps.Store.Update(func(s *PersistedState) {
+		if s.OwnerKey != "" && s.OwnerKey != ownerKey {
+			mismatch = true
+			return
+		}
+		s.OwnerKey = ownerKey
+		if ownerApp != "" {
+			s.OwnerApp = ownerApp
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if mismatch {
+		return nil, ErrNotFound
+	}
+	t.writeSpecOwner(ownerApp, ownerKey)
+	return t.Snapshot(), nil
+}
+
+// ensureSpecForConfig 幂等确保会话 Spec 存在（只在 Spec 不存在时创建）。
+// 绝不在这里调用 Host.Ensure：Ensure 会卸载正在服务的内存会话。
+func (t *TurnController) ensureSpecForConfig(cfg SessionConfig) {
+	host := t.sessionHost()
+	if host == nil {
+		return
+	}
+	sp := turnBuildSpec(t.sessionID, cfg, "", "")
+	_, err := host.Get(t.sessionID)
+	if err == nil {
+		// Spec 已存在（或内存会话返回空壳身份）：直接复用，不覆盖、不卸载。
+		return
+	}
+	if !errors.Is(err, sessionapi.ErrNotFound) {
+		t.logf("remotecontrol: host.Get(%s) failed: %v", t.sessionID, err)
+	}
+	if err := turnCreateSpecIfAbsent(host, sp); err != nil {
+		t.logf("remotecontrol: create Spec for %s failed: %v", t.sessionID, err)
+	}
+}
+
+func (t *TurnController) writeSpecOwner(ownerApp, ownerKey string) {
+	host := t.sessionHost()
+	if host == nil || ownerKey == "" {
+		return
+	}
+	cfg := t.Snapshot().Config
+	existing, err := host.Get(t.sessionID)
+	if err != nil {
+		if errors.Is(err, sessionapi.ErrNotFound) {
+			sp := turnBuildSpec(t.sessionID, cfg, ownerApp, ownerKey)
+			if cerr := turnCreateSpecIfAbsent(host, sp); cerr != nil {
+				t.logf("remotecontrol: create owned Spec for %s failed: %v", t.sessionID, cerr)
+			}
+		}
+		return
+	}
+	// 已存在 Spec：只有空闲且内存中没有已加载会话时才允许 Ensure 补写 OwnerID/App，
+	// 避免 Host.Ensure 卸载活跃会话。
+	if existing.OwnerID != "" && existing.OwnerID != ownerKey {
+		return
+	}
+	if existing.OwnerID == ownerKey && (existing.App != "" || ownerApp == "") {
+		return
+	}
+	if host.Busy(t.sessionID) || (t.deps.SM != nil && t.deps.SM.Get(t.sessionID) != nil) {
+		return
+	}
+	next := existing
+	next.OwnerID = ownerKey
+	if next.App == "" && ownerApp != "" {
+		next.App = ownerApp
+	}
+	if err := host.Ensure(next); err != nil {
+		t.logf("remotecontrol: update Spec owner for %s failed: %v", t.sessionID, err)
+	}
+}
+
+func turnBuildSpec(sid string, cfg SessionConfig, ownerApp, ownerKey string) sessionapi.Spec {
+	cfg = turnNormalizeConfig(cfg)
+	sp := sessionapi.Spec{
+		ID:         sid,
+		Name:       sid,
+		ModelAlias: cfg.Model,
+		Cwd:        cfg.Cwd,
+		// RC 会话面向编码/代理任务：钉死 coding 工具档位，避免纯英文或短消息被
+		// inferFeishuToolProfile 分到无 Bash 的 chat 档（见 Spec.ToolProfile 注释）。
+		ToolProfile: "coding",
+		OwnerID:     ownerKey,
+		App:         ownerApp,
+	}
+	return sp
+}
+
+func turnCreateSpecIfAbsent(host sessionapi.Host, sp sessionapi.Spec) error {
+	hash := sessionapi.SpecHash(sp)
+	var err error
+	if cr, ok := host.(sessionapi.CreateIfAbsentResultHost); ok {
+		_, err = cr.CreateIfAbsentWithResult(sp, hash)
+	} else {
+		err = host.CreateIfAbsent(sp, hash)
+	}
+	if errors.Is(err, sessionapi.ErrTemplateMismatch) {
+		// 已有不同配置 Spec 时 CAS 拒绝覆盖是预期保护：复用现有 Spec，不当成失败。
+		return nil
+	}
+	return err
+}
+
+func (t *TurnController) sessionHost() sessionapi.Host {
+	if t.deps.Host != nil {
+		return t.deps.Host
+	}
+	if t.deps.SM != nil {
+		return t.deps.SM.SessionHost()
+	}
+	return nil
+}
+
+func (t *TurnController) syncAllowRules() {
+	if t.deps.Broker == nil {
+		return
+	}
+	st, err := t.deps.Store.Load()
+	if err != nil || st == nil {
+		return
+	}
+	t.deps.Broker.SyncAllowRules(st.AllowRules)
+}
+
+func turnMergeAllowRules(existing []AllowRule, add []AllowRule, now time.Time) []AllowRule {
+	out := append([]AllowRule(nil), existing...)
+	for _, rule := range add {
+		if strings.TrimSpace(rule.ToolName) == "" {
+			continue
+		}
+		dup := false
+		for _, cur := range out {
+			if cur.ToolName == rule.ToolName && cur.Pattern == rule.Pattern && cur.Prefix == rule.Prefix {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		if rule.CreatedAt.IsZero() {
+			rule.CreatedAt = now
+		}
+		out = append(out, rule)
+	}
+	if out == nil {
+		out = []AllowRule{}
+	}
+	return out
+}
