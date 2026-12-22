@@ -242,26 +242,25 @@ func (b *SessionBus) Seq() uint64 {
 	return b.seq
 }
 
-// Subscribe 在同一把 b.mu 内完成回放快照计算与 live 监听者注册，pump goroutine 负责先回放后直播。
+// Subscribe 在同一把 b.mu 内完成回放计算、回放入队与 live 注册（单 channel 直挂监听表，
+// 无中间 pump goroutine 与二级缓冲，避免消费端正常排空时因调度抖动把中转队列塞满而误驱逐）。
+// 锁内回放帧已全部写入 out，解锁后 Publish 在同一临界区追加 live 帧，严格排在回放之后。
 func (b *SessionBus) Subscribe(after *uint64, bufSize int) (<-chan Frame, func()) {
 	if bufSize <= 0 {
 		bufSize = ListenerQueueCap
 	}
-	live := make(chan Frame, bufSize)
-	out := make(chan Frame, bufSize)
 
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.closed {
-		b.mu.Unlock()
+		out := make(chan Frame)
 		close(out)
 		return out, func() {}
 	}
 	lastSeq := b.seq
-	var cursor uint64
 	var replayFrames []Frame
 	if after != nil {
 		afterVal := *after
-		cursor = afterVal
 		ringSnap := make([]Frame, len(b.ring))
 		copy(ringSnap, b.ring)
 		tail, _, err := b.store.ReadNDJSONTail(b.opts.MaxDiskTailBytes)
@@ -270,18 +269,18 @@ func (b *SessionBus) Subscribe(after *uint64, bufSize int) (<-chan Frame, func()
 		}
 		plan := planReplay(ringSnap, tail, &afterVal, b.opts.Now(), b.opts.MaxAge, lastSeq)
 		replayFrames = plan.frames
-	} else {
-		cursor = lastSeq
+	}
+
+	out := make(chan Frame, len(replayFrames)+bufSize)
+	for _, f := range replayFrames {
+		out <- f
 	}
 
 	id := b.nextListenerID
 	b.nextListenerID++
-	b.listeners[id] = live
-	b.mu.Unlock()
+	b.listeners[id] = out
 
-	stopCh := make(chan struct{})
-	var cancelOnce sync.Once
-	detach := func() {
+	cancel := func() {
 		b.mu.Lock()
 		if ch, ok := b.listeners[id]; ok {
 			delete(b.listeners, id)
@@ -289,76 +288,10 @@ func (b *SessionBus) Subscribe(after *uint64, bufSize int) (<-chan Frame, func()
 		}
 		b.mu.Unlock()
 	}
-	cancel := func() {
-		cancelOnce.Do(func() {
-			close(stopCh)
-			detach()
-		})
-	}
-
-	go func() {
-		defer close(out)
-		defer cancel()
-
-		send := func(f Frame) bool {
-			select {
-			case <-stopCh:
-				return false
-			default:
-			}
-			select {
-			case out <- f:
-				return true
-			case <-stopCh:
-				return false
-			}
-		}
-
-		for _, f := range replayFrames {
-			if !f.IsSynthetic() {
-				if f.Seq <= cursor {
-					continue
-				}
-				if !send(f) {
-					return
-				}
-				cursor = f.Seq
-			} else {
-				if !send(f) {
-					return
-				}
-			}
-		}
-
-		for {
-			select {
-			case <-stopCh:
-				return
-			case f, ok := <-live:
-				if !ok {
-					return
-				}
-				if !f.IsSynthetic() {
-					if f.Seq <= cursor {
-						continue
-					}
-					if !send(f) {
-						return
-					}
-					cursor = f.Seq
-				} else {
-					if !send(f) {
-						return
-					}
-				}
-			}
-		}
-	}()
-
 	return out, cancel
 }
 
-// Close 关闭所有 live 队列（pump 随后关闭各自对外 channel），并最后对齐一次 state.Seq。
+// Close 关闭所有订阅 channel，并最后对齐一次 state.Seq。
 func (b *SessionBus) Close() error {
 	b.mu.Lock()
 	if b.closed {
