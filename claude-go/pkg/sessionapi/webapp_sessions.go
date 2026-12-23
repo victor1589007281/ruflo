@@ -132,6 +132,7 @@ func (c *WebappSessionClient) doJSON(ctx context.Context, method, path string, b
 
 // CreateSession 创建真实 webapp 会话并提交首条任务指令。
 func (c *WebappSessionClient) CreateSession(ctx context.Context, in CreateWebappSessionInput) (*CreateWebappSessionResult, error) {
+	in.Cwd = MapCwdForWebapp(in.Cwd)
 	var out CreateWebappSessionResult
 	if err := c.doJSON(ctx, http.MethodPost, "/internal/webapp-sessions", in, &out, 60*time.Second); err != nil {
 		return nil, err

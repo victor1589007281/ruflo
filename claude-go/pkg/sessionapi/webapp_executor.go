@@ -207,7 +207,7 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 		"bindingKey": spec.ID,
 		"template":   template,
 		"ownerId":    spec.OwnerID,
-		"cwd":        spec.Cwd,
+		"cwd":        MapCwdForWebapp(spec.Cwd),
 		"changeKey":  spec.ChangeKey,
 	}
 	if m := strings.TrimSpace(spec.ModelAlias); m != "" {
