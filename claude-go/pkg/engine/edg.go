@@ -23,6 +23,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/edg"
 	"github.com/anthropic/claude-go/pkg/engine/internal_hook"
 	"github.com/anthropic/claude-go/pkg/logging"
+	"github.com/anthropic/claude-go/pkg/permissions"
 	"github.com/anthropic/claude-go/pkg/tool"
 	"github.com/anthropic/claude-go/pkg/tool/builtin"
 	"github.com/anthropic/claude-go/pkg/trace"
@@ -921,6 +922,12 @@ func (e *QueryEngine) edgCert(ctx context.Context, st *edg.RunState, n *edg.Node
 // newToolContext 是原生工具回合与 EDG 快速链的唯一 ToolContext 来源。新增
 // 字段只在这里接一次，避免两条路径再次出现"原生有确认/截断，EDG 没有"的漂移。
 func (e *QueryEngine) newToolContext(ctx context.Context, messages []types.Message, currentModel string, ov RunOverrides, perm types.PermissionMode) *tool.ToolContext {
+	if ctxOv, ok := RunOverridesFromContext(ctx); ok && ctxOv.PermModeOverride != nil && ov.PermModeOverride == nil {
+		ov.PermModeOverride = ctxOv.PermModeOverride
+	}
+	if ov.PermModeOverride != nil {
+		perm = *ov.PermModeOverride
+	}
 	tctx := &tool.ToolContext{
 		Cwd: e.Config.Cwd, PermissionMode: perm, MainLoopModel: currentModel,
 		ExecutionModel: e.Config.ExecutionModel, IsNonInteractive: e.Config.IsNonInteractive,
@@ -930,11 +937,32 @@ func (e *QueryEngine) newToolContext(ctx context.Context, messages []types.Messa
 		SessionID:             e.sessionFrom(ctx), OwnerID: e.ownerFrom(ctx), PlanFileDir: e.Config.PlanFileDir,
 		Team: e.Config.Team, Role: e.Config.Role, Confirmed: ov.Confirmation, Idempotency: ov.Idempotency,
 	}
+	applyInteractor(tctx, ov)
+	// 若 ctx 上带有本 run 的 RunOverrides（例如 RunIsolated 子代理派生 ctx），以 ctx 为准，
+	// 保证剥离/装饰后的 Interactor 与运行上下文严格一致。
+	if ctxOv, ok := RunOverridesFromContext(ctx); ok {
+		applyInteractor(tctx, ctxOv)
+	}
 	// 不把 typed nil 装进接口，否则 RunToolUse 会直接空调用。
 	if e.PermChecker != nil {
-		tctx.GlobalPerm = e.PermChecker
+		if ov.PermModeOverride != nil {
+			tctx.GlobalPerm = e.PermChecker.CloneWithMode(*ov.PermModeOverride)
+		} else {
+			tctx.GlobalPerm = e.PermChecker
+		}
 	}
 	return tctx
+}
+
+// runGlobalPerm 按本 run 的 PermModeOverride 返回权限检查器（不改动共享 Checker.Mode）。
+func runGlobalPerm(pc *permissions.Checker, perm types.PermissionMode, ov RunOverrides) tool.GlobalPermissionChecker {
+	if pc == nil {
+		return nil
+	}
+	if ov.PermModeOverride != nil {
+		return pc.CloneWithMode(perm)
+	}
+	return pc
 }
 
 // edgPermissionMode 与原生回合共用动态 Plan Mode 判据，包括无 ExitPlanMode
@@ -969,9 +997,15 @@ func emitToolDoneEvents(streamCh chan<- types.StreamEvent, toolUseBlocks []types
 			if len(summary) > 200 {
 				summary = summary[:200] + "..."
 			}
+			// 携带该 tool_result 块所在的单块 Message：native/native_detached 等消费方通过
+			// ev.Message 判定 isError（此前仅填摘要字段导致 tool_done.isError 恒为 false）。
+			// 消费方均按 ToolUseID 配对读取，不会把 ToolDone 的 Message 重复追加进 transcript。
+			msg := result
+			msg.Content = []types.ContentBlock{cb}
 			streamCh <- types.StreamEvent{Kind: types.StreamEventToolDone,
 				ToolName: toolNameForUseID(toolUseBlocks, cb.ToolUseID), ToolUseID: cb.ToolUseID,
 				ToolResult: summary, ToolResultFull: cb.Content, ToolResultBytes: len(cb.Content),
+				Message:   &msg,
 				ToolTrust: cb.Trust, ToolSource: cb.SourceURI}
 		}
 	}

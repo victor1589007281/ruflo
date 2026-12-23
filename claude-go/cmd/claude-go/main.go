@@ -69,6 +69,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/feishu"
 	"github.com/anthropic/claude-go/pkg/hooks"
 	"github.com/anthropic/claude-go/pkg/hotreload"
+	"github.com/anthropic/claude-go/pkg/httpauth"
 	"github.com/anthropic/claude-go/pkg/llmgw"
 	"github.com/anthropic/claude-go/pkg/mcp"
 	"github.com/anthropic/claude-go/pkg/media"
@@ -77,6 +78,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/metrics"
 	"github.com/anthropic/claude-go/pkg/permissions"
 	"github.com/anthropic/claude-go/pkg/prompt"
+	"github.com/anthropic/claude-go/pkg/remotecontrol"
 	"github.com/anthropic/claude-go/pkg/sandbox"
 	"github.com/anthropic/claude-go/pkg/search"
 	"github.com/anthropic/claude-go/pkg/session"
@@ -268,7 +270,7 @@ func main() {
 			}
 
 			path := cmd.CommandPath()
-			if strings.Contains(path, " dashboard") || strings.Contains(path, " feishu") {
+			if strings.Contains(path, " dashboard") || strings.Contains(path, " feishu") || strings.Contains(path, " rc-mcp-server") || strings.Contains(path, " rc-supervisor") {
 				return
 			}
 			cwd, _ := os.Getwd()
@@ -385,8 +387,9 @@ func main() {
 	rootCmd.AddCommand(teamCmd())
 	rootCmd.AddCommand(helpCmd())
 	rootCmd.AddCommand(codeintelMCPServerCmd())
-	rootCmd.AddCommand(platformMCPServerCmd()) // L5 platform-mcp-server (design/02 §3.5)
-	rootCmd.AddCommand(searchMCPServerCmd())   // search/market 数据面 MCP
+	rootCmd.AddCommand(platformMCPServerCmd())              // L5 platform-mcp-server (design/02 §3.5)
+	rootCmd.AddCommand(rcMCPServerCmd(), rcSupervisorCmd()) // Remote Control MCP bridge & detached supervisor
+	rootCmd.AddCommand(searchMCPServerCmd())                // search/market 数据面 MCP
 	rootCmd.AddCommand(wechatCmd())
 	rootCmd.AddCommand(swarmCmd())
 	rootCmd.AddCommand(harnessSmokeCmd()) // harness 契约层真上游冒烟 (deploy/harness-smoke-k8s.sh)
@@ -2234,6 +2237,24 @@ JSON 配置文件示例:
 							config.Wiki.APIPort, stateDir)
 					})
 			}
+			// Remote Control (WP5/WP7/WP9): 显式 opt-in —— 仅当 JSON 含 remoteControl 段且未禁用时启用。
+			// 未配置 remoteControl 段的部署 (如历史 control 面) 行为完全不变。
+			var rcManager *remotecontrol.Manager
+			rcEnabled := jsonCfg != nil && jsonCfg.RemoteControl != nil && (jsonCfg.RemoteControl.Enabled == nil || *jsonCfg.RemoteControl.Enabled)
+			if rcEnabled && jsonCfg.RemoteControl.OfficialEnvelopeEnabled {
+				officialApps := make([]httpauth.AppEntry, 0, len(config.Wiki.APIApps))
+				for _, a := range config.Wiki.APIApps {
+					officialApps = append(officialApps, httpauth.AppEntry{App: a.App, Token: a.Token})
+				}
+				config.Wiki.APIExtensions = append(config.Wiki.APIExtensions, func(mux *http.ServeMux) {
+					h := httpauth.Middleware(httpauth.Config{
+						Secret:          config.Wiki.APISecret,
+						Apps:            officialApps,
+						ProtectPrefixes: []string{"/"},
+					})(remotecontrol.NewOfficialEnvelopeHandler())
+					mux.Handle("/v1/code/sessions/", h)
+				})
+			}
 			bot, err := feishu.NewBot(config)
 			if err != nil {
 				return fmt.Errorf("创建飞书机器人失败: %w", err)
@@ -2246,6 +2267,72 @@ JSON 配置文件示例:
 			// 段缺失或 enabled=false → 不装配, 端点 404 (显式 opt-in)。
 			if sm := bot.Sessions(); sm != nil {
 				feishu.AssembleWorkerRouter(sm, jsonCfg.Slots, jsonCfg.SSEWorkers)
+			}
+
+			if rcEnabled && jsonCfg != nil && jsonCfg.RemoteControl != nil {
+				rcSection := *jsonCfg.RemoteControl
+				entries := make([]httpauth.AppEntry, 0, len(config.Wiki.APIApps))
+				for _, a := range config.Wiki.APIApps {
+					entries = append(entries, httpauth.AppEntry{App: a.App, Token: a.Token})
+				}
+				binPath := ""
+				if exe, exeErr := os.Executable(); exeErr == nil {
+					if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+						binPath = resolved
+					} else {
+						binPath = exe
+					}
+				}
+				rcStateDir := rcSection.StateDir
+				if rcStateDir == "" {
+					rcStateDir = filepath.Join(basedir.ResolveDefault(config.StateDir, config.Cwd), "remote-control")
+				}
+				hostName, _ := os.Hostname()
+				rcMgr, rcErr := remotecontrol.NewManager(remotecontrol.ManagerDeps{
+					StateDir: rcStateDir,
+					Secret:   config.Wiki.APISecret,
+					Apps:     entries,
+					SM:       func() *feishu.SessionManager { return bot.Sessions() },
+					Host: func() sessionapi.Host {
+						if botRef == nil || botRef.Sessions() == nil {
+							return nil
+						}
+						return botRef.Sessions().SessionHost()
+					},
+					Config:     rcSection,
+					InstanceID: fmt.Sprintf("%s-%d", hostName, os.Getpid()),
+					BinaryPath: binPath,
+					Now:        time.Now,
+					Logf:       log.Printf,
+				})
+				if rcErr != nil {
+					return fmt.Errorf("初始化 Remote Control Manager 失败: %w", rcErr)
+				}
+				rcManager = rcMgr
+				if sm := bot.Sessions(); sm != nil {
+					sm.SetRCHost(rcManager)
+				}
+				remotecontrol.SetOfficialStreamSource(func(sid string) (remotecontrol.Bus, remotecontrol.Store, bool) {
+					if rcManager == nil {
+						return nil, nil, false
+					}
+					return rcManager.SessionBusStore(sid)
+				})
+				restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 60*time.Second)
+				rcManager.RestoreAll(restoreCtx)
+				restoreCancel()
+				feishu.SetSessionRCToolsHook(func(sm *feishu.SessionManager, chatID string, reg *tool.Registry) {
+					if err := remotecontrol.RegisterRCTools(reg, remotecontrol.RCToolsOptions{
+						BaseURL:               fmt.Sprintf("http://127.0.0.1:%d", config.Wiki.APIPort),
+						TokenFunc:             func() string { return config.Wiki.APISecret },
+						DefaultTimeoutSeconds: 300,
+						Now:                   time.Now,
+					}); err != nil {
+						log.Printf("[RemoteControl] register rc_session_* tools failed: %v", err)
+					}
+				})
+				remotecontrol.RegisterRCDirectory(func() []string { return rcManager.SessionIDs() })
+				fmt.Printf("[RemoteControl] 已挂载 /api/sessions/{id}/rc/* (stateDir=%s, bridge=%s, officialEnvelope=%v)\n", rcStateDir, rcManager.BridgeURL(), rcSection.OfficialEnvelopeEnabled)
 			}
 
 			// 真实 webapp Claude 会话节点接线：SessionBinding.Backend=webapp-claude 的
@@ -2327,6 +2414,11 @@ JSON 配置文件示例:
 			go func() {
 				sig := <-sigCh
 				fmt.Printf("\n[飞书Bot] 收到信号 %v，正在关闭...\n", sig)
+				if rcManager != nil {
+					shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					rcManager.Shutdown(shutCtx)
+					shutCancel()
+				}
 				bot.Shutdown()
 				cancel()
 			}()
@@ -5496,7 +5588,7 @@ func runAsAgent(cmd *cobra.Command, eng *engine.QueryEngine, userPrompt string, 
 		spec.Name, spec.Source, spec.Model, effectiveTurns, spec.ToolProfile)
 	checkerMode := eng.Config.PermissionMode
 	if eng.PermChecker != nil {
-		checkerMode = eng.PermChecker.Mode
+		checkerMode = eng.PermChecker.ModeValue()
 	}
 	log.Printf("[agent] 实际权限档: config=%s checker=%s", eng.Config.PermissionMode, checkerMode)
 	// 印的是**实际发给模型的**工具数, 不是注册表里的工具总数。
@@ -5654,7 +5746,7 @@ func applyAgentToolFace(eng *engine.QueryEngine, spec *agentRunSpec) error {
 		mode := types.PermissionMode(spec.PermissionMode)
 		eng.Config.PermissionMode = mode
 		if eng.PermChecker != nil {
-			eng.PermChecker.Mode = mode
+			eng.PermChecker.SetMode(mode)
 		}
 	}
 

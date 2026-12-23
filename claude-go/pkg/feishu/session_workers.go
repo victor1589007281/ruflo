@@ -277,6 +277,9 @@ func (sm *SessionManager) workerRouterOrErr() (*sessionworker.Router, error) {
 
 // SubmitWorkerMessage POST /api/sessions/{id}/workers/messages。
 func (sm *SessionManager) SubmitWorkerMessage(r *http.Request, sessionID string, msg sessionapi.WorkerIncoming) (*sessionapi.WorkerSubmission, error) {
+	if err := sm.workerExternalGuardErr(sessionID); err != nil {
+		return nil, err
+	}
 	router, err := sm.workerRouterOrErr()
 	if err != nil {
 		return nil, err
@@ -497,15 +500,15 @@ func (sm *SessionManager) WorktreesSnapshot() any {
 	out := make([]map[string]any, 0, len(list))
 	for _, info := range list {
 		out = append(out, map[string]any{
-			"repo":        info.Repo,
-			"sessionId":   info.SessionID,
-			"workerId":    info.WorkerID,
-			"name":        info.Name,
-			"path":        info.Path,
-			"branch":      info.Branch,
-			"state":       info.State,
-			"checkpoint":  info.Checkpoint,
-			"createdAt":   info.CreatedAt,
+			"repo":         info.Repo,
+			"sessionId":    info.SessionID,
+			"workerId":     info.WorkerID,
+			"name":         info.Name,
+			"path":         info.Path,
+			"branch":       info.Branch,
+			"state":        info.State,
+			"checkpoint":   info.Checkpoint,
+			"createdAt":    info.CreatedAt,
 			"integratedAt": info.IntegratedAt,
 		})
 	}

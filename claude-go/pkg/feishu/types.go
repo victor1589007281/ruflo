@@ -147,6 +147,9 @@ type BotConfig struct {
 	// Wiki LLM Wiki 知识库配置
 	Wiki WikiConfig
 
+	// RemoteControl 会话级 Remote Control 控制面配置段（JSON "remoteControl"）。
+	RemoteControl *RemoteControlSection
+
 	// Browser 浏览器自动化配置 (CDP)
 	Browser BrowserConfig
 
@@ -476,6 +479,28 @@ type JSONConfig struct {
 	// SSEWorkers 会话级多 worker 的路由/收件箱/worktree/流 开关与分类器护栏
 	// (bunny 方案 §7.2)。未配置 = 整套多 worker 不装配 (端点 404)。
 	SSEWorkers *SSEWorkersSection `json:"sseWorkers,omitempty"`
+
+	// RemoteControl 会话级 Remote Control 控制面配置段。
+	RemoteControl *RemoteControlSection `json:"remoteControl,omitempty"`
+}
+
+// RemoteControlSection Remote Control 控制面配置（全部可选，缺省走安全默认）。
+type RemoteControlSection struct {
+	// Enabled 默认 true（除非显式 false）。鉴权仍由 httpauth + RC 三重归属校验强制。
+	Enabled *bool `json:"enabled,omitempty"`
+	// StateDir RC 状态目录；空 = <stateDir>/remote-control（0700，本地盘）。
+	StateDir string `json:"stateDir,omitempty"`
+	// PermTimeoutMs 审批/提问超时（从首次 createdAt 起算），默认 900000（15min）。
+	PermTimeoutMs int `json:"permTimeoutMs,omitempty"`
+	// OfficialEnvelopeEnabled 是否挂载官方 RC SSE 信封端点（默认 false）。
+	OfficialEnvelopeEnabled bool `json:"officialEnvelopeEnabled,omitempty"`
+	// AdminTokenEnv fail-open（wiki.apiSecret 为空）时兜底管理员 token 的环境变量名，
+	// 默认 "CLAUDE_GO_RC_ADMIN_TOKEN"。
+	AdminTokenEnv string `json:"adminTokenEnv,omitempty"`
+	// BridgePort 内部回环桥监听端口；0 = 127.0.0.1:0 随机空闲端口。
+	BridgePort int `json:"bridgePort,omitempty"`
+	// MaxSSEPerSession 单会话同时 SSE 连接上限，默认 8。
+	MaxSSEPerSession int `json:"maxSSEPerSession,omitempty"`
 }
 
 // SlotsSection 全局并发槽位配置 (GET/PATCH /api/slots 可读回, PATCH 在线生效)。
@@ -1242,6 +1267,11 @@ func (jc *JSONConfig) ApplyToBot(bc *BotConfig) {
 		if jc.Wiki.APIHost != "" {
 			bc.Wiki.APIHost = jc.Wiki.APIHost
 		}
+	}
+
+	if jc.RemoteControl != nil {
+		cp := *jc.RemoteControl
+		bc.RemoteControl = &cp
 	}
 
 	if jc.Browser != nil {

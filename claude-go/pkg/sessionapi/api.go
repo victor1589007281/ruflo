@@ -797,6 +797,16 @@ func (s *Server) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, s.runView(h, run))
 
+	case "rc":
+		// Remote Control 会话级控制面（可选 Host 能力，见 rc_host.go）。
+		// 不新注册 ServeMux pattern，完全复用 /api/sessions/ 前缀分发。
+		if rc, ok := h.(RCHost); ok && rc != nil {
+			rc.HandleRC(w, r, id, sub[1:])
+			return
+		}
+		writeErr(w, http.StatusNotFound, "RC 未启用")
+		return
+
 	default:
 		writeErr(w, http.StatusNotFound, "未知子路径: "+sub[0])
 	}

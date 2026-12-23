@@ -343,6 +343,24 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 	// 就会出现"主循环收窄了、隔离 run 没有"的双口径 —— 而隔离 run 恰恰是子代理
 	// 执行面, 越权风险更高。
 	ov, _ := RunOverridesFromContext(ctx)
+	// 子代理继承必须显式收口（红线③）：默认剥离 Interactor（fail-closed 回非交互语义），
+	// 只有会话开启 AllowSubagentInteractor 时才以带归属标签的 decorator 继承。
+	if ov.Interactor != nil {
+		subagentLabel := opts.Stage
+		if strings.TrimSpace(subagentLabel) == "" {
+			subagentLabel = e.Config.Role
+		}
+		parentToolUseID := ""
+		if meta, ok := ctx.Value(subagentInteractorMetaKey{}).(subagentInteractorMeta); ok {
+			parentToolUseID = meta.parentToolUseID
+		}
+		ctx = deriveSubagentInteractorContext(ctx, subagentLabel, parentToolUseID)
+		ov, _ = RunOverridesFromContext(ctx)
+		// 子代理退出时撤销其未完成的 pending，防主会话残留孤儿审批卡。空 parentToolUseID 不触发。
+		if ov.AllowSubagentInteractor && ov.Interactor != nil && parentToolUseID != "" {
+			defer cancelSubagentPendingOf(ov.Interactor, parentToolUseID, "subagent finished")
+		}
+	}
 	runAllow := e.Config.ToolAllowlist(ov)
 	// 隔离 run 与主循环共用同一套 plan_next 协议: 判据也共用 planNextExposed，
 	// 避免"工具在表里但没有使用说明"的第二次失配。
@@ -1148,6 +1166,9 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		if e.Config.DynamicPlanCheck != nil && e.Config.DynamicPlanCheck() {
 			effectivePerm = types.PermissionModePlan
 		}
+		if ov.PermModeOverride != nil {
+			effectivePerm = *ov.PermModeOverride
+		}
 		tctx := &tool.ToolContext{
 			Cwd:              e.Config.Cwd,
 			PermissionMode:   effectivePerm,
@@ -1162,7 +1183,7 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			PlanFileDir: e.Config.PlanFileDir, // ExitPlanMode 将计划落盘供实施阶段读取
 			Team:        e.Config.Team,        // 13.7-P1 池个性化身份 (与 queryLoop 同口径)
 			Role:        e.Config.Role,
-			GlobalPerm:  e.PermChecker,
+			GlobalPerm:  runGlobalPerm(e.PermChecker, effectivePerm, ov),
 			WriteClaim:  claim, // H3-4 并发写占用: 本次 run 的写者身份
 			BashMerge:   bashMerge,
 			WriteRoot:   writeRoot,
@@ -1175,6 +1196,7 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			Confirmed:   ov.Confirmation,
 			Idempotency: ov.Idempotency,
 		}
+		applyInteractor(tctx, ov)
 		// 阶段声明的 hook 在这里**并入**引擎既有的 Runner (见 IsolatedRunOptions.Hooks)。
 		//
 		// 合并放在循环外算一次 (hookRunner), 不在每轮拼 —— 拼的行为本身没副作用,

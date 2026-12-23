@@ -1,0 +1,201 @@
+{
+  "description": "Canonical frame wire golden fixtures (claude-go RC <-> webapp Codec A / Codec B shared).",
+  "model": "kimi:k3.2-flash",
+  "frames": [
+    {
+      "seq": 101,
+      "msg": {
+        "type": "turn_start",
+        "turnId": "turn_1",
+        "startedAt": "2026-12-22T08:00:00Z",
+        "model": "kimi:k3.2-flash"
+      },
+      "at": "2026-12-22T08:00:00.001Z"
+    },
+    {
+      "seq": 102,
+      "msg": {
+        "type": "text_delta",
+        "turnId": "turn_1",
+        "text": "你好"
+      },
+      "at": "2026-12-22T08:00:01.002Z"
+    },
+    {
+      "seq": 103,
+      "msg": {
+        "type": "thinking_delta",
+        "turnId": "turn_1",
+        "text": "想一下"
+      },
+      "at": "2026-12-22T08:00:01.003Z"
+    },
+    {
+      "seq": 104,
+      "msg": {
+        "type": "tool_start",
+        "turnId": "turn_1",
+        "toolUseId": "toolu_01",
+        "name": "Bash",
+        "input": {
+          "command": "echo hi"
+        }
+      },
+      "at": "2026-12-22T08:00:02Z"
+    },
+    {
+      "seq": 105,
+      "msg": {
+        "type": "tool_done",
+        "turnId": "turn_1",
+        "toolUseId": "toolu_01",
+        "isError": false,
+        "content": "hi\n"
+      },
+      "at": "2026-12-22T08:00:03Z"
+    },
+    {
+      "seq": 106,
+      "msg": {
+        "type": "assistant_message",
+        "turnId": "turn_1",
+        "text": "hi 已输出",
+        "content": [
+          {
+            "type": "text",
+            "text": "hi 已输出"
+          }
+        ]
+      },
+      "at": "2026-12-22T08:00:04Z"
+    },
+    {
+      "seq": 107,
+      "msg": {
+        "type": "turn_done",
+        "turnId": "turn_1",
+        "status": "completed",
+        "text": "hi 已输出",
+        "numTurns": 1
+      },
+      "at": "2026-12-22T08:00:05Z"
+    },
+    {
+      "seq": 108,
+      "msg": {
+        "type": "permission_request",
+        "id": "perm_1",
+        "turnId": "turn_2",
+        "toolUseId": "toolu_02",
+        "toolName": "Bash",
+        "input": {
+          "command": "ls -la"
+        },
+        "reason": "需要确认命令",
+        "createdAt": "2026-12-22T08:01:00Z",
+        "expiresAt": "2026-12-22T08:16:00Z"
+      },
+      "at": "2026-12-22T08:01:00Z"
+    },
+    {
+      "seq": 109,
+      "msg": {
+        "type": "permission_resolved",
+        "id": "perm_1",
+        "allow": true
+      },
+      "at": "2026-12-22T08:01:02Z"
+    },
+    {
+      "seq": 110,
+      "msg": {
+        "type": "question_request",
+        "id": "q_1",
+        "turnId": "turn_2",
+        "toolUseId": "toolu_03",
+        "questions": [
+          {
+            "question": "选哪个环境？",
+            "header": "环境",
+            "options": [
+              {
+                "label": "dev"
+              },
+              {
+                "label": "prod"
+              }
+            ]
+          }
+        ],
+        "createdAt": "2026-12-22T08:02:00Z",
+        "expiresAt": "2026-12-22T08:17:00Z"
+      },
+      "at": "2026-12-22T08:02:00Z"
+    },
+    {
+      "seq": 111,
+      "msg": {
+        "type": "question_resolved",
+        "id": "q_1",
+        "answers": [
+          {
+            "question": "选哪个环境？",
+            "answers": [
+              "dev"
+            ]
+          }
+        ]
+      },
+      "at": "2026-12-22T08:02:03Z"
+    },
+    {
+      "seq": 112,
+      "msg": {
+        "type": "interrupted",
+        "reason": "server_restart",
+        "turnId": "turn_3",
+        "lastUserText": "继续跑",
+        "inflight": [
+          "Bash"
+        ]
+      },
+      "at": "2026-12-22T08:03:00Z"
+    },
+    {
+      "seq": 113,
+      "msg": {
+        "type": "turn_interrupt_ack",
+        "turnId": "turn_2",
+        "mode": "stop"
+      },
+      "at": "2026-12-22T08:04:00Z"
+    },
+    {
+      "seq": 114,
+      "msg": {
+        "type": "activity",
+        "turnId": "turn_2",
+        "status": "running",
+        "summary": "正在执行工具"
+      },
+      "at": "2026-12-22T08:04:30Z"
+    }
+  ],
+  "synthetic": [
+    {
+      "type": "rc_gap",
+      "from": 50,
+      "to": 59,
+      "missing": 10
+    },
+    {
+      "type": "rc_gap",
+      "missing": 37,
+      "stale": true
+    },
+    {
+      "type": "reset",
+      "latestSeq": 115
+    }
+  ]
+}
