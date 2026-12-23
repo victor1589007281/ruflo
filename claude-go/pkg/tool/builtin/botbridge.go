@@ -20,6 +20,8 @@ const (
 	BotToolNudgeSubject    = "bot_nudge_subject"
 	BotToolSnoozeItem      = "bot_snooze_item"
 	BotToolFocus           = "bot_focus"
+	// BotToolWebappSessionCreate 真正创建一个新的 webapp 会话（非工位 bot_sess_）并提交首条任务指令。
+	BotToolWebappSessionCreate = "webapp_session_create"
 )
 
 // BotBridgeHandler 处理 bot_* 工具的业务实现（由 botruntime.Runtime 实现）。
@@ -150,6 +152,22 @@ func botBridgeToolDefs() []*botBridgeTool {
 					"modelAlias": {"type": "string", "description": "模型别名，默认 kimi:k3.2-flash"},
 					"subjectKey": {"type": "string", "description": "指定已有或指定工位 key（可选）"},
 					"irreversible": {"type": "boolean", "description": "是否涉及不可逆操作，默认 false"}
+				},
+				"required": ["title", "prompt"]
+			}`,
+		},
+		{
+			name: BotToolWebappSessionCreate,
+			desc: "真正创建一个新的 webapp 会话（在 webapp 会话列表可见、可通过 /session/<sessionId> 打开），并提交首条任务指令。当用户说『创建一个新的 webapp 会话』『开一个 webapp 会话处理 X』时必须使用本工具，严禁用 bot_dispatch 建 bot_sess_ 冒充。返回 {sessionId, openUrl}，请把 openUrl 链接告诉用户。",
+			schema: `{
+				"type": "object",
+				"properties": {
+					"title": {"type": "string", "description": "会话标题（必填，不超过 200 字）"},
+					"prompt": {"type": "string", "description": "首条任务指令（必填，不超过 10000 字）"},
+					"model": {"type": "string", "description": "可选模型别名；留空则不传，使用 webapp 默认模型"},
+					"cwd": {"type": "string", "description": "可选工作目录；非空时必须是已存在的目录"},
+					"remoteBackend": {"type": "string", "enum": ["local", "claude-go"], "description": "远端执行后端，默认 local"},
+					"permMode": {"type": "string", "enum": ["default", "dontAsk", "bypass"], "description": "可选权限模式，留空按 webapp 规则默认"}
 				},
 				"required": ["title", "prompt"]
 			}`,

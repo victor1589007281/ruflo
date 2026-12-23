@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -2241,7 +2242,7 @@ func (sm *SessionManager) ProcessMessageStream(ctx context.Context, chatID, user
 //	      让 sessionapi 反向 import types 会把"协议类型"与"引擎内部表示"焊死。
 func (sm *SessionManager) runSessionMessageStream(ctx context.Context, session *Session, userText string, emit func(sessionapi.Event)) (string, error) {
 	if session.IsProcessing() {
-		return "上一条消息还在处理中，请稍候...", nil
+		return "上一条消息还在处理中，请稍候...", fmt.Errorf("session_busy: 上一条消息还在处理中，请稍候")
 	}
 
 	// 与 runSessionMessage 同一套收口纪律: trace 作用域 + SetProcessing 都在
@@ -2269,6 +2270,7 @@ func (sm *SessionManager) runSessionMessageStream(ctx context.Context, session *
 
 	streamCh := session.Engine.SubmitStream(ctx, userText)
 	var response strings.Builder
+	var streamErr error
 	for ev := range streamCh {
 		if emit != nil {
 			if mapped := streamEventToAPI(ev); mapped.Kind != "" {
@@ -2280,9 +2282,24 @@ func (sm *SessionManager) runSessionMessageStream(ctx context.Context, session *
 		if ev.Kind == types.StreamEventDelta && !ev.IsThinking {
 			response.WriteString(ev.DeltaText)
 		}
+		if ev.Kind == types.StreamEventError && ev.Error != nil && streamErr == nil {
+			streamErr = ev.Error
+		}
 	}
 
 	out := response.String()
+
+	// R2：MaxTurns / 预算耗尽 / 非 completed 异常终态 / stream error 绝不能当成成功完成。
+	// LastTerminal 在 close(streamCh) 之前写入（runoverrides.go happens-before 保证），此处读取是安全的。
+	maxTurnsCfg := 0
+	if session.Engine.Config != nil {
+		maxTurnsCfg = session.Engine.Config.MaxTurns
+	}
+	runErr = resolveStreamRunError(ctx.Err(), session.Engine.LastTerminal(), maxTurnsCfg, streamErr)
+	if runErr != nil {
+		// out 部分文本照常返回，让调用方保存部分回复并标记 failed。
+		return out, runErr
+	}
 	if strings.TrimSpace(out) == "" {
 		out = "(无回复内容)"
 	}
@@ -2836,4 +2853,32 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// resolveStreamRunError 收敛一次流式回合的终态错误：
+// max_turns → max_turns_exhausted；cancelled → context.Canceled；非 completed 异常终态 / StreamEventError / ctx 取消 → 非 nil error。
+func resolveStreamRunError(ctxErr error, term types.Terminal, maxTurnsCfg int, streamErr error) error {
+	if term.Reason == "max_turns" {
+		if maxTurnsCfg > 0 {
+			return fmt.Errorf("max_turns_exhausted: 已达到最大轮数上限(%d)，任务未完成", maxTurnsCfg)
+		}
+		return fmt.Errorf("max_turns_exhausted: 已达到最大轮数上限，任务未完成")
+	}
+	if term.Reason == "cancelled" || errors.Is(term.Error, context.Canceled) {
+		return context.Canceled
+	}
+	if term.Reason != "" && term.Reason != "completed" {
+		msg := term.Reason
+		if term.Error != nil {
+			msg += ": " + term.Error.Error()
+		}
+		return fmt.Errorf("%s: 回合以非正常终态结束，任务未完成", msg)
+	}
+	if streamErr != nil {
+		return fmt.Errorf("stream_error: %w", streamErr)
+	}
+	if ctxErr != nil {
+		return ctxErr
+	}
+	return nil
 }

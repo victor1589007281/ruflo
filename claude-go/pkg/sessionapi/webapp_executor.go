@@ -31,9 +31,10 @@ type WebappExecutor struct {
 	token   string
 	client  *http.Client
 
-	seq     atomic.Uint64
-	mu      sync.Mutex
-	lastRun map[string]string // session/binding key → last reserved runID
+	seq        atomic.Uint64
+	mu         sync.Mutex
+	lastRun    map[string]string // session/binding key → last reserved runID
+	runSession map[string]string // reserved runID → session/binding key（供 Inject 反查）
 }
 
 // ErrRunCancelled 表示 webapp 会话服务明确回报的回合终态 cancelled。
@@ -68,10 +69,11 @@ func webappServiceToken() string {
 
 func NewWebappExecutor() *WebappExecutor {
 	return &WebappExecutor{
-		baseURL: defaultWebappBaseURL(),
-		token:   webappServiceToken(),
-		client:  &http.Client{},
-		lastRun: map[string]string{},
+		baseURL:    defaultWebappBaseURL(),
+		token:      webappServiceToken(),
+		client:     &http.Client{},
+		lastRun:    map[string]string{},
+		runSession: map[string]string{},
 	}
 }
 
@@ -153,27 +155,33 @@ func httpStatusOf(err error) int {
 }
 
 type webappBindingResp struct {
-	OK           bool   `json:"ok"`
-	BindingKey   string `json:"binding_key"`
-	SessionID    string `json:"session_id"`
-	Template     string `json:"template"`
-	TemplateHash string `json:"template_hash"`
-	OwnerID      string `json:"owner_id"`
-	ChangeKey    string `json:"change_key"`
-	Model        string `json:"model"`
-	SpecCwd      string `json:"spec_cwd"`
-	Cwd          string `json:"cwd"`
+	OK            bool   `json:"ok"`
+	BindingKey    string `json:"binding_key"`
+	SessionID     string `json:"session_id"`
+	Template      string `json:"template"`
+	TemplateHash  string `json:"template_hash"`
+	OwnerID       string `json:"owner_id"`
+	ChangeKey     string `json:"change_key"`
+	Model         string `json:"model"`
+	SpecCwd       string `json:"spec_cwd"`
+	Cwd           string `json:"cwd"`
+	RemoteBackend string `json:"remote_backend"`
 }
 
 func bindingSpec(id string, b webappBindingResp) Spec {
+	backend := "webapp-claude"
+	if b.RemoteBackend == "claude-go" {
+		backend = "webapp-claude-go-rc"
+	}
 	return Spec{
-		ID:        id,
-		Name:      id,
-		Backend:   "webapp-claude",
-		Template:  b.Template,
-		OwnerID:   b.OwnerID,
-		ChangeKey: b.ChangeKey,
-		Cwd:       b.SpecCwd,
+		ID:         id,
+		Name:       id,
+		Backend:    backend,
+		Template:   b.Template,
+		OwnerID:    b.OwnerID,
+		ChangeKey:  b.ChangeKey,
+		Cwd:        b.SpecCwd,
+		ModelAlias: b.Model,
 	}
 }
 
@@ -201,6 +209,21 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 		"ownerId":    spec.OwnerID,
 		"cwd":        spec.Cwd,
 		"changeKey":  spec.ChangeKey,
+	}
+	if m := strings.TrimSpace(spec.ModelAlias); m != "" {
+		body["model"] = m
+	}
+	if strings.TrimSpace(spec.Name) != "" {
+		body["title"] = spec.Name
+	}
+	if strings.TrimSpace(spec.SystemPrompt) != "" {
+		body["systemPrompt"] = spec.SystemPrompt
+	}
+	if strings.TrimSpace(spec.App) != "" {
+		body["app"] = spec.App
+	}
+	if spec.Backend == "webapp-claude-go-rc" {
+		body["remoteBackend"] = "claude-go"
 	}
 	var out webappBindingResp
 	err := w.doJSON(ctx, http.MethodPost, "/internal/claude-agent-sessions/ensure", body, &out)
@@ -235,6 +258,10 @@ func (w *WebappExecutor) Reserve(_ context.Context, id string) (string, error) {
 	runID := fmt.Sprintf("wa-%d-%d-%d", time.Now().UnixNano(), os.Getpid(), n)
 	w.mu.Lock()
 	w.lastRun[id] = runID
+	if w.runSession == nil {
+		w.runSession = map[string]string{}
+	}
+	w.runSession[runID] = id
 	w.mu.Unlock()
 	return runID, nil
 }
@@ -257,7 +284,7 @@ func (w *WebappExecutor) Run(ctx context.Context, runID, id, text string, obs Ru
 
 // RunWithTurnKey 以稳定的 turnKey 提交回合；turnKey 为空时退回本次 runID。
 func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id, text string, obs RunObserver) (string, error) {
-	_ = obs // 外部 webapp 会话不支持在途 prompt 注入；Inject 明确返回未接受。
+	_ = obs // 运行中插话由调用方通过 Inject(runID, text) 触发。
 	var created webappTurnResp
 	key := strings.TrimSpace(turnKey)
 	if key == "" {
@@ -318,7 +345,7 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 				if msg == "" {
 					msg = "unknown error"
 				}
-				return "", fmt.Errorf("webapp session run failed: %s", msg)
+				return view.Reply, fmt.Errorf("webapp session run failed: %s", msg)
 			case "cancelled":
 				return "", fmt.Errorf("%w: turn_id=%s", ErrRunCancelled, turnID)
 			}
@@ -341,8 +368,26 @@ func (w *WebappExecutor) Tokens(_ context.Context, _ string) (*Usage, error) {
 	return nil, nil
 }
 
-func (w *WebappExecutor) Inject(_ context.Context, _ string, _ string) (bool, error) {
-	return false, nil
+func (w *WebappExecutor) Inject(ctx context.Context, runID, text string) (bool, error) {
+	w.mu.Lock()
+	sessionID := w.runSession[runID]
+	w.mu.Unlock()
+	if sessionID == "" {
+		return false, nil
+	}
+	var out struct {
+		OK       bool `json:"ok"`
+		Injected bool `json:"injected"`
+	}
+	err := w.doJSON(ctx, http.MethodPost, "/internal/claude-agent-sessions/bindings/"+url.PathEscape(sessionID)+"/inject",
+		map[string]any{"text": text}, &out)
+	if err != nil {
+		if httpStatusOf(err) == http.StatusConflict {
+			return false, nil
+		}
+		return false, err
+	}
+	return out.Injected, nil
 }
 
 func (w *WebappExecutor) Release(_ context.Context, id, runID string) error {
@@ -350,6 +395,7 @@ func (w *WebappExecutor) Release(_ context.Context, id, runID string) error {
 	if w.lastRun[id] == runID {
 		delete(w.lastRun, id)
 	}
+	delete(w.runSession, runID)
 	w.mu.Unlock()
 	return nil
 }

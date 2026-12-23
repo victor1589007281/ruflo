@@ -2,9 +2,11 @@ package botapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/anthropic/claude-go/pkg/botcontract"
 )
@@ -51,7 +53,7 @@ type mcpToolResult struct {
 var mcpTools = []mcpToolSpec{
 	{
 		Name:        "bot_dispatch",
-		Description: "派活给一个超级同事（动物 bot），创建会话并启动执行，返回 subject 与 run 回执。",
+		Description: "派活给一个工位同事 bot（动物 bot），返回 subject 与 run 回执。若用户要新建真实 webapp 会话，请改用 webapp_session_create。",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -62,7 +64,26 @@ var mcpTools = []mcpToolSpec{
 				"role":         map[string]any{"type": "string"},
 				"modelAlias":   map[string]any{"type": "string"},
 				"subjectKey":   map[string]any{"type": "string"},
+				"subjectKind":  map[string]any{"type": "string", "enum": []string{"bot", "claude_session"}, "description": "默认 bot；claude_session 时若无有效 sessionId 会创建真实 webapp 会话"},
+				"sessionId":    map[string]any{"type": "string", "description": "subjectKind=claude_session 时指向的既有会话 ID"},
+				"cwd":          map[string]any{"type": "string", "description": "可选工作目录"},
 				"irreversible": map[string]any{"type": "boolean"},
+			},
+			"required": []string{"title", "prompt"},
+		},
+	},
+	{
+		Name:        "webapp_session_create",
+		Description: "真正创建一个新的 webapp 会话（webapp 会话列表可见，可通过 /session/<sessionId> 打开），并提交首条任务指令。用户要求『创建/新开一个 webapp 会话』时必须用本工具，不能用 bot_dispatch 冒充。",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"title":         map[string]any{"type": "string", "description": "会话标题（必填，≤200字）"},
+				"prompt":        map[string]any{"type": "string", "description": "首条任务指令（必填，≤10000字）"},
+				"model":         map[string]any{"type": "string", "description": "可选模型别名；留空用 webapp 默认模型"},
+				"cwd":           map[string]any{"type": "string", "description": "可选工作目录，必须已存在"},
+				"remoteBackend": map[string]any{"type": "string", "enum": []string{"local", "claude-go"}, "description": "默认 local"},
+				"permMode":      map[string]any{"type": "string", "enum": []string{"default", "dontAsk", "bypass"}},
 			},
 			"required": []string{"title", "prompt"},
 		},
@@ -232,12 +253,28 @@ func (s *Server) executeMCPTool(r *http.Request, uid, name string, args json.Raw
 		if err := json.Unmarshal(args, &in); err != nil {
 			return mkResult(map[string]any{"error": err.Error()}, true), true
 		}
+		if strings.TrimSpace(in.ModelAlias) != "" {
+			in.ModelExplicit = true
+		}
 		res := s.executeAction(ctx, uid, botcontract.ActionRequest{
 			ActionID: newID("mcp"),
 			Kind:     "dispatch",
 			Dispatch: &in,
 		})
 		return mkResult(res, !res.OK), true
+
+	case "webapp_session_create":
+		creator, ok := s.rt.(interface {
+			CreateWebappSessionTool(ctx context.Context, userID string, args json.RawMessage) (map[string]any, error)
+		})
+		if !ok {
+			return mkResult(map[string]any{"error": "当前运行时不支持 webapp_session_create"}, true), true
+		}
+		out, err := creator.CreateWebappSessionTool(ctx, uid, args)
+		if err != nil {
+			return mkResult(map[string]any{"error": err.Error()}, true), true
+		}
+		return mkResult(out, false), true
 
 	case "bot_list_subjects":
 		subs, err := s.store.ListSubjects(ctx, uid)

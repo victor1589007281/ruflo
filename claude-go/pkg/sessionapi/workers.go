@@ -33,7 +33,7 @@ type WorkerIncoming struct {
 type WorkerSubmission struct {
 	MessageID  string `json:"messageId"`
 	WorkerID   string `json:"workerId"`
-	Mode       string `json:"mode"` // steer | next_turn | new_turn | new_worker | queued
+	Mode       string `json:"mode"`  // steer | next_turn | new_turn | new_worker | queued
 	State      string `json:"state"` // steered | inbox | delivered
 	SessionSeq int    `json:"sessionSeq"`
 }
@@ -82,11 +82,11 @@ type WorktreeView struct {
 // 客户端落后 (after 越过缓冲) 时由服务端发, 客户端应丢弃全部状态按 Workers
 // 快照重建。
 type WorkerStreamFrame struct {
-	Seq       int           `json:"seq,omitempty"`
-	Reset     bool          `json:"reset,omitempty"`
-	LatestSeq int           `json:"latestSeq,omitempty"`
-	Event     *WorkerEvent  `json:"event,omitempty"`
-	Workers   []WorkerInfo  `json:"workers,omitempty"`
+	Seq       int          `json:"seq,omitempty"`
+	Reset     bool         `json:"reset,omitempty"`
+	LatestSeq int          `json:"latestSeq,omitempty"`
+	Event     *WorkerEvent `json:"event,omitempty"`
+	Workers   []WorkerInfo `json:"workers,omitempty"`
 }
 
 // WorkersHost Host 的可选多 worker 能力。feishu.Bot 装配 Router 后实现它;

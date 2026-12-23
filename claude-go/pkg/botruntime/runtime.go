@@ -27,6 +27,14 @@ type Config struct {
 	ModelAlias        string // 空默认 botcontract.DefaultModelAlias ("kimi:k3.2-flash")
 	Cwd               string // 会话默认工作目录（空用进程 cwd）
 	PermissionMode    string // 默认沿用 claude-go 配置（不在 spec 里强行扩大）
+	// WorkerExecutor 非空时，桌面普通同事 bot（KindBot）改走该执行器（如 webapp Remote Control 会话），
+	// 头狼 Super Bot 仍使用 New 的 exec（本地会话）。
+	WorkerExecutor sessionapi.SessionExecutor
+	// WebappSessionClient 非空时替换默认的 webapp /internal/webapp-sessions 客户端（测试或自定义网关地址用）。
+	WebappSessionClient *sessionapi.WebappSessionClient
+	// RcSlotWaitTimeout 是走 WorkerExecutor 的同事排队等槽上限（默认 30 分钟）；RcTurnTimeout <=0 表示不限制单轮时长。
+	RcSlotWaitTimeout time.Duration
+	RcTurnTimeout     time.Duration
 }
 
 // sessionMeta 记录 sessionID 最近一次由本运行时绑定的归属信息（只读快照值）。
@@ -45,10 +53,17 @@ type sessionTurnState struct {
 
 // Runtime 是 Super Desk 的运行时实现。
 type Runtime struct {
-	st   *botstore.Store
-	exec sessionapi.SessionExecutor
-	cfg  Config
-	adm  *admission.Controller
+	st             *botstore.Store
+	exec           sessionapi.SessionExecutor
+	botWorkerExec  sessionapi.SessionExecutor
+	webappSessions *sessionapi.WebappSessionClient
+	cfg            Config
+	adm            *admission.Controller
+
+	rcSessions        sync.Map // sessionID -> struct{}（走 botWorkerExec 的 RC 会话）
+	boundRcBots       sync.Map // 已在本进程完成 webapp ensure 的 bot RC 会话缓存
+	rcSlotWaitTimeout time.Duration
+	rcTurnTimeout     time.Duration
 
 	l1Sem        chan struct{} // L1 业务并发信号量
 	activeRuns   atomic.Int64  // 当前占用 L1 的 run 数
@@ -111,16 +126,28 @@ func New(st *botstore.Store, exec sessionapi.SessionExecutor, cfg Config) (*Runt
 		MaxWorkersPerSession: 8,
 	})
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+	rcSlotWait := cfg.RcSlotWaitTimeout
+	if rcSlotWait <= 0 {
+		rcSlotWait = 30 * time.Minute
+	}
+	wsClient := cfg.WebappSessionClient
+	if wsClient == nil {
+		wsClient = sessionapi.NewWebappSessionClient()
+	}
 	r := &Runtime{
-		st:              st,
-		exec:            exec,
-		cfg:             cfg,
-		adm:             adm,
-		l1Sem:           make(chan struct{}, cfg.MaxConcurrentRuns),
-		slotWaitTimeout: 3 * time.Minute,
-		turnTimeout:     8 * time.Minute,
-		bgCtx:           bgCtx,
-		bgCancel:        bgCancel,
+		st:                st,
+		exec:              exec,
+		botWorkerExec:     cfg.WorkerExecutor,
+		webappSessions:    wsClient,
+		cfg:               cfg,
+		adm:               adm,
+		l1Sem:             make(chan struct{}, cfg.MaxConcurrentRuns),
+		slotWaitTimeout:   3 * time.Minute,
+		turnTimeout:       8 * time.Minute,
+		rcSlotWaitTimeout: rcSlotWait,
+		rcTurnTimeout:     cfg.RcTurnTimeout,
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
 	}
 	builtin.SetBotBridgeHandler(r)
 	return r, nil
@@ -227,7 +254,7 @@ func (r *Runtime) isSessionBusy(sessionID string) bool {
 			return true
 		}
 	}
-	return r.exec.ReservedRunID(sessionID) != ""
+	return r.execForSession(sessionID).ReservedRunID(sessionID) != ""
 }
 
 func (r *Runtime) rememberSession(sessionID, userID, runID, subjectKey string) {

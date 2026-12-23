@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -64,6 +66,13 @@ func turnApplyPatch(base SessionConfig, patch ConfigPatch) (SessionConfig, bool)
 		out.Executor = *patch.Executor
 		changed = true
 	}
+	if patch.Cwd != nil {
+		cwd := strings.TrimSpace(*patch.Cwd)
+		if cwd != out.Cwd {
+			out.Cwd = cwd
+			changed = true
+		}
+	}
 	if patch.SubagentApproval != nil {
 		v := *patch.SubagentApproval
 		if out.SubagentApproval == nil {
@@ -108,6 +117,16 @@ func turnValidatePatch(patch ConfigPatch) error {
 			return fmt.Errorf("%w: invalid permMode %q", ErrInvalidInput, pm)
 		}
 	}
+	if patch.Cwd != nil {
+		cwd := *patch.Cwd
+		if cwd == "" || len(cwd) > 4096 || strings.TrimSpace(cwd) != cwd || !filepath.IsAbs(cwd) {
+			return fmt.Errorf("%w: invalid cwd %q", ErrInvalidInput, cwd)
+		}
+		st, err := os.Stat(cwd)
+		if err != nil || !st.IsDir() {
+			return fmt.Errorf("%w: cwd is not an existing directory: %s", ErrInvalidInput, cwd)
+		}
+	}
 	return nil
 }
 
@@ -129,7 +148,11 @@ func (t *TurnController) UpdateConfig(ctx context.Context, patch ConfigPatch) (*
 
 	busyNow := t.isTurnRunning()
 	modeOrExecChange := (patch.RunnerMode != nil && *patch.RunnerMode != curCfg.RunnerMode) ||
-		(patch.Executor != nil && *patch.Executor != curCfg.Executor)
+		(patch.Executor != nil && *patch.Executor != curCfg.Executor) ||
+		(patch.Cwd != nil && strings.TrimSpace(*patch.Cwd) != curCfg.Cwd)
+	// 仅改 model 时也必须重建 runner：cliSession 的 --model 与 settings 环境变量在进程启动参数里固定，
+	// 只更新 t.Config 不会改到在跑的 claude 进程（忙时由回合边界 PendingConfig 路径负责重建）。
+	modelChange := patch.Model != nil && *patch.Model != curCfg.Model
 
 	if busyNow && modeOrExecChange {
 		return nil, fmt.Errorf("%w: runnerMode/executor can only be changed while idle", ErrConflict)
@@ -143,7 +166,8 @@ func (t *TurnController) UpdateConfig(ctx context.Context, patch ConfigPatch) (*
 		s.Config = turnNormalizeConfig(s.Config)
 		isBusyNow := busyNow
 		modeOrExec := (patch.RunnerMode != nil && *patch.RunnerMode != s.Config.RunnerMode) ||
-			(patch.Executor != nil && *patch.Executor != s.Config.Executor)
+			(patch.Executor != nil && *patch.Executor != s.Config.Executor) ||
+			(patch.Cwd != nil && strings.TrimSpace(*patch.Cwd) != s.Config.Cwd)
 		if isBusyNow && modeOrExec {
 			uerr = fmt.Errorf("%w: runnerMode/executor can only be changed while idle", ErrConflict)
 			return
@@ -188,7 +212,7 @@ func (t *TurnController) UpdateConfig(ctx context.Context, patch ConfigPatch) (*
 		}, nil
 	}
 
-	t.applyRuntimeConfig(ctx, persisted.Config, modeOrExecChange)
+	t.applyRuntimeConfig(ctx, persisted.Config, modeOrExecChange || modelChange)
 	if changed || patch.ClearAllowRules {
 		t.publish(MsgConfigApplied, map[string]any{
 			"config":     persisted.Config,

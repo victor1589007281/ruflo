@@ -1017,9 +1017,10 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 
 	now := t.nowFn()
 	var (
-		appliedCfg *SessionConfig
-		requeued   []OutboxItem
-		skipUpdate bool
+		appliedCfg          *SessionConfig
+		rebuildAfterPending bool
+		requeued            []OutboxItem
+		skipUpdate          bool
 	)
 
 	_, uerr := t.deps.Store.Update(func(s *PersistedState) {
@@ -1094,9 +1095,13 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 
 		// 回合边界应用 pendingConfig。
 		if s.PendingConfig != nil {
+			prev := turnNormalizeConfig(s.Config)
 			next := turnNormalizeConfig(*s.PendingConfig)
 			s.Config = next
 			s.PendingConfig = nil
+			if next.Model != prev.Model || next.Executor != prev.Executor || next.RunnerMode != prev.RunnerMode || next.Cwd != prev.Cwd {
+				rebuildAfterPending = true
+			}
 			cp := next
 			appliedCfg = &cp
 		}
@@ -1112,7 +1117,7 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 
 	// 持久化已全部完成：下面才发布 canonical 帧。
 	if appliedCfg != nil {
-		t.applyRuntimeConfig(context.Background(), *appliedCfg, false)
+		t.applyRuntimeConfig(context.Background(), *appliedCfg, rebuildAfterPending)
 		t.publish(MsgConfigApplied, map[string]any{
 			"config":     *appliedCfg,
 			"permMode":   appliedCfg.PermMode,

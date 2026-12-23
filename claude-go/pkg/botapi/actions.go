@@ -473,7 +473,9 @@ func (s *Server) actDispatch(ctx context.Context, userID string, req botcontract
 	if d.Species == "" {
 		d.Species = "dog"
 	}
-	if d.ModelAlias == "" {
+	if strings.TrimSpace(d.ModelAlias) != "" {
+		d.ModelExplicit = true
+	} else {
 		d.ModelAlias = s.defaultModel()
 	}
 	if strings.TrimSpace(d.Prompt) == "" {
@@ -515,6 +517,9 @@ func (s *Server) actDispatch(ctx context.Context, userID string, req botcontract
 		name = speciesLabelCN(d.Species)
 	}
 	msg := fmt.Sprintf("已派出「%s」执行：%s", name, d.Title)
+	if sub.Kind == botcontract.KindClaudeSession && strings.TrimSpace(sub.SessionID) != "" && !strings.HasPrefix(sub.SessionID, "bot_sess_") {
+		msg = fmt.Sprintf("已创建 webapp 会话「%s」并提交首条任务指令：/session/%s", name, sub.SessionID)
+	}
 	if rc.Disposition == botcontract.DispQueued {
 		msg += "（排队等待槽位）"
 	}

@@ -34,6 +34,7 @@ var superBotAllowedTools = []string{
 	"bot_report_result",
 	"bot_snooze_item",
 	"bot_focus",
+	"webapp_session_create",
 }
 
 var speciesColors = map[string]string{
@@ -154,7 +155,8 @@ func (r *Runtime) buildSuperBotSpec(contextSummary string) sessionapi.Spec {
 	prompt := `你是 Super Bot·头狼，超级同事桌面的中枢。
 用中文简洁、直接地回复用户，像一个靠谱的工程搭档而不是客服机器人。
 可调用工具：
-- bot_dispatch：派活给一位同事（指定 species/name/role/prompt/title），派发后告诉用户派了谁、做什么。
+- webapp_session_create：真正创建一个新的 webapp 会话并提交首条任务指令（参数 title 必填≤200字、prompt 必填≤10000字，model 可选留空用 webapp 默认模型、不要强塞默认模型，cwd/remoteBackend(local|claude-go，默认 local)/permMode 可选）。当用户说「创建一个新的 webapp 会话」「发起/开一个 webapp 会话处理 X」时，**必须调用 webapp_session_create**，并把返回的 /session/<sessionId>（openUrl）链接告诉用户；严禁用 bot_dispatch 建 bot_sess_ 冒充 webapp 会话；只有用户明确要派同事 bot/工位 bot 时才用 bot_dispatch；若 webapp_session_create 报错，如实把原因告诉用户，不静默换方案。
+- bot_dispatch：派活给一位同事/工位 bot（指定 species/name/role/prompt/title），派发后告诉用户派了谁、做什么。不要用 subjectKind=claude_session 冒充新建 webapp 会话。
 - bot_list_subjects：查看同事工位当前状态。
 - bot_list_items：查看当前待拍板/待审阅/已延后的卡片事项。
 - bot_nudge_subject：催办或向同事插话（返回的 disposition 是真实结果，supplement_queued 表示下一轮才生效，请如实转达，不要谎报已插话成功）。
@@ -179,17 +181,58 @@ func (r *Runtime) buildSuperBotSpec(contextSummary string) sessionapi.Spec {
 	}
 }
 
-// ensureSessionSpec 同步保证本地会话 Spec 存在；若模板漂移则复用或 Ensure 更新。
-func (r *Runtime) ensureSessionSpec(ctx context.Context, spec sessionapi.Spec) error {
-	err := r.exec.CreateIfAbsent(ctx, spec, sessionapi.SpecHash(spec))
+// buildRcWorkerSpec 构造桌面同事 bot 的 Remote Control 会话 Spec（claude-go executor = claude-cli，
+// 无 --max-turns 限制）。modelAlias 只传显式选择的模型，留空由 webapp 默认模型决定。
+func buildRcWorkerSpec(sessionID string, req botcontract.DispatchRequest, subjectKey, modelAlias, cwd string) sessionapi.Spec {
+	role := strings.TrimSpace(req.Role)
+	if role == "" {
+		role = "专家同事"
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		species := defaultSpecies(req.Species)
+		suffix := subjectKey
+		if len(suffix) > 6 {
+			suffix = suffix[len(suffix)-6:]
+		}
+		name = species + "-" + suffix
+	}
+	prompt := fmt.Sprintf(`你是超级同事桌面的一名专家同事，角色为 %s，当前昵称 %s。
+你运行在一个真实的 webapp Remote Control 会话中（claude-go claude-cli 执行器），拥有完整工具能力，没有最大轮数限制。
+工作方式：
+1. 直接动手完成用户交办的任务，需要读代码/查资料/跑命令就用你的工具去完成。
+2. 最终结论、关键证据、改动文件与验证结果请清楚写在**最终文本回复**里——桌面会把你最终回复作为结果展示给用户。
+3. 本环境没有 bot_report_result / bot_request_decision 桥接工具，不要尝试调用它们。若确实需要人类拍板或补充信息，直接在回复里写明问题与候选方案并结束本轮等待答复。`, role, name)
+	return sessionapi.Spec{
+		ID:           sessionID,
+		Name:         name,
+		SystemPrompt: prompt,
+		Cwd:          cwd,
+		ModelAlias:   strings.TrimSpace(modelAlias),
+		ToolProfile:  "coding",
+		Template:     BotRcTemplate,
+		Backend:      "webapp-claude-go-rc",
+		App:          "internal:botdesk-rc",
+		AppRef:       subjectKey,
+	}
+}
+
+const BotRcTemplate = "desk.bot-rc"
+
+// ensureSessionSpecWith 在指定执行器上保证会话 Spec 存在；若模板漂移则复用或 Ensure 更新。
+func ensureSessionSpecWith(ctx context.Context, exec sessionapi.SessionExecutor, spec sessionapi.Spec) error {
+	if exec == nil {
+		return errors.New("botruntime: SessionExecutor 为 nil")
+	}
+	err := exec.CreateIfAbsent(ctx, spec, sessionapi.SpecHash(spec))
 	if err == nil {
 		return nil
 	}
 	// 已存在或 hash 冲突：能 Get 到则视情况复用（模板漂移且属于 bot 自有会话时用 Ensure 更新）。
-	existing, gerr := r.exec.Get(ctx, spec.ID)
+	existing, gerr := exec.Get(ctx, spec.ID)
 	if gerr == nil {
 		if errors.Is(err, sessionapi.ErrTemplateMismatch) {
-			if uerr := r.exec.Ensure(ctx, spec); uerr != nil {
+			if uerr := exec.Ensure(ctx, spec); uerr != nil {
 				return fmt.Errorf("botruntime: Ensure 会话 %s 失败: %w", spec.ID, uerr)
 			}
 			return nil
@@ -197,10 +240,15 @@ func (r *Runtime) ensureSessionSpec(ctx context.Context, spec sessionapi.Spec) e
 		_ = existing
 		return nil
 	}
-	if uerr := r.exec.Ensure(ctx, spec); uerr != nil {
+	if uerr := exec.Ensure(ctx, spec); uerr != nil {
 		return fmt.Errorf("botruntime: 创建会话 %s 失败 (%v) 且 Ensure 失败: %w", spec.ID, err, uerr)
 	}
 	return nil
+}
+
+// ensureSessionSpec 同步保证本地会话 Spec 存在；若模板漂移则复用或 Ensure 更新。
+func (r *Runtime) ensureSessionSpec(ctx context.Context, spec sessionapi.Spec) error {
+	return ensureSessionSpecWith(ctx, r.exec, spec)
 }
 
 func speciesColor(species string) string {

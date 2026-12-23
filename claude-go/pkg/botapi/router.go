@@ -1,10 +1,13 @@
 package botapi
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/anthropic/claude-go/pkg/botcontract"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -22,6 +25,7 @@ func (s *Server) buildMux() *http.ServeMux {
 
 	mux.HandleFunc("GET /api/bot/subjects", s.handleSubjects)
 	mux.HandleFunc("GET /api/bot/subjects/{key}", s.handleSubjectDetail)
+	mux.HandleFunc("DELETE /api/bot/subjects/{key}", s.handleSubjectDelete)
 	mux.HandleFunc("POST /api/bot/subjects/{key}/nudge", s.handleSubjectNudge)
 
 	mux.HandleFunc("GET /api/bot/stream", s.handleStream)
@@ -33,6 +37,8 @@ func (s *Server) buildMux() *http.ServeMux {
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	uid := userIDFromCtx(ctx)
+	// 同事 bot 预绑定真实 Remote Control sessionID（若运行时已启用 WorkerExecutor）。
+	s.maybeBindBotRcSessions(ctx, uid)
 	// bootstrap 前先投影最新观测（带 recover 保护），保证首次桌面加载即见最新状态。
 	s.project(ctx, uid)
 
@@ -149,6 +155,7 @@ func (s *Server) handleDispatchHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSubjects(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	uid := userIDFromCtx(ctx)
+	s.maybeBindBotRcSessions(ctx, uid)
 	subs, err := s.store.ListSubjects(ctx, uid)
 	if err != nil {
 		writeJSONStatus(w, http.StatusInternalServerError, botcontract.ErrorResponse{Error: err.Error()})
@@ -223,6 +230,56 @@ func (s *Server) handleSubjectDetail(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	writeJSONStatus(w, http.StatusOK, det)
+}
+
+func (s *Server) maybeBindBotRcSessions(ctx context.Context, uid string) {
+	b, ok := s.rt.(interface{ BindBotRcSessionsForUser(context.Context, string) })
+	if !ok || uid == "" {
+		return
+	}
+	defer func() { _ = recover() }()
+	bctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	b.BindBotRcSessionsForUser(bctx, uid)
+}
+
+// handleSubjectDelete 删除当前用户的一张 subject 卡片（绝不触碰其他用户同名 key）。
+// 删除前先把该 subject 仍在 queued/running 的 run 标 cancelled。
+func (s *Server) handleSubjectDelete(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	uid := userIDFromCtx(ctx)
+	key := strings.TrimSpace(r.PathValue("key"))
+	if uid == "" {
+		writeJSONStatus(w, http.StatusUnauthorized, botcontract.ErrorResponse{Error: "unauthorized", Code: "unauthorized"})
+		return
+	}
+	if key == "" {
+		writeJSONStatus(w, http.StatusBadRequest, botcontract.ErrorResponse{Error: "key 不能为空", Code: "invalid_input"})
+		return
+	}
+	existed := false
+	if subs, err := s.store.ListSubjects(ctx, uid); err == nil {
+		for _, sub := range subs {
+			if sub.Key == key {
+				existed = true
+				break
+			}
+		}
+	}
+	if runs, err := s.store.ListRuns(ctx, uid, key, []string{botcontract.RunStateQueued, botcontract.RunStateRunning}, 500); err == nil {
+		for i := range runs {
+			run := runs[i]
+			if run.SubjectKey != key {
+				continue
+			}
+			_, _ = s.store.UpdateRunState(ctx, uid, run.ID, run.State, botcontract.RunStateCancelled, run.Reply, "subject card deleted")
+		}
+	}
+	if err := s.store.DeleteSubjects(ctx, uid, []string{key}); err != nil {
+		writeJSONStatus(w, http.StatusInternalServerError, botcontract.ErrorResponse{Error: err.Error()})
+		return
+	}
+	writeJSONStatus(w, http.StatusOK, map[string]any{"ok": true, "deleted": existed, "key": key})
 }
 
 func (s *Server) handleSubjectNudge(w http.ResponseWriter, r *http.Request) {

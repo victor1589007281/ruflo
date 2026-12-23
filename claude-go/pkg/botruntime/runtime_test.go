@@ -775,6 +775,10 @@ func TestRunSuperBotTurnAndBridgeTools(t *testing.T) {
 	}
 
 	fx.setHook(func(c context.Context, hostRunID, sessionID, prompt string) (string, error) {
+		// 预置 worker 若与下面的 setHook 竞争，不应执行 Super Bot 专属脚本。
+		if sessionID != botcontract.SuperBotSessionID {
+			return "worker 正常回复", nil
+		}
 		// 1) bot_list_subjects
 		lsOut, lerr := rt.HandleBotTool(c, sessionID, builtin.BotToolListSubjects, json.RawMessage(`{}`))
 		if lerr != nil || !strings.Contains(lsOut, "subj_worker_1") {
@@ -816,13 +820,13 @@ func TestRunSuperBotTurnAndBridgeTools(t *testing.T) {
 	if len(receipts) != 1 || receipts[0].Disposition != botcontract.DispSupplementQueued {
 		t.Fatalf("RunSuperBotTurn 应收集到 1 条 nudge receipt，实际 %+v", receipts)
 	}
-	// Super Bot 不占 worker L1 槽。
-	if rt.ActiveRunCount() != 0 || rt.ActiveLeaseCount() != 0 {
-		t.Fatalf("Super Bot 结束后 L1/L2 计数未归零: L1=%d L2=%d", rt.ActiveRunCount(), rt.ActiveLeaseCount())
-	}
+	// Super Bot 不占 worker L1 槽（预置 worker 若刚收尾，给短暂的并发收尾窗口）。
+	waitCond(t, 2*time.Second, "Super Bot 结束后 L1/L2 计数归零", func() bool {
+		return rt.ActiveRunCount() == 0 && rt.ActiveLeaseCount() == 0
+	})
 	// Spec 检查。
 	sp, gerr := fx.Get(ctx, botcontract.SuperBotSessionID)
-	if gerr != nil || sp.Name != "Super Bot·头狼" || sp.ToolProfile != "chat" || sp.AllowedTools == nil || len(*sp.AllowedTools) != 8 {
+	if gerr != nil || sp.Name != "Super Bot·头狼" || sp.ToolProfile != "chat" || sp.AllowedTools == nil || len(*sp.AllowedTools) != 9 {
 		t.Fatalf("Super Bot Spec 不符: %+v err=%v", sp, gerr)
 	}
 	// 中枢 run 本身应为 completed 而非 waiting_human。

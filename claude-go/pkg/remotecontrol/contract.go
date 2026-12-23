@@ -323,6 +323,7 @@ type PostMessageResult struct {
 type ConfigPatch struct {
 	Model            *string `json:"model,omitempty"`
 	PermMode         *string `json:"permMode,omitempty"`
+	Cwd              *string `json:"cwd,omitempty"`
 	RunnerMode       *string `json:"runnerMode,omitempty"`
 	Executor         *string `json:"executor,omitempty"`
 	SubagentApproval *bool   `json:"subagentApproval,omitempty"`

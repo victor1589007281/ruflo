@@ -20,13 +20,13 @@ const (
 )
 
 const (
-	RunStateQueued        = "queued"
-	RunStateRunning       = "running"
-	RunStateWaitingHuman  = "waiting_human"
-	RunStateCompleted     = "completed"
-	RunStateFailed        = "failed"
-	RunStateCancelled     = "cancelled"
-	RunStateAmbiguous     = "ambiguous"
+	RunStateQueued       = "queued"
+	RunStateRunning      = "running"
+	RunStateWaitingHuman = "waiting_human"
+	RunStateCompleted    = "completed"
+	RunStateFailed       = "failed"
+	RunStateCancelled    = "cancelled"
+	RunStateAmbiguous    = "ambiguous"
 )
 
 // 7 个 subjects 状态（状态机投影唯一取值域）。
@@ -78,7 +78,7 @@ const (
 )
 
 const (
-	DefaultModelAlias = "kimi:k3.2-flash"
+	DefaultModelAlias  = "kimi:k3.2-flash"
 	SuperBotSubjectKey = "bot_super_wolf"
 	SuperBotSessionID  = "bot_super_wolf_session"
 )
@@ -155,50 +155,50 @@ type Question struct {
 }
 
 type Run struct {
-	ID             string            `json:"id"`
-	UserID         string            `json:"userId"`
-	SubjectKey     string            `json:"subjectKey"`
-	SessionID      string            `json:"sessionId"`
-	HostRunID      string            `json:"hostRunId,omitempty"` // sessionapi Reserve 分配的 runID
-	ParentRunID    string            `json:"parentRunId,omitempty"`
-	State          string            `json:"state"`
-	Prompt         string            `json:"prompt,omitempty"`
-	Reply          string            `json:"reply,omitempty"`
-	Error          string            `json:"error,omitempty"`
-	ModelAlias     string            `json:"modelAlias,omitempty"`
-	Attempt        int               `json:"attempt"`
-	FenceToken     int64             `json:"fenceToken"`
-	LeaseOwner     string            `json:"leaseOwner,omitempty"`
-	LeaseUntil     string            `json:"leaseUntil,omitempty"`
-	ResultCard     *ResultCard       `json:"resultCard,omitempty"`
-	InputTokens    int               `json:"inputTokens,omitempty"`
-	OutputTokens   int               `json:"outputTokens,omitempty"`
-	CreatedAt      string            `json:"createdAt"`
-	StartedAt      string            `json:"startedAt,omitempty"`
-	FinishedAt     string            `json:"finishedAt,omitempty"`
-	UpdatedAt      string            `json:"updatedAt"`
+	ID           string      `json:"id"`
+	UserID       string      `json:"userId"`
+	SubjectKey   string      `json:"subjectKey"`
+	SessionID    string      `json:"sessionId"`
+	HostRunID    string      `json:"hostRunId,omitempty"` // sessionapi Reserve 分配的 runID
+	ParentRunID  string      `json:"parentRunId,omitempty"`
+	State        string      `json:"state"`
+	Prompt       string      `json:"prompt,omitempty"`
+	Reply        string      `json:"reply,omitempty"`
+	Error        string      `json:"error,omitempty"`
+	ModelAlias   string      `json:"modelAlias,omitempty"`
+	Attempt      int         `json:"attempt"`
+	FenceToken   int64       `json:"fenceToken"`
+	LeaseOwner   string      `json:"leaseOwner,omitempty"`
+	LeaseUntil   string      `json:"leaseUntil,omitempty"`
+	ResultCard   *ResultCard `json:"resultCard,omitempty"`
+	InputTokens  int         `json:"inputTokens,omitempty"`
+	OutputTokens int         `json:"outputTokens,omitempty"`
+	CreatedAt    string      `json:"createdAt"`
+	StartedAt    string      `json:"startedAt,omitempty"`
+	FinishedAt   string      `json:"finishedAt,omitempty"`
+	UpdatedAt    string      `json:"updatedAt"`
 }
 
 // RunPatch 由 runtime 按需更新 Run 的非状态字段。
 type RunPatch struct {
-	HostRunID      *string     `json:"hostRunId,omitempty"`
-	SessionID      *string     `json:"sessionId,omitempty"`
-	ResultCard     *ResultCard `json:"resultCard,omitempty"`
-	InputTokens    *int        `json:"inputTokens,omitempty"`
-	OutputTokens   *int        `json:"outputTokens,omitempty"`
-	StartedAt      *string     `json:"startedAt,omitempty"`
-	FinishedAt     *string     `json:"finishedAt,omitempty"`
+	HostRunID    *string     `json:"hostRunId,omitempty"`
+	SessionID    *string     `json:"sessionId,omitempty"`
+	ResultCard   *ResultCard `json:"resultCard,omitempty"`
+	InputTokens  *int        `json:"inputTokens,omitempty"`
+	OutputTokens *int        `json:"outputTokens,omitempty"`
+	StartedAt    *string     `json:"startedAt,omitempty"`
+	FinishedAt   *string     `json:"finishedAt,omitempty"`
 }
 
 // ResultCard schema（bot_report_result 工具与结果卡消息共用）。
 type ResultCard struct {
-	Title    string   `json:"title"`
-	Summary  string   `json:"summary"`
-	Verdict  string   `json:"verdict,omitempty"` // pass | fail | info
-	Metrics  []string `json:"metrics,omitempty"` // 形如 "p99=39ms"
+	Title     string   `json:"title"`
+	Summary   string   `json:"summary"`
+	Verdict   string   `json:"verdict,omitempty"` // pass | fail | info
+	Metrics   []string `json:"metrics,omitempty"` // 形如 "p99=39ms"
 	Artifacts []string `json:"artifacts,omitempty"`
-	Checks   []string `json:"checks,omitempty"`
-	Risks    []string `json:"risks,omitempty"`
+	Checks    []string `json:"checks,omitempty"`
+	Risks     []string `json:"risks,omitempty"`
 }
 
 type RunInput struct {
@@ -255,11 +255,11 @@ type SubjectObservation struct {
 }
 
 type SubjectDetail struct {
-	Subject      Subject          `json:"subject"`
-	RecentRuns   []Run            `json:"recentRuns"`
-	OpenItems    []BotItem        `json:"openItems"`
-	RecentEvents []Event          `json:"recentEvents"`
-	Capabilities map[string]bool  `json:"capabilities"` // steer / supplement / cancel / attach
+	Subject      Subject         `json:"subject"`
+	RecentRuns   []Run           `json:"recentRuns"`
+	OpenItems    []BotItem       `json:"openItems"`
+	RecentEvents []Event         `json:"recentEvents"`
+	Capabilities map[string]bool `json:"capabilities"` // steer / supplement / cancel / attach
 }
 
 // WidgetType 7 类组件：memo | pomodoro | review | kanban | calendar | pulse | dispatch。
@@ -276,9 +276,9 @@ type LayoutWidget struct {
 }
 
 type LayoutDoc struct {
-	Profile  string         `json:"profile"` // desktop | mobile
-	Widgets []LayoutWidget `json:"widgets"`
-	CollapsedOrder []string `json:"collapsedOrder,omitempty"`
+	Profile        string         `json:"profile"` // desktop | mobile
+	Widgets        []LayoutWidget `json:"widgets"`
+	CollapsedOrder []string       `json:"collapsedOrder,omitempty"`
 }
 
 type FocusState struct {
@@ -312,24 +312,24 @@ type ChatReceipt struct {
 
 // ChatMessage 落库时除 Items 外的字段持久化；读取时按 ItemIDs 实时水合 Items。
 type ChatMessage struct {
-	ID           string        `json:"id"`
-	UserID       string        `json:"userId"`
-	Role         string        `json:"role"` // user | assistant | system
-	Kind         string        `json:"kind"` // text | decision | review_batch | receipt | result_card | p0_alert | system
-	Text         string        `json:"text,omitempty"`
-	Title        string        `json:"title,omitempty"`
-	Body         string        `json:"body,omitempty"`
-	ItemIDs      []string      `json:"itemIds,omitempty"`
-	Items        []BotItem     `json:"items,omitempty"`
-	Options      []Option      `json:"options,omitempty"`
-	SourceName   string        `json:"sourceName,omitempty"`
-	SubjectKey   string        `json:"subjectKey,omitempty"`
-	Risk         string        `json:"risk,omitempty"` // reversible | irreversible
-	Results      []ActionResult `json:"results,omitempty"`
-	Receipts     []ChatReceipt `json:"receipts,omitempty"`
-	ResultCard   *ResultCard   `json:"resultCard,omitempty"`
-	Seq          int64         `json:"seq"`
-	CreatedAt    string        `json:"createdAt"`
+	ID         string         `json:"id"`
+	UserID     string         `json:"userId"`
+	Role       string         `json:"role"` // user | assistant | system
+	Kind       string         `json:"kind"` // text | decision | review_batch | receipt | result_card | p0_alert | system
+	Text       string         `json:"text,omitempty"`
+	Title      string         `json:"title,omitempty"`
+	Body       string         `json:"body,omitempty"`
+	ItemIDs    []string       `json:"itemIds,omitempty"`
+	Items      []BotItem      `json:"items,omitempty"`
+	Options    []Option       `json:"options,omitempty"`
+	SourceName string         `json:"sourceName,omitempty"`
+	SubjectKey string         `json:"subjectKey,omitempty"`
+	Risk       string         `json:"risk,omitempty"` // reversible | irreversible
+	Results    []ActionResult `json:"results,omitempty"`
+	Receipts   []ChatReceipt  `json:"receipts,omitempty"`
+	ResultCard *ResultCard    `json:"resultCard,omitempty"`
+	Seq        int64          `json:"seq"`
+	CreatedAt  string         `json:"createdAt"`
 }
 
 type Event struct {
@@ -342,93 +342,94 @@ type Event struct {
 }
 
 type BootstrapData struct {
-	ServerTime   string    `json:"serverTime"`
-	Subjects     []Subject `json:"subjects"`
-	Items        []BotItem `json:"items"`
-	Runs         []Run     `json:"runs"`
-	Layout       LayoutDoc `json:"layout"`
-	LayoutVersion int64    `json:"layoutVersion"`
-	Focus        FocusState `json:"focus"`
-	Wakeups      []Wakeup  `json:"wakeups"`
-	Messages     []ChatMessage `json:"messages"`
+	ServerTime    string        `json:"serverTime"`
+	Subjects      []Subject     `json:"subjects"`
+	Items         []BotItem     `json:"items"`
+	Runs          []Run         `json:"runs"`
+	Layout        LayoutDoc     `json:"layout"`
+	LayoutVersion int64         `json:"layoutVersion"`
+	Focus         FocusState    `json:"focus"`
+	Wakeups       []Wakeup      `json:"wakeups"`
+	Messages      []ChatMessage `json:"messages"`
 }
 
 // ── HTTP 请求/响应 DTO（botapi 与 webapp BFF / 前端共用） ──────────────────────
 
 type DispatchRequest struct {
-	SubjectKey  string   `json:"subjectKey,omitempty"`
-	Species     string   `json:"species,omitempty"`
-	Name        string   `json:"name,omitempty"`
-	Role        string   `json:"role,omitempty"`
-	Title       string   `json:"title"`
-	Prompt      string   `json:"prompt"`
-	ModelAlias  string   `json:"modelAlias,omitempty"`
-	Cwd         string   `json:"cwd,omitempty"`
-	ToolProfile string   `json:"toolProfile,omitempty"`
-	AllowedTools []string `json:"allowedTools,omitempty"`
-	Irreversible bool    `json:"irreversible,omitempty"`
-	SubjectKind string   `json:"subjectKind,omitempty"` // 默认 bot；claude_session 时 sessionId 指向既有会话
-	SessionID   string   `json:"sessionId,omitempty"`
+	SubjectKey    string   `json:"subjectKey,omitempty"`
+	Species       string   `json:"species,omitempty"`
+	Name          string   `json:"name,omitempty"`
+	Role          string   `json:"role,omitempty"`
+	Title         string   `json:"title"`
+	Prompt        string   `json:"prompt"`
+	ModelAlias    string   `json:"modelAlias,omitempty"`
+	ModelExplicit bool     `json:"modelExplicit,omitempty"` // true 表示用户/调用方显式指定模型（区别于默认兜底值）
+	Cwd           string   `json:"cwd,omitempty"`
+	ToolProfile   string   `json:"toolProfile,omitempty"`
+	AllowedTools  []string `json:"allowedTools,omitempty"`
+	Irreversible  bool     `json:"irreversible,omitempty"`
+	SubjectKind   string   `json:"subjectKind,omitempty"` // 默认 bot；claude_session 时 sessionId 指向既有会话
+	SessionID     string   `json:"sessionId,omitempty"`
 }
 
 type ActionRequest struct {
-	ActionID      string   `json:"actionId"`      // 幂等键（必填，客户端生成 UUID）
-	Kind          string   `json:"kind"`          // approve_item | approve_batch | reject_item | answer_option | answer_text | snooze_item | snooze_batch | supersede_item | dispatch | nudge | set_focus
-	ItemID        string   `json:"itemId,omitempty"`
-	ItemIDs       []string `json:"itemIds,omitempty"`
-	OptionID      string   `json:"optionId,omitempty"`
-	Mode          string   `json:"mode,omitempty"` // nudge: steer | supplement | auto
-	Text          string   `json:"text,omitempty"`
-	SubjectKey    string   `json:"subjectKey,omitempty"`
-	UntilMinutes  int      `json:"untilMinutes,omitempty"`
-	SnoozeMinutes int      `json:"snoozeMinutes,omitempty"`
-	FocusMinutes  int      `json:"focusMinutes,omitempty"`
-	FocusActive   *bool    `json:"focusActive,omitempty"`
+	ActionID      string           `json:"actionId"` // 幂等键（必填，客户端生成 UUID）
+	Kind          string           `json:"kind"`     // approve_item | approve_batch | reject_item | answer_option | answer_text | snooze_item | snooze_batch | supersede_item | dispatch | nudge | set_focus
+	ItemID        string           `json:"itemId,omitempty"`
+	ItemIDs       []string         `json:"itemIds,omitempty"`
+	OptionID      string           `json:"optionId,omitempty"`
+	Mode          string           `json:"mode,omitempty"` // nudge: steer | supplement | auto
+	Text          string           `json:"text,omitempty"`
+	SubjectKey    string           `json:"subjectKey,omitempty"`
+	UntilMinutes  int              `json:"untilMinutes,omitempty"`
+	SnoozeMinutes int              `json:"snoozeMinutes,omitempty"`
+	FocusMinutes  int              `json:"focusMinutes,omitempty"`
+	FocusActive   *bool            `json:"focusActive,omitempty"`
 	Dispatch      *DispatchRequest `json:"dispatch,omitempty"`
-	ConfirmToken  string   `json:"confirmToken,omitempty"`
-	Version       *int64   `json:"version,omitempty"` // 可选 CAS 期望版本（item 乐观锁）
+	ConfirmToken  string           `json:"confirmToken,omitempty"`
+	Version       *int64           `json:"version,omitempty"` // 可选 CAS 期望版本（item 乐观锁）
 }
 
 type ActionResult struct {
-	ItemID    string `json:"itemId,omitempty"`
-	OK        bool   `json:"ok"`
-	Version   int64  `json:"version,omitempty"`
-	Error     string `json:"error,omitempty"`
-	Code      string `json:"code,omitempty"` // version_conflict | irreversible_requires_confirm | invalid_state | not_found
+	ItemID  string `json:"itemId,omitempty"`
+	OK      bool   `json:"ok"`
+	Version int64  `json:"version,omitempty"`
+	Error   string `json:"error,omitempty"`
+	Code    string `json:"code,omitempty"` // version_conflict | irreversible_requires_confirm | invalid_state | not_found
 }
 
 type ActionResponse struct {
-	OK             bool            `json:"ok"`
+	OK              bool           `json:"ok"`
 	RequiresConfirm bool           `json:"requiresConfirm,omitempty"`
-	ConfirmToken   string          `json:"confirmToken,omitempty"`
-	Summary        string          `json:"summary,omitempty"`
-	ExpiresAt      string          `json:"expiresAt,omitempty"`
-	Items          []BotItem       `json:"items,omitempty"`
-	Results        []ActionResult  `json:"results,omitempty"`
-	Receipts       []ChatReceipt   `json:"receipts,omitempty"`
-	Message        string          `json:"message,omitempty"`
-	Seq            int64           `json:"seq"`
+	ConfirmToken    string         `json:"confirmToken,omitempty"`
+	Summary         string         `json:"summary,omitempty"`
+	ExpiresAt       string         `json:"expiresAt,omitempty"`
+	Items           []BotItem      `json:"items,omitempty"`
+	Results         []ActionResult `json:"results,omitempty"`
+	Receipts        []ChatReceipt  `json:"receipts,omitempty"`
+	Message         string         `json:"message,omitempty"`
+	Seq             int64          `json:"seq"`
 }
 
 type ChatRequest struct {
-	Text       string   `json:"text"`
+	Text        string   `json:"text"`
 	ContextKeys []string `json:"contextKeys,omitempty"` // @ 关联的 subject keys
-	MessageID  string   `json:"messageId,omitempty"`   // 客户端幂等 id（可选）
+	MessageID   string   `json:"messageId,omitempty"`   // 客户端幂等 id（可选）
 }
 
 type ChatResponse struct {
-	OK        bool        `json:"ok"`
-	UserMessage *ChatMessage `json:"userMessage,omitempty"`
-	Reply     *ChatMessage `json:"reply,omitempty"`
-	Items     []BotItem   `json:"items,omitempty"`
-	Receipts  []ChatReceipt `json:"receipts,omitempty"`
-	FastPath  string      `json:"fastPath,omitempty"` // 命中的 0-token 命令名；空 = 交给 Super Bot LLM
-	Seq       int64       `json:"seq"`
+	OK          bool          `json:"ok"`
+	UserMessage *ChatMessage  `json:"userMessage,omitempty"`
+	Reply       *ChatMessage  `json:"reply,omitempty"`
+	Items       []BotItem     `json:"items,omitempty"`
+	Receipts    []ChatReceipt `json:"receipts,omitempty"`
+	FastPath    string        `json:"fastPath,omitempty"` // 命中的 0-token 命令名；空 = 交给 Super Bot LLM
+	Seq         int64         `json:"seq"`
 }
 
 type NudgeRequest struct {
-	Text      string `json:"text"`
-	Mode      string `json:"mode,omitempty"` // steer（默认）| supplement | auto
+	Text string `json:"text"`
+	Mode string `json:"mode,omitempty"` // steer（默认）| supplement | auto
 }
 
 type LayoutPutRequest struct {
@@ -443,8 +444,8 @@ type LayoutPutResponse struct {
 }
 
 type ErrorResponse struct {
-	Error   string `json:"error"`
-	Code    string `json:"code,omitempty"`
-	CurrentVersion int64 `json:"currentVersion,omitempty"`
-	Layout  *LayoutDoc `json:"layout,omitempty"`
+	Error          string     `json:"error"`
+	Code           string     `json:"code,omitempty"`
+	CurrentVersion int64      `json:"currentVersion,omitempty"`
+	Layout         *LayoutDoc `json:"layout,omitempty"`
 }

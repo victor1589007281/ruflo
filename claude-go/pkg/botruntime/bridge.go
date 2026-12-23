@@ -100,6 +100,8 @@ func (r *Runtime) HandleBotTool(ctx context.Context, sessionID, toolName string,
 		return r.handleToolReportResult(ctxBg, sessionID, args, col)
 	case builtin.BotToolDispatch:
 		return r.handleToolDispatch(ctxBg, sessionID, args, col)
+	case builtin.BotToolWebappSessionCreate:
+		return r.handleToolWebappSessionCreate(ctxBg, sessionID, args, col)
 	case builtin.BotToolListSubjects:
 		return r.handleToolListSubjects(ctxBg, sessionID, args)
 	case builtin.BotToolListItems:
@@ -343,6 +345,25 @@ func (r *Runtime) handleToolDispatch(ctx context.Context, sessionID string, raw 
 	if err != nil {
 		return "", err
 	}
+	if req.SubjectKind == botcontract.KindClaudeSession && run != nil && sub.Kind == botcontract.KindClaudeSession && !isLegacyBotSessionID(run.SessionID) {
+		openURL := "/session/" + run.SessionID
+		col.addReceipt(botcontract.ChatReceipt{
+			ID:          newID("rc"),
+			Action:      "dispatch",
+			Disposition: botcontract.DispStartedNewTurn,
+			Message:     fmt.Sprintf("已创建 webapp 会话并提交首条任务指令：%s", openURL),
+			SubjectKey:  sub.Key,
+			RunID:       run.ID,
+		})
+		out, _ := json.Marshal(map[string]any{
+			"ok":         true,
+			"subjectKey": sub.Key,
+			"runId":      run.ID,
+			"sessionId":  run.SessionID,
+			"openUrl":    openURL,
+		})
+		return string(out), nil
+	}
 	col.addReceipt(botcontract.ChatReceipt{
 		ID:          newID("rc"),
 		Action:      "dispatch",
@@ -358,6 +379,29 @@ func (r *Runtime) handleToolDispatch(ctx context.Context, sessionID string, raw 
 		"sessionId":  run.SessionID,
 	})
 	return string(out), nil
+}
+
+func (r *Runtime) handleToolWebappSessionCreate(ctx context.Context, sessionID string, raw json.RawMessage, col *turnCollector) (string, error) {
+	userID, _, _, err := r.resolveBridgeIdentity(ctx, sessionID, col)
+	if err != nil {
+		return "", err
+	}
+	out, err := r.CreateWebappSessionTool(ctx, userID, raw)
+	if err != nil {
+		return "", err
+	}
+	subKey, _ := out["subjectKey"].(string)
+	title, _ := out["title"].(string)
+	openURL, _ := out["openUrl"].(string)
+	col.addReceipt(botcontract.ChatReceipt{
+		ID:          newID("rc"),
+		Action:      "dispatch",
+		Disposition: botcontract.DispStartedNewTurn,
+		Message:     fmt.Sprintf("已创建新的 webapp 会话「%s」：%s", title, openURL),
+		SubjectKey:  subKey,
+	})
+	b, _ := json.Marshal(out)
+	return string(b), nil
 }
 
 func (r *Runtime) handleToolListSubjects(ctx context.Context, sessionID string, raw json.RawMessage) (string, error) {

@@ -292,7 +292,7 @@ func TestMCPProtocolAndTools(t *testing.T) {
 		t.Fatalf("ping wrong: %s", recPing.Body.String())
 	}
 
-	// tools/list 5 tools
+	// tools/list 6 tools（含 webapp_session_create）
 	recList := postMCP(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
 	var listResp struct {
 		Result struct {
@@ -300,8 +300,17 @@ func TestMCPProtocolAndTools(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(recList.Body.Bytes(), &listResp)
-	if len(listResp.Result.Tools) != 5 {
-		t.Fatalf("expected 5 MCP tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 6 {
+		t.Fatalf("expected 6 MCP tools, got %d", len(listResp.Result.Tools))
+	}
+	hasWebappCreate := false
+	for _, tl := range listResp.Result.Tools {
+		if tl.Name == "webapp_session_create" {
+			hasWebappCreate = true
+		}
+	}
+	if !hasWebappCreate {
+		t.Fatalf("MCP tools/list 缺少 webapp_session_create: %+v", listResp.Result.Tools)
 	}
 
 	// 先 dispatch 再 list_subjects 验证 tools/call

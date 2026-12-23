@@ -82,12 +82,82 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 		cwd = r.cfg.Cwd
 	}
 
+	// R1：subjectKind == claude_session 且未给出有效外部 sessionID（或误传 bot_sess_）时，
+	// 创建真实 webapp 会话，绝不落入本地 bot_sess_ 工位会话分支。
+	if subjectKind == botcontract.KindClaudeSession && (strings.TrimSpace(req.SessionID) == "" || isLegacyBotSessionID(req.SessionID)) {
+		out, createdSub, err := r.createWebappSessionCore(ctx, userID, createWebappSessionArgs{
+			Title:         firstNonEmptyStr(strings.TrimSpace(req.Name), title),
+			Prompt:        promptText,
+			Model:         r.explicitDispatchModel(req),
+			Cwd:           strings.TrimSpace(req.Cwd),
+			RemoteBackend: "local",
+		}, subjectKey, species, role)
+		if err != nil {
+			return nil, botcontract.Subject{}, err
+		}
+		openURL, _ := out["openUrl"].(string)
+		webSID, _ := out["sessionId"].(string)
+		now := nowStr()
+		runID := newID("run")
+		run := &botcontract.Run{
+			ID:         runID,
+			UserID:     userID,
+			SubjectKey: subjectKey,
+			SessionID:  webSID,
+			State:      botcontract.RunStateCompleted,
+			Prompt:     promptText,
+			Reply:      "已创建 webapp 会话并提交首条任务指令：" + openURL,
+			ModelAlias: firstNonEmptyStr(out["model"].(string), ""),
+			CreatedAt:  now,
+			UpdatedAt:  now,
+			FinishedAt: now,
+		}
+		_ = r.st.CreateRun(ctx, userID, run)
+		if createdSub != nil {
+			createdSub.RunID = runID
+			_, _ = r.st.UpsertSubjects(ctx, userID, []botcontract.Subject{*createdSub})
+		}
+		return r.currentRun(ctx, userID, runID, run), r.latestSubject(ctx, userID, subjectKey, *createdSub), nil
+	}
+	// R1：已登记在 Host == "webapp" 的会话，复投其 webapp 会话，不走 LocalExecutor。
+	if subjectKind == botcontract.KindClaudeSession {
+		targetSub := existingSub
+		if targetSub == nil && req.SessionID != "" {
+			if bySess, ok, _ := r.findSubjectBySession(ctx, userID, req.SessionID); ok {
+				targetSub = &bySess
+			}
+		}
+		if targetSub != nil && isWebappHostedSubject(*targetSub) {
+			rc, err := r.deliverToWebappSession(ctx, userID, *targetSub, promptText)
+			if err != nil {
+				return nil, botcontract.Subject{}, err
+			}
+			subj := r.latestSubject(ctx, userID, targetSub.Key, *targetSub)
+			return r.currentRun(ctx, userID, rc.RunID, nil), subj, nil
+		}
+	}
+
 	// 会话 ID 决策：外部 claude_session 显式复用 req.SessionID，绝不 CreateIfAbsent 覆盖外部会话。
 	var sessionID string
 	spec := sessionapi.Spec{}
 	if req.SessionID != "" && subjectKind == botcontract.KindClaudeSession {
 		sessionID = req.SessionID
 		spec = buildWorkerSpec(sessionID, req, subjectKey, modelAlias, cwd)
+	} else if r.botWorkerExec != nil && subjectKind == botcontract.KindBot {
+		// 同事 bot 改走 webapp Remote Control 会话（claude-cli，无 MaxTurns 限制）。
+		cand := strings.TrimSpace(req.SessionID)
+		if cand == "" && existingSub != nil {
+			cand = existingSub.SessionID
+		}
+		sessionID = r.resolveRcBotSessionID(userID, subjectKey, cand)
+		spec = buildRcWorkerSpec(sessionID, req, subjectKey, r.explicitDispatchModel(req), cwd)
+		if err := ensureSessionSpecWith(ctx, r.botWorkerExec, spec); err != nil {
+			return nil, botcontract.Subject{}, err
+		}
+		modelAlias = spec.ModelAlias
+		if got, gerr := r.botWorkerExec.Get(ctx, sessionID); gerr == nil && strings.TrimSpace(got.ModelAlias) != "" {
+			modelAlias = got.ModelAlias
+		}
 	} else {
 		sessionID = strings.TrimSpace(req.SessionID)
 		if sessionID == "" && existingSub != nil && existingSub.SessionID != "" {
@@ -101,7 +171,9 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 			return nil, botcontract.Subject{}, err
 		}
 	}
-	modelAlias = spec.ModelAlias
+	if spec.ModelAlias != "" {
+		modelAlias = spec.ModelAlias
+	}
 
 	runID := newID("run")
 	now := nowStr()
@@ -181,6 +253,27 @@ func (r *Runtime) SteerOrSupplement(ctx context.Context, userID, subjectKey, tex
 	if !found {
 		return botcontract.ChatReceipt{}, fmt.Errorf("%w: subject %q", botcontract.ErrNotFound, subjectKey)
 	}
+	if isWebappHostedSubject(sub) {
+		return r.deliverToWebappSession(ctx, userID, sub, text)
+	}
+	if r.botWorkerExec != nil && (sub.Kind == "" || sub.Kind == botcontract.KindBot) &&
+		sub.Key != botcontract.SuperBotSubjectKey && sub.SessionID != botcontract.SuperBotSessionID {
+		newSID := r.resolveRcBotSessionID(userID, sub.Key, sub.SessionID)
+		if sub.SessionID != newSID {
+			u := sub
+			u.SessionID = newSID
+			if err := r.st.UpsertSubjectSpec(ctx, userID, u); err != nil {
+				return botcontract.ChatReceipt{}, err
+			}
+			if latest, ok, ferr := r.findSubject(ctx, userID, sub.Key); ferr == nil && ok {
+				latest.SessionID = newSID
+				u = latest
+			}
+			_, _ = r.st.UpsertSubjects(ctx, userID, []botcontract.Subject{u})
+			sub = u
+		}
+	}
+	exec := r.execForSession(sub.SessionID)
 	sessionID := sub.SessionID
 	var activeRunID string
 	if active, err := r.st.ActiveRunBySession(ctx, userID, sessionID); err == nil && active != nil {
@@ -196,7 +289,7 @@ func (r *Runtime) SteerOrSupplement(ctx context.Context, userID, subjectKey, tex
 
 	reservedRunID := ""
 	if sessionID != "" {
-		reservedRunID = r.exec.ReservedRunID(sessionID)
+		reservedRunID = exec.ReservedRunID(sessionID)
 	}
 	busy := r.isSessionBusy(sessionID) || reservedRunID != ""
 
@@ -209,7 +302,7 @@ func (r *Runtime) SteerOrSupplement(ctx context.Context, userID, subjectKey, tex
 			}
 		}
 		if injectTarget != "" {
-			ok, injErr := r.exec.Inject(ctx, injectTarget, text)
+			ok, injErr := exec.Inject(ctx, injectTarget, text)
 			if ok && injErr == nil {
 				// 只写审计事件，不写 queued run_input，避免下一轮重复注入。
 				_ = r.st.MutateTx(ctx, userID, func(tx *botstore.Tx) error {
@@ -240,8 +333,18 @@ func (r *Runtime) SteerOrSupplement(ctx context.Context, userID, subjectKey, tex
 	if sessionID == "" {
 		return botcontract.ChatReceipt{}, fmt.Errorf("%w: subject %s 未绑定 session_id", botcontract.ErrInvalidState, subjectKey)
 	}
-	spec, gerr := r.exec.Get(ctx, sessionID)
-	if gerr != nil || spec.ID == "" {
+	spec, gerr := exec.Get(ctx, sessionID)
+	if r.isRCSession(sessionID) {
+		if gerr != nil || spec.ID == "" {
+			spec = buildRcWorkerSpec(sessionID, botcontract.DispatchRequest{
+				Species: sub.Species, Name: sub.Name, Role: sub.Role,
+			}, subjectKey, "", r.cfg.Cwd)
+			spec.ID = sessionID
+			if err := ensureSessionSpecWith(ctx, exec, spec); err != nil {
+				return botcontract.ChatReceipt{}, err
+			}
+		}
+	} else if gerr != nil || spec.ID == "" {
 		spec = buildWorkerSpec(sessionID, botcontract.DispatchRequest{
 			Species: sub.Species, Name: sub.Name, Role: sub.Role,
 		}, subjectKey, r.cfg.ModelAlias, r.cfg.Cwd)
@@ -251,7 +354,7 @@ func (r *Runtime) SteerOrSupplement(ctx context.Context, userID, subjectKey, tex
 		}
 	}
 	modelAlias := spec.ModelAlias
-	if modelAlias == "" {
+	if modelAlias == "" && !r.isRCSession(sessionID) {
 		modelAlias = r.cfg.ModelAlias
 	}
 
@@ -366,6 +469,26 @@ func (r *Runtime) ResumeForItem(ctx context.Context, userID, itemID string) (*bo
 			subjectKey = sub.Key
 		}
 	}
+	if sub, ok, _ := r.findSubject(ctx, userID, subjectKey); ok {
+		if isWebappHostedSubject(sub) {
+			fullAnswerEarly := "针对你之前提出的问题「" + it.Title + "」，人类选择了：" + formatDecisionResolution(it)
+			rc, derr := r.deliverToWebappSession(ctx, userID, sub, fullAnswerEarly)
+			if derr != nil {
+				return nil, derr
+			}
+			return r.st.GetRun(ctx, userID, rc.RunID)
+		}
+		if r.botWorkerExec != nil && (sub.Kind == "" || sub.Kind == botcontract.KindBot) && sub.Key != botcontract.SuperBotSubjectKey {
+			newSID := r.resolveRcBotSessionID(userID, sub.Key, sessionID)
+			if sub.SessionID != newSID {
+				u := sub
+				u.SessionID = newSID
+				_ = r.st.UpsertSubjectSpec(ctx, userID, u)
+			}
+			sessionID = newSID
+		}
+	}
+	execForResume := r.execForSession(sessionID)
 	r.rememberSession(sessionID, userID, it.RunID, subjectKey)
 
 	// 尽量把原 waiting_human 的 run 标 completed（失败忽略，新一轮通过 parent_run_id 关联）。
@@ -377,6 +500,9 @@ func (r *Runtime) ResumeForItem(ctx context.Context, userID, itemID string) (*bo
 	// 否则由我们为本次恢复起的新一轮消费。双路径在 turn 内做去重检查，既不丢答复也不并发重入。
 	fullAnswer := fmt.Sprintf("针对你之前提出的问题「%s」，人类选择了：%s", it.Title, decisionText)
 	basePrompt := "【人工拍板结果】针对你之前提出的问题「" + it.Title + "」，人类选择了：" + decisionText + "。请按此决定继续执行后续工作，完成后调用 bot_report_result 汇报结果。"
+	if r.isRCSession(sessionID) {
+		basePrompt = "【人工拍板结果】针对你之前提出的问题「" + it.Title + "」，人类选择了：" + decisionText + "。请按此决定继续执行后续工作，完成后在最终回复里给出清晰结果摘要。"
+	}
 	inputID := newID("ri")
 	in := &botcontract.RunInput{
 		ID:          inputID,
@@ -394,8 +520,11 @@ func (r *Runtime) ResumeForItem(ctx context.Context, userID, itemID string) (*bo
 		return nil, err
 	}
 
-	modelAlias := r.cfg.ModelAlias
-	if spec, gerr := r.exec.Get(ctx, sessionID); gerr == nil && spec.ModelAlias != "" {
+	modelAlias := ""
+	if !r.isRCSession(sessionID) {
+		modelAlias = r.cfg.ModelAlias
+	}
+	if spec, gerr := execForResume.Get(ctx, sessionID); gerr == nil && spec.ModelAlias != "" {
 		modelAlias = spec.ModelAlias
 	}
 
@@ -611,13 +740,29 @@ func (r *Runtime) buildSuperBotContextSummary(ctx context.Context, userID string
 // 严格顺序：session gate（串行化同会话） → L1 业务槽 → Reserve → L2 admission → Run → defer 逆序释放全部。
 // ctx 必须是运行时级 bgCtx（而非 HTTP 请求 ctx），保证调用方断开连接不会杀死后台同事。
 func (r *Runtime) executeWorkerTurn(ctx context.Context, p workerTurnParams) {
+	r.executeWorkerTurnInner(ctx, p)
+	// 自动结果卡与 AppendChat 回执在 L1/L2/gate 全部释放之后再写，避免占用并发槽做非模型 IO。
+	if ctx.Err() == nil {
+		r.ensureAutoResultReceipt(context.Background(), p.userID, p.runID)
+	}
+}
+
+func (r *Runtime) executeWorkerTurnInner(ctx context.Context, p workerTurnParams) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			r.failRunFromCurrent(ctx, p.userID, p.runID, fmt.Sprintf("worker turn panic: %v", rec))
 		}
 	}()
 
-	okGate, releaseGate := r.acquireGate(ctx, p.sessionID, r.slotWaitTimeout)
+	exec := r.execForSession(p.sessionID)
+	slotWait := r.slotWaitTimeout
+	turnTimeout := r.turnTimeout
+	if r.isRCSession(p.sessionID) {
+		slotWait = r.rcSlotWaitTimeout
+		turnTimeout = r.rcTurnTimeout
+	}
+
+	okGate, releaseGate := r.acquireGate(ctx, p.sessionID, slotWait)
 	if !okGate {
 		r.failRunFromCurrent(context.Background(), p.userID, p.runID, "等待会话空闲超时（超过排队上限时间）")
 		return
@@ -631,7 +776,7 @@ func (r *Runtime) executeWorkerTurn(ctx context.Context, p workerTurnParams) {
 		return
 	}
 
-	if !r.acquireL1(ctx, r.slotWaitTimeout) {
+	if !r.acquireL1(ctx, slotWait) {
 		r.failRunFromCurrent(context.Background(), p.userID, p.runID, "排队等待业务并发槽超时")
 		return
 	}
@@ -639,7 +784,7 @@ func (r *Runtime) executeWorkerTurn(ctx context.Context, p workerTurnParams) {
 
 	r.rememberSession(p.sessionID, p.userID, p.runID, p.subjectKey)
 
-	hostRunID, err := r.reserveWithRetry(ctx, p.sessionID)
+	hostRunID, err := r.reserveWithRetryOn(ctx, exec, p.sessionID)
 	if err != nil {
 		r.failRunFromCurrent(context.Background(), p.userID, p.runID, "Reserve 会话失败: "+err.Error())
 		return
@@ -647,7 +792,7 @@ func (r *Runtime) executeWorkerTurn(ctx context.Context, p workerTurnParams) {
 	defer func() {
 		relCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		_ = r.exec.Release(relCtx, p.sessionID, hostRunID)
+		_ = exec.Release(relCtx, p.sessionID, hostRunID)
 	}()
 
 	hostCopy := hostRunID
@@ -683,15 +828,22 @@ func (r *Runtime) executeWorkerTurn(ctx context.Context, p workerTurnParams) {
 	r.toolCollectors.Store(p.sessionID, col)
 	defer r.toolCollectors.Delete(p.sessionID)
 
-	turnCtx, turnCancel := context.WithTimeout(ctx, r.turnTimeout)
+	var turnCtx context.Context
+	var turnCancel context.CancelFunc
+	if turnTimeout > 0 {
+		turnCtx, turnCancel = context.WithTimeout(ctx, turnTimeout)
+	} else {
+		// RC 会话默认不设单轮超时（BOT_RC_TURN_TIMEOUT 可配），不做隐式 MaxTurns/时间截断。
+		turnCtx, turnCancel = context.WithCancel(ctx)
+	}
 	turnCtx = context.WithValue(turnCtx, collectorCtxKey{}, col)
-	reply, runErr := safeExecRun(turnCtx, r.exec, hostRunID, p.sessionID, promptText)
+	reply, runErr := safeExecRun(turnCtx, exec, hostRunID, p.sessionID, promptText)
 	turnCancel()
 
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer dbCancel()
 
-	if usage, terr := r.exec.Tokens(dbCtx, hostRunID); terr == nil && usage != nil {
+	if usage, terr := exec.Tokens(dbCtx, hostRunID); terr == nil && usage != nil {
 		_, _ = r.st.UpdateRun(dbCtx, p.userID, p.runID, botcontract.RunPatch{InputTokens: &usage.In, OutputTokens: &usage.Out})
 	}
 
@@ -717,9 +869,12 @@ func (r *Runtime) executeWorkerTurn(ctx context.Context, p workerTurnParams) {
 	}
 
 	if runErr != nil {
-		state, lookedUpReply, errText := classifyRunError(runErr, r.exec, p.sessionID, hostRunID)
+		state, lookedUpReply, errText := classifyRunError(runErr, exec, p.sessionID, hostRunID)
 		if lookedUpReply != "" {
 			reply = lookedUpReply
+		}
+		if state == botcontract.RunStateFailed {
+			errText = withIncompletePrefix(errText)
 		}
 		r.finishRun(dbCtx, p.userID, p.runID, curState, state, reply, errText)
 		return
@@ -767,10 +922,14 @@ func (r *Runtime) runInputStillQueued(ctx context.Context, userID, sessionID, in
 }
 
 func (r *Runtime) reserveWithRetry(ctx context.Context, sessionID string) (string, error) {
+	return r.reserveWithRetryOn(ctx, r.exec, sessionID)
+}
+
+func (r *Runtime) reserveWithRetryOn(ctx context.Context, exec sessionapi.SessionExecutor, sessionID string) (string, error) {
 	var lastErr error
 	backoff := 120 * time.Millisecond
 	for attempt := 0; attempt < 6; attempt++ {
-		hostRunID, err := r.exec.Reserve(ctx, sessionID)
+		hostRunID, err := exec.Reserve(ctx, sessionID)
 		if err == nil && hostRunID != "" {
 			return hostRunID, nil
 		}
@@ -863,7 +1022,11 @@ func (r *Runtime) failRunFromCurrent(ctx context.Context, userID, runID, errText
 	case botcontract.RunStateCompleted, botcontract.RunStateFailed, botcontract.RunStateCancelled, botcontract.RunStateAmbiguous:
 		return
 	}
-	_, _ = r.st.UpdateRunState(ctx, userID, runID, cur.State, botcontract.RunStateFailed, cur.Reply, errText)
+	if ok, _ := r.st.UpdateRunState(ctx, userID, runID, cur.State, botcontract.RunStateFailed, cur.Reply, errText); ok {
+		rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer rcancel()
+		r.ensureAutoResultReceipt(rctx, userID, runID)
+	}
 }
 
 func (r *Runtime) currentRun(ctx context.Context, userID, runID string, fallback *botcontract.Run) *botcontract.Run {
@@ -929,4 +1092,15 @@ func truncateRunes(s string, n int) string {
 		return string(r)
 	}
 	return string(r[:n]) + "…"
+}
+
+func withIncompletePrefix(errText string) string {
+	errText = strings.TrimSpace(errText)
+	if errText == "" {
+		errText = "执行错误"
+	}
+	if strings.HasPrefix(errText, "未完成（最大轮数耗尽或执行错误）") {
+		return errText
+	}
+	return "未完成（最大轮数耗尽或执行错误）：" + errText
 }

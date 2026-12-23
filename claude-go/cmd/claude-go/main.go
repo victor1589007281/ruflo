@@ -2158,11 +2158,46 @@ JSON 配置文件示例:
 							if workerCwd == "" {
 								workerCwd = stateDir
 							}
+							// 同事 bot 默认改走 webapp Remote Control 会话（claude-cli 无 MaxTurns 限制）；
+							// BOT_COLLEAGUE_EXECUTOR=local 可回退本地执行器。头狼仍使用上面的本地 exec。
+							var workerExec sessionapi.SessionExecutor
+							colleagueMode := strings.ToLower(strings.TrimSpace(os.Getenv("BOT_COLLEAGUE_EXECUTOR")))
+							if colleagueMode == "" {
+								colleagueMode = "rc"
+							}
+							if colleagueMode != "local" {
+								wsTok := strings.TrimSpace(os.Getenv("CLAUDE_AGENT_WEBAPP_TOKEN"))
+								if wsTok == "" {
+									wsTok = strings.TrimSpace(os.Getenv("CLAUDE_AGENT_SERVICE_TOKEN"))
+								}
+								if wsTok != "" {
+									workerExec = sessionapi.NewWebappExecutor()
+								} else {
+									fmt.Println("[BotDesk] 警告：未配置 CLAUDE_AGENT_WEBAPP_TOKEN/CLAUDE_AGENT_SERVICE_TOKEN，同事 bot 回退本地 bot_sess_ 执行器")
+								}
+							}
+							envDur := func(key string, def time.Duration) time.Duration {
+								v := strings.TrimSpace(os.Getenv(key))
+								if v == "" {
+									return def
+								}
+								if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+									return d
+								}
+								if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+									return time.Duration(n) * time.Millisecond
+								}
+								return def
+							}
 							rt, err := botruntime.New(st, exec, botruntime.Config{
 								MaxConcurrentRuns: envInt("BOT_MAX_CONCURRENT_RUNS", 2),
 								MaxTurnSlots:      envInt("BOT_MAX_TURN_SLOTS", 2),
 								ModelAlias:        modelAlias,
 								Cwd:               workerCwd,
+								WorkerExecutor:    workerExec,
+								RcSlotWaitTimeout: envDur("BOT_RC_SLOT_WAIT_TIMEOUT", 30*time.Minute),
+								// 默认 0 = 不限制同事 RC 回合时长；需要兜底时配置如 BOT_RC_TURN_TIMEOUT=2h
+								RcTurnTimeout: envDur("BOT_RC_TURN_TIMEOUT", 0),
 							})
 							if err != nil {
 								_ = st.Close()
@@ -2170,7 +2205,9 @@ JSON 配置文件示例:
 							}
 							rt.Start(context.Background())
 
-							orchReg := botorch.NewRegistry(botorch.Deps{Store: st, Host: host, Exec: exec, Runtime: rt, ObserveExtra: func(ctx context.Context, userID string) []botcontract.SubjectObservation { return botorch.LiveSessionObservations(ctx, host, st, userID) }})
+							orchReg := botorch.NewRegistry(botorch.Deps{Store: st, Host: host, Exec: exec, Runtime: rt, ObserveExtra: func(ctx context.Context, userID string) []botcontract.SubjectObservation {
+								return botorch.LiveSessionObservations(ctx, host, st, userID)
+							}})
 							projector := botdesk.NewProjector(st, orchReg.ObserveAll)
 							botMetrics := botmetrics.New(nil)
 							srv, err := botapi.New(botapi.Deps{
@@ -2180,7 +2217,7 @@ JSON 配置文件示例:
 								Projector:         projector,
 								Metrics:           botMetrics,
 								Secret:            os.Getenv("BOT_HMAC_SECRET"),
-								DefaultModelAlias: botcontract.DefaultModelAlias,
+								DefaultModelAlias: modelAlias,
 							})
 							if err != nil {
 								rt.Stop()

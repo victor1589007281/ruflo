@@ -32,6 +32,16 @@ func classifyRunError(err error, exec sessionapi.SessionExecutor, sessionID, hos
 		return botcontract.RunStateCancelled, "", "执行被取消: " + errText
 	}
 
+	// 1b. max_turns_exhausted / max_turns / session_busy 是确定的未完成终态，必须判 failed，
+	// 放在 network 判断之前，绝不能落入 RunStateReader 恢复 completed 的分支。
+	lowerMsg := strings.ToLower(msg)
+	if strings.Contains(lowerMsg, "max_turns_exhausted") || strings.Contains(lowerMsg, "max_turns") {
+		return botcontract.RunStateFailed, "", errText
+	}
+	if strings.Contains(lowerMsg, "session_busy:") {
+		return botcontract.RunStateFailed, "", errText
+	}
+
 	// 2. 网络类不确定错误 → 查 RunStateReader；查不到确定终态则保持 ambiguous 并禁止自动重发。
 	if isNetworkUncertain(err, msg) {
 		if reader, ok := exec.(sessionapi.RunStateReader); ok {

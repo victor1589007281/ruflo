@@ -1,0 +1,421 @@
+package botruntime
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/anthropic/claude-go/pkg/botcontract"
+	"github.com/anthropic/claude-go/pkg/sessionapi"
+)
+
+// isLegacyBotSessionID 判断是否是历史工位本地 bot_sess_ 会话 ID。
+func isLegacyBotSessionID(sid string) bool {
+	return strings.HasPrefix(strings.TrimSpace(sid), "bot_sess_")
+}
+
+// deterministicRcSessionID 为同事的 RC 会话生成稳定 UUID（同一用户同一 subjectKey 固定同一 sessionID）。
+// 该 ID 同时作为 bot.db subjects.session_id、webapp sessions.id、RC sessionID 与 claude-cli --session-id。
+func deterministicRcSessionID(userID, subjectKey string) string {
+	sum := sha256.Sum256([]byte("desk-bot-rc:" + userID + ":" + subjectKey))
+	b := sum[:16]
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(b)
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
+func (r *Runtime) markRCSession(sessionID string) {
+	if strings.TrimSpace(sessionID) != "" {
+		r.rcSessions.Store(sessionID, struct{}{})
+	}
+}
+
+func (r *Runtime) isRCSession(sessionID string) bool {
+	if strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	_, ok := r.rcSessions.Load(sessionID)
+	return ok
+}
+
+// execForSession 按会话归属选择执行器：RC 会话用 botWorkerExec，其余沿用本地 r.exec。
+func (r *Runtime) execForSession(sessionID string) sessionapi.SessionExecutor {
+	if r.botWorkerExec != nil && r.isRCSession(sessionID) {
+		return r.botWorkerExec
+	}
+	return r.exec
+}
+
+// explicitDispatchModel 只在调用方明确选了模型时返回模型别名；
+// 忽略 botapi/默认值兜底填进来的 BOT_DEFAULT_MODEL / k3.2-flash。
+func (r *Runtime) explicitDispatchModel(req botcontract.DispatchRequest) string {
+	m := strings.TrimSpace(req.ModelAlias)
+	if m == "" {
+		return ""
+	}
+	if req.ModelExplicit {
+		return m
+	}
+	if m == r.cfg.ModelAlias || m == botcontract.DefaultModelAlias {
+		return ""
+	}
+	return m
+}
+
+func (r *Runtime) resolveRcBotSessionID(userID, subjectKey, candidate string) string {
+	candidate = strings.TrimSpace(candidate)
+	if candidate != "" && !isLegacyBotSessionID(candidate) && candidate != botcontract.SuperBotSessionID {
+		r.markRCSession(candidate)
+		return candidate
+	}
+	sid := deterministicRcSessionID(userID, subjectKey)
+	r.markRCSession(sid)
+	return sid
+}
+
+// BindBotRcSession 为桌面同事 bot（KindBot）绑定真实 Remote Control 会话 ID 并确保 webapp 侧会话/绑定存在。
+// 若尚未启用 WorkerExecutor 则原样返回 sub.SessionID。
+func (r *Runtime) BindBotRcSession(ctx context.Context, userID string, sub botcontract.Subject) (string, error) {
+	if r.botWorkerExec == nil || strings.TrimSpace(userID) == "" {
+		return sub.SessionID, nil
+	}
+	if sub.Key == botcontract.SuperBotSubjectKey || sub.SessionID == botcontract.SuperBotSessionID {
+		return sub.SessionID, nil
+	}
+	if sub.Kind != "" && sub.Kind != botcontract.KindBot {
+		return sub.SessionID, nil
+	}
+	sessionID := r.resolveRcBotSessionID(userID, sub.Key, sub.SessionID)
+	cacheKey := userID + "\x00" + sub.Key + "\x00" + sessionID
+	if sub.SessionID == sessionID {
+		if _, ok := r.boundRcBots.Load(cacheKey); ok {
+			return sessionID, nil
+		}
+	}
+	spec := buildRcWorkerSpec(sessionID, botcontract.DispatchRequest{
+		Species: sub.Species, Name: sub.Name, Role: sub.Role,
+	}, sub.Key, "", r.cfg.Cwd)
+	if err := ensureSessionSpecWith(ctx, r.botWorkerExec, spec); err != nil {
+		return sub.SessionID, err
+	}
+	if sub.SessionID != sessionID {
+		cur := sub
+		if latest, ok, err := r.findSubject(ctx, userID, sub.Key); err == nil && ok {
+			cur = latest
+		}
+		cur.SessionID = sessionID
+		if err := r.st.UpsertSubjectSpec(ctx, userID, cur); err != nil {
+			return sub.SessionID, err
+		}
+		_, _ = r.st.UpsertSubjects(ctx, userID, []botcontract.Subject{cur})
+	}
+	r.boundRcBots.Store(cacheKey, struct{}{})
+	return sessionID, nil
+}
+
+// BindBotRcSessionsForUser 批量为某用户的同事 bot 预绑定 RC sessionID（失败仅跳过该行，不阻塞桌面加载）。
+func (r *Runtime) BindBotRcSessionsForUser(ctx context.Context, userID string) {
+	if r.botWorkerExec == nil || strings.TrimSpace(userID) == "" {
+		return
+	}
+	subs, err := r.st.ListSubjects(ctx, userID)
+	if err != nil {
+		return
+	}
+	for _, s := range subs {
+		if s.Kind != "" && s.Kind != botcontract.KindBot {
+			continue
+		}
+		if s.Key == botcontract.SuperBotSubjectKey || s.SessionID == botcontract.SuperBotSessionID {
+			continue
+		}
+		_, _ = r.BindBotRcSession(ctx, userID, s)
+	}
+}
+
+// createWebappSessionArgs 是 webapp_session_create 的内部参数结构。
+type createWebappSessionArgs struct {
+	Title         string `json:"title"`
+	Prompt        string `json:"prompt"`
+	Model         string `json:"model"`
+	ModelAlias    string `json:"modelAlias"`
+	Cwd           string `json:"cwd"`
+	RemoteBackend string `json:"remoteBackend"`
+	PermMode      string `json:"permMode"`
+}
+
+func (a *createWebappSessionArgs) normalizeAndValidate() (string, error) {
+	title := strings.TrimSpace(a.Title)
+	prompt := strings.TrimSpace(a.Prompt)
+	if title == "" {
+		return "", fmt.Errorf("%w: webapp_session_create 的 title 必填", botcontract.ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(title) > 200 {
+		return "", fmt.Errorf("%w: title 不能超过 200 字", botcontract.ErrInvalidInput)
+	}
+	if prompt == "" {
+		return "", fmt.Errorf("%w: webapp_session_create 的 prompt 必填", botcontract.ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(prompt) > 10000 {
+		return "", fmt.Errorf("%w: prompt 不能超过 10000 字", botcontract.ErrInvalidInput)
+	}
+	rb := strings.TrimSpace(a.RemoteBackend)
+	if rb == "" {
+		rb = "local"
+	}
+	if rb != "local" && rb != "claude-go" {
+		return "", fmt.Errorf("%w: remoteBackend 仅支持 local 或 claude-go", botcontract.ErrInvalidInput)
+	}
+	a.RemoteBackend = rb
+	pm := strings.TrimSpace(a.PermMode)
+	if pm != "" && pm != "default" && pm != "dontAsk" && pm != "bypass" {
+		return "", fmt.Errorf("%w: permMode 仅支持 default / dontAsk / bypass", botcontract.ErrInvalidInput)
+	}
+	a.PermMode = pm
+	cwd := strings.TrimSpace(a.Cwd)
+	if cwd != "" {
+		st, err := os.Stat(cwd)
+		if err != nil || !st.IsDir() {
+			return "", fmt.Errorf("%w: cwd 不存在或不是目录: %s", botcontract.ErrInvalidInput, cwd)
+		}
+	}
+	a.Cwd = cwd
+	model := strings.TrimSpace(a.Model)
+	if model == "" {
+		model = strings.TrimSpace(a.ModelAlias)
+	}
+	a.Model = model
+	a.Title = title
+	a.Prompt = prompt
+	return rb, nil
+}
+
+// createWebappSessionCore 调 webapp /internal/webapp-sessions 建会话、登记 Desk subjects 卡片，不跑本地 worker。
+func (r *Runtime) createWebappSessionCore(ctx context.Context, userID string, in createWebappSessionArgs, subKey, species, role string) (map[string]any, *botcontract.Subject, error) {
+	if strings.TrimSpace(userID) == "" {
+		return nil, nil, fmt.Errorf("%w: userID 不能为空", botcontract.ErrInvalidInput)
+	}
+	if _, err := in.normalizeAndValidate(); err != nil {
+		return nil, nil, err
+	}
+	if r.webappSessions == nil {
+		r.webappSessions = sessionapi.NewWebappSessionClient()
+	}
+	res, err := r.webappSessions.CreateSession(ctx, sessionapi.CreateWebappSessionInput{
+		Title:         in.Title,
+		Prompt:        in.Prompt,
+		Model:         in.Model, // 留空即不传，由 webapp 用默认模型，绝不强塞 BOT_DEFAULT_MODEL
+		Cwd:           in.Cwd,
+		RemoteBackend: in.RemoteBackend,
+		PermMode:      in.PermMode,
+		OwnerID:       userID,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	now := nowStr()
+	if strings.TrimSpace(subKey) == "" {
+		subKey = "subj_wsc_" + sanitizeIDPart(res.SessionID)
+	}
+	if species == "" {
+		species = botcontract.SpeciesOtter
+	}
+	sub := botcontract.Subject{
+		Key:        subKey,
+		Kind:       botcontract.KindClaudeSession,
+		Species:    species,
+		Name:       in.Title,
+		Role:       firstNonEmptyStr(strings.TrimSpace(role), "webapp 会话"),
+		Host:       "webapp",
+		Color:      speciesColor(species),
+		State:      botcontract.SubjectIdle,
+		Bubble:     truncateRunes(in.Prompt, 50),
+		Steer:      true,
+		Supplement: true,
+		SessionID:  res.SessionID,
+	}
+	if err := r.st.UpsertSubjectSpec(ctx, userID, sub); err != nil {
+		return nil, nil, fmt.Errorf("webapp 会话已创建（%s），但登记桌面卡片失败: %w", res.SessionID, err)
+	}
+	_, _ = r.st.UpsertSubjects(ctx, userID, []botcontract.Subject{sub})
+
+	out := map[string]any{
+		"ok":         true,
+		"sessionId":  res.SessionID,
+		"openUrl":    res.OpenURL,
+		"title":      firstNonEmptyStr(res.Title, in.Title),
+		"model":      res.Model,
+		"subjectKey": sub.Key,
+		"message":    fmt.Sprintf("已创建新的 webapp 会话，首条任务指令已提交。打开链接：%s", res.OpenURL),
+	}
+	_ = now
+	return out, &sub, nil
+}
+
+// CreateWebappSessionTool 供 bot_* 桥接工具与 botapi MCP 共用的实现。
+func (r *Runtime) CreateWebappSessionTool(ctx context.Context, userID string, args json.RawMessage) (map[string]any, error) {
+	var in createWebappSessionArgs
+	if len(args) > 0 {
+		if err := json.Unmarshal(args, &in); err != nil {
+			return nil, fmt.Errorf("%w: 解析 webapp_session_create 参数失败: %v", botcontract.ErrInvalidInput, err)
+		}
+	}
+	out, _, err := r.createWebappSessionCore(ctx, userID, in, "", botcontract.SpeciesOtter, "")
+	return out, err
+}
+
+// deliverToWebappSession 把用户 nudge 投递到 Host == "webapp" 的真实 webapp 会话（不走 LocalExecutor）。
+func (r *Runtime) deliverToWebappSession(ctx context.Context, userID string, sub botcontract.Subject, text string) (botcontract.ChatReceipt, error) {
+	sessionID := strings.TrimSpace(sub.SessionID)
+	if sessionID == "" {
+		return botcontract.ChatReceipt{}, fmt.Errorf("%w: subject %s 未绑定 session_id", botcontract.ErrInvalidState, sub.Key)
+	}
+	if r.webappSessions == nil {
+		r.webappSessions = sessionapi.NewWebappSessionClient()
+	}
+	if err := r.webappSessions.PostSessionMessage(ctx, sessionID, text); err != nil {
+		return botcontract.ChatReceipt{}, err
+	}
+
+	runID := newID("run")
+	now := nowStr()
+	run := &botcontract.Run{
+		ID:         runID,
+		UserID:     userID,
+		SubjectKey: sub.Key,
+		SessionID:  sessionID,
+		State:      botcontract.RunStateCompleted,
+		Prompt:     text,
+		Reply:      "已投递到 webapp 会话（在会话页面继续跟进执行详情）：/session/" + sessionID,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		FinishedAt: now,
+	}
+	if err := r.st.CreateRun(ctx, userID, run); err != nil {
+		return botcontract.ChatReceipt{}, err
+	}
+	latest := sub
+	if cur, ok, err := r.findSubject(ctx, userID, sub.Key); err == nil && ok {
+		latest = cur
+	}
+	latest.SessionID = sessionID
+	latest.RunID = runID
+	latest.Bubble = truncateRunes("已投递："+text, 50)
+	_ = r.st.UpsertSubjectSpec(ctx, userID, latest)
+	_, _ = r.st.UpsertSubjects(ctx, userID, []botcontract.Subject{latest})
+	r.noteUser(userID)
+
+	return botcontract.ChatReceipt{
+		ID:          newID("rc"),
+		Action:      "nudge",
+		Disposition: botcontract.DispStartedNewTurn,
+		Message:     "已投递到该 webapp 会话，请在会话页面查看执行进展",
+		SubjectKey:  sub.Key,
+		RunID:       runID,
+	}, nil
+}
+
+// isWebappHostedSubject 判断 subject 是否绑定在 webapp 真实会话上（而非本地工位会话）。
+func isWebappHostedSubject(sub botcontract.Subject) bool {
+	return strings.EqualFold(strings.TrimSpace(sub.Host), "webapp")
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// ensureAutoResultReceipt 在 worker run 到达 completed/failed 且尚无 ResultCard 时：
+// 1) 写入简版结果卡（先 GetRun 复查，避免覆盖并发 bot_report_result 写卡）；
+// 2) 通过 AppendChat 给用户写一条可见回执消息（绝不触发头狼 LLM 新回合、不 CreateWakeup）。
+func (r *Runtime) ensureAutoResultReceipt(ctx context.Context, userID, runID string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cur, err := r.st.GetRun(ctx, userID, runID)
+	if err != nil || cur == nil {
+		return
+	}
+	if cur.State != botcontract.RunStateCompleted && cur.State != botcontract.RunStateFailed {
+		return // 跳过 waiting_human / cancelled / ambiguous
+	}
+	if cur.ResultCard != nil {
+		return
+	}
+
+	promptLine := firstLineRunes(cur.Prompt, 24)
+	reply := strings.TrimSpace(cur.Reply)
+	isEmptyReply := reply == "" || reply == "(无回复内容)"
+
+	var card botcontract.ResultCard
+	var chatText string
+	if cur.State == botcontract.RunStateCompleted {
+		if isEmptyReply {
+			return
+		}
+		card = botcontract.ResultCard{
+			Title:   firstNonEmptyStr(promptLine, "任务完成"),
+			Summary: truncateRunes(reply, 800),
+			Verdict: "info",
+		}
+		chatText = "已完成：" + truncateRunes(reply, 300)
+	} else {
+		errText := strings.TrimSpace(cur.Error)
+		if errText == "" {
+			errText = "执行失败"
+		}
+		summary := truncateRunes(errText, 500)
+		chatText = "未完成：" + truncateRunes(errText, 260)
+		if !isEmptyReply {
+			summary += "\n\n部分回复摘要：" + truncateRunes(reply, 500)
+			chatText += "\n部分回复：" + truncateRunes(reply, 200)
+		}
+		card = botcontract.ResultCard{
+			Title:   "未完成：" + firstNonEmptyStr(firstLineRunes(cur.Prompt, 20), "执行失败"),
+			Summary: truncateRunes(summary, 800),
+			Verdict: "fail",
+		}
+	}
+
+	// 写卡前再读一次，缩小并发覆盖窗口。
+	again, err := r.st.GetRun(ctx, userID, runID)
+	if err != nil || again == nil || again.ResultCard != nil {
+		return
+	}
+	if _, err := r.st.UpdateRun(ctx, userID, runID, botcontract.RunPatch{ResultCard: &card}); err != nil {
+		return
+	}
+
+	subjectName := ""
+	if sub, ok, ferr := r.findSubject(ctx, userID, cur.SubjectKey); ferr == nil && ok {
+		subjectName = sub.Name
+	}
+	_, _ = r.st.AppendChat(ctx, userID, &botcontract.ChatMessage{
+		Role:       "assistant",
+		Kind:       "text",
+		Text:       chatText,
+		Title:      card.Title,
+		SubjectKey: cur.SubjectKey,
+		SourceName: subjectName,
+		ResultCard: &card,
+	})
+}
+
+func firstLineRunes(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	return truncateRunes(s, n)
+}
