@@ -253,12 +253,15 @@ func (s *Store) ListSubjects(ctx context.Context, userID string) ([]botcontract.
 	return listSubjectsTx(ctx, s.db, userID)
 }
 
-// DeleteSubjects deletes rows matching user_id = ? AND key = ? for the given keys.
-// It never touches other users' subjects. An empty (or all-blank) keys slice is a
-// no-op returning nil. When at least one row is actually deleted, a single
-// bot.resync event is appended in the same transaction for userID so connected
-// SSE clients trigger refreshBootstrap and drop the deleted rows immediately
-// (the contract has no subject.deleted event type).
+// DeleteSubjects deletes rows matching user_id = ? AND key = ? for the given keys,
+// along with those subjects' terminal runs (completed/failed/cancelled/interrupted)
+// and their run_inputs (runs have no FK cascade). Non-terminal runs are left to the
+// runtime's cancel path and never deleted here. It never touches other users' rows.
+// An empty (or all-blank) keys slice is a no-op returning nil. When at least one
+// subject or orphan terminal run is actually removed, a single bot.resync event is
+// appended in the same transaction for userID so connected SSE clients trigger
+// refreshBootstrap and drop the deleted rows immediately (the contract has no
+// subject.deleted event type).
 func (s *Store) DeleteSubjects(ctx context.Context, userID string, keys []string) error {
 	if len(keys) == 0 {
 		return nil
@@ -280,12 +283,31 @@ func (s *Store) DeleteSubjects(ctx context.Context, userID string, keys []string
 	}
 	return s.MutateTx(ctx, userID, func(t *Tx) error {
 		deleted := make([]string, 0, len(clean))
+		var runsDeleted int64
 		for _, k := range clean {
+			changed := false
 			res, err := t.conn.ExecContext(ctx, `DELETE FROM subjects WHERE user_id = ? AND key = ?`, userID, k)
 			if err != nil {
 				return err
 			}
 			if n, err := res.RowsAffected(); err == nil && n > 0 {
+				changed = true
+			}
+			// 清理终态 run 的 run_inputs（先子表后父表），再删终态 run 本身；
+			// 即使 subject 行此前已被删掉（历史孤儿 run），同一入口也能收敛清干净。
+			subQ := `SELECT id FROM runs WHERE user_id = ? AND subject_key = ? AND state IN ('completed','failed','cancelled','interrupted')`
+			if _, err := t.conn.ExecContext(ctx, `DELETE FROM run_inputs WHERE user_id = ? AND run_id IN (`+subQ+`)`, userID, userID, k); err != nil {
+				return err
+			}
+			rres, err := t.conn.ExecContext(ctx, `DELETE FROM runs WHERE user_id = ? AND subject_key = ? AND state IN ('completed','failed','cancelled','interrupted')`, userID, k)
+			if err != nil {
+				return err
+			}
+			if rn, err := rres.RowsAffected(); err == nil && rn > 0 {
+				changed = true
+				runsDeleted += rn
+			}
+			if changed {
 				deleted = append(deleted, k)
 			}
 		}
@@ -293,8 +315,9 @@ func (s *Store) DeleteSubjects(ctx context.Context, userID string, keys []string
 			return nil
 		}
 		_, err := t.Event(botcontract.EventResync, "subjects", map[string]any{
-			"reason": "subjects_deleted",
-			"keys":   deleted,
+			"reason":       "subjects_deleted",
+			"keys":         deleted,
+			"runs_deleted": runsDeleted,
 		})
 		return err
 	})
