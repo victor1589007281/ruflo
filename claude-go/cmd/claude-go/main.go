@@ -45,6 +45,13 @@ import (
 	"github.com/anthropic/claude-go/pkg/asset"
 	"github.com/anthropic/claude-go/pkg/backup"
 	"github.com/anthropic/claude-go/pkg/basedir"
+	"github.com/anthropic/claude-go/pkg/botapi"
+	"github.com/anthropic/claude-go/pkg/botcontract"
+	"github.com/anthropic/claude-go/pkg/botdesk"
+	"github.com/anthropic/claude-go/pkg/botmetrics"
+	"github.com/anthropic/claude-go/pkg/botorch"
+	"github.com/anthropic/claude-go/pkg/botruntime"
+	"github.com/anthropic/claude-go/pkg/botstore"
 	"github.com/anthropic/claude-go/pkg/cluster"
 	"github.com/anthropic/claude-go/pkg/codeintel"
 	"github.com/anthropic/claude-go/pkg/commands"
@@ -2097,6 +2104,90 @@ JSON 配置文件示例:
 							return sm.SessionHost()
 						})
 						fmt.Printf("[Sessions] 已挂载 /api/sessions 到 wiki API 端口 %d\n",
+							config.Wiki.APIPort)
+					},
+					// Super Bot 决策台 (/api/bot/*, /api/desk/*): 自带 HMAC 鉴权与 MountLazy 失败可重试缓存，
+					// 此处只追加闭包；botRef 在闭包执行期早于赋值，故在 initFn 内请求/预热时才惰性解析。
+					func(mux *http.ServeMux) {
+						if os.Getenv("BOT_DESK_ENABLED") == "0" {
+							fmt.Println("[BotDesk] 跳过挂载：BOT_DESK_ENABLED=0")
+							return
+						}
+						if len(os.Getenv("BOT_HMAC_SECRET")) < 32 {
+							fmt.Println("[BotDesk] 跳过挂载：需配置 BOT_HMAC_SECRET(≥32B)")
+							return
+						}
+						botDBPath := os.Getenv("BOT_DB_PATH")
+						if botDBPath == "" {
+							botDBPath = filepath.Join(stateDir, "bot.db")
+						}
+						botapi.MountLazy(mux, func() (http.Handler, error) {
+							if botRef == nil {
+								return nil, fmt.Errorf("bot 尚未初始化")
+							}
+							sm := botRef.Sessions()
+							if sm == nil {
+								return nil, fmt.Errorf("session manager 尚未初始化")
+							}
+							host := sm.SessionHost()
+							if host == nil {
+								return nil, fmt.Errorf("session host 尚未就绪")
+							}
+							exec, err := sessionapi.NewLocalExecutor(host)
+							if err != nil || exec == nil {
+								return nil, fmt.Errorf("创建 session executor 失败: %v", err)
+							}
+							st, err := botstore.Open(botDBPath)
+							if err != nil {
+								return nil, fmt.Errorf("打开 bot.db 失败: %w", err)
+							}
+							envInt := func(key string, def int) int {
+								if v, err := strconv.Atoi(os.Getenv(key)); err == nil && v > 0 {
+									return v
+								}
+								return def
+							}
+							modelAlias := os.Getenv("BOT_DEFAULT_MODEL")
+							if modelAlias == "" {
+								modelAlias = botcontract.DefaultModelAlias
+							}
+							workerCwd := config.Cwd
+							if workerCwd == "" {
+								workerCwd = stateDir
+							}
+							rt, err := botruntime.New(st, exec, botruntime.Config{
+								MaxConcurrentRuns: envInt("BOT_MAX_CONCURRENT_RUNS", 2),
+								MaxTurnSlots:      envInt("BOT_MAX_TURN_SLOTS", 2),
+								ModelAlias:        modelAlias,
+								Cwd:               workerCwd,
+							})
+							if err != nil {
+								_ = st.Close()
+								return nil, err
+							}
+							rt.Start(context.Background())
+
+							orchReg := botorch.NewRegistry(botorch.Deps{Store: st, Host: host, Exec: exec, Runtime: rt, ObserveExtra: func(ctx context.Context, userID string) []botcontract.SubjectObservation { return botorch.LiveSessionObservations(ctx, host, st, userID) }})
+							projector := botdesk.NewProjector(st, orchReg.ObserveAll)
+							botMetrics := botmetrics.New(nil)
+							srv, err := botapi.New(botapi.Deps{
+								Store:             st,
+								Runtime:           rt,
+								Orch:              orchReg,
+								Projector:         projector,
+								Metrics:           botMetrics,
+								Secret:            os.Getenv("BOT_HMAC_SECRET"),
+								DefaultModelAlias: botcontract.DefaultModelAlias,
+							})
+							if err != nil {
+								rt.Stop()
+								_ = st.Close()
+								return nil, err
+							}
+							srv.StartBackground(context.Background())
+							return srv.Handler(), nil
+						})
+						fmt.Printf("[BotDesk] 已挂载 /api/bot 与 /api/desk 到 wiki API 端口 %d（惰性初始化）\n",
 							config.Wiki.APIPort)
 					},
 					func(mux *http.ServeMux) {

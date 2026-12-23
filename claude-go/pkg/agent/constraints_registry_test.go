@@ -77,6 +77,12 @@ var toolNameCaps = map[string]agent.Capability{
 	// 与 ToolSearch 同理归 0 (区分: EnterPlanMode/ExitPlanMode 是真改会话
 	// 权限档, 仍占 CapPlan)。
 	"plan_next": 0,
+	// Super Desk bot_* 桥接工具：所有 profile 统一注册、由各会话 AllowedTools 白名单
+	// 决定是否对模型可见；它们只访问 bot.db 桌面领域状态（既有会话内身份），不新增
+	// FS/Exec/Net 等档位特权维度，因此全部归 0 且不改变 profileCaps 偏序。
+	"bot_request_decision": 0, "bot_report_result": 0, "bot_dispatch": 0,
+	"bot_list_subjects": 0, "bot_list_items": 0, "bot_nudge_subject": 0,
+	"bot_snooze_item": 0, "bot_focus": 0,
 }
 
 func realProfileTools(t *testing.T, profile builtin.ToolProfile) []string {

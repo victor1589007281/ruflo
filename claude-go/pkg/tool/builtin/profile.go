@@ -60,6 +60,7 @@ func ValidToolProfile(profile ToolProfile) bool {
 // RegisterProfileToolsWithStore registers a bounded built-in tool set for the
 // given profile. Admin intentionally preserves the historical all-tools behavior.
 func RegisterProfileToolsWithStore(reg *tool.Registry, store *TaskStore, searcher WebSearcher, profile ToolProfile) (*TodoWriteTool, *TaskStore) {
+	registerBotBridgeTools(reg)
 	switch NormalizeToolProfile(profile) {
 	case ToolProfileAdmin:
 		return RegisterBaseToolsWithStore(reg, store, searcher)

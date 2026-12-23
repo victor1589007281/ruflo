@@ -30,6 +30,7 @@ func RegisterBaseTools(reg *tool.Registry, searcher WebSearcher) *TodoWriteTool 
 // If store is nil, creates a new one with default path.
 // Returns the TodoWriteTool and the (possibly newly created) TaskStore for reuse.
 func RegisterBaseToolsWithStore(reg *tool.Registry, store *TaskStore, searcher WebSearcher) (*TodoWriteTool, *TaskStore) {
+	registerBotBridgeTools(reg)
 	// Core file tools. 写工具走 registerFileMutationTools 而不是各写一行 ——
 	// 回滚出口 (H3-1) 必须与写工具同进同出, 抄成两份迟早会分叉成
 	// "有的档位能改不能撤", 那种分叉没有任何一处会报错。
