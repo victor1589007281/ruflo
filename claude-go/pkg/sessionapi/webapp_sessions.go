@@ -176,3 +176,95 @@ func (c *WebappSessionClient) PostSessionMessage(ctx context.Context, sessionID,
 	}
 	return nil
 }
+
+// ClassifySessionsInput 对应 POST /internal/webapp-sessions/classify 请求体。
+type ClassifySessionsInput struct {
+	OwnerID            string   `json:"ownerId"`
+	Scope              string   `json:"scope,omitempty"`
+	SessionIds         []string `json:"sessionIds,omitempty"`
+	DryRun             bool     `json:"dryRun"`
+	AllowCreateFolders bool     `json:"allowCreateFolders"`
+	MaxAssign          int      `json:"maxAssign,omitempty"`
+}
+
+// ClassifyAssignmentItem 是自动分类计划中的一条建议归类。
+type ClassifyAssignmentItem struct {
+	SessionID    string   `json:"sessionId"`
+	Title        string   `json:"title"`
+	FromFolderID *string  `json:"fromFolderId"`
+	ToFolderID   string   `json:"toFolderId"`
+	ToFolderName string   `json:"toFolderName"`
+	IsNewFolder  bool     `json:"isNewFolder"`
+	Score        float64  `json:"score"`
+	Confidence   string   `json:"confidence"`
+	MatchedTerms []string `json:"matchedTerms"`
+	Reason       string   `json:"reason"`
+}
+
+// ClassifyUnassignedItem 是保留未分类的会话及其原因。
+type ClassifyUnassignedItem struct {
+	SessionID string  `json:"sessionId"`
+	Title     string  `json:"title"`
+	BestScore float64 `json:"bestScore"`
+	Reason    string  `json:"reason"`
+}
+
+// ClassifyCreatedFolder 记录新建或复用的目录。
+type ClassifyCreatedFolder struct {
+	Key    string `json:"key"`
+	Name   string `json:"name"`
+	ID     string `json:"id"`
+	Reused bool   `json:"reused"`
+}
+
+// ClassifyFolderSummary 按目标目录汇总已有/新增会话数。
+type ClassifyFolderSummary struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	ExistingCount int    `json:"existingCount"`
+	AddingCount   int    `json:"addingCount"`
+}
+
+// ClassifySessionsResult 对应自动分类成功响应。
+type ClassifySessionsResult struct {
+	OK                bool                     `json:"ok"`
+	OwnerID           string                   `json:"ownerId,omitempty"`
+	DryRun            bool                     `json:"dryRun"`
+	Scope             string                   `json:"scope"`
+	TotalCandidates   int                      `json:"totalCandidates"`
+	ProposedCount     int                      `json:"proposedCount"`
+	UnassignedCount   int                      `json:"unassignedCount"`
+	AppliedCount      int                      `json:"appliedCount"`
+	SkippedNotAllowed int                      `json:"skippedNotAllowedCount"`
+	Proposed          []ClassifyAssignmentItem `json:"proposed"`
+	Unassigned        []ClassifyUnassignedItem `json:"unassigned"`
+	CreatedFolders    []ClassifyCreatedFolder  `json:"createdFolders"`
+	FolderSummary     []ClassifyFolderSummary  `json:"folderSummary"`
+	Error             string                   `json:"error,omitempty"`
+	Message           string                   `json:"message,omitempty"`
+}
+
+// ClassifySessions 调用 webapp 内部接口按现有目录原型自动归类会话（只改 folder_id，不重启会话轨道）。
+func (c *WebappSessionClient) ClassifySessions(ctx context.Context, in ClassifySessionsInput) (*ClassifySessionsResult, error) {
+	if strings.TrimSpace(in.OwnerID) == "" {
+		return nil, errors.New("webapp_classify_owner_missing: ownerId 不能为空")
+	}
+	if in.Scope != "all" {
+		in.Scope = "unfiled"
+	}
+	var out ClassifySessionsResult
+	if err := c.doJSON(ctx, http.MethodPost, "/internal/webapp-sessions/classify", in, &out, 90*time.Second); err != nil {
+		return nil, err
+	}
+	if !out.OK {
+		msg := out.Message
+		if msg == "" {
+			msg = out.Error
+		}
+		if msg == "" {
+			msg = "webapp 返回 ok=false"
+		}
+		return nil, fmt.Errorf("webapp_classify_rejected: %s", msg)
+	}
+	return &out, nil
+}

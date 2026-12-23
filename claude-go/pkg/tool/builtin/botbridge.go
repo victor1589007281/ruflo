@@ -22,6 +22,8 @@ const (
 	BotToolFocus           = "bot_focus"
 	// BotToolWebappSessionCreate 真正创建一个新的 webapp 会话（非工位 bot_sess_）并提交首条任务指令。
 	BotToolWebappSessionCreate = "webapp_session_create"
+	// BotToolClassifySessions 按现有会话分类目录自动归类 webapp 会话（默认先预览）。
+	BotToolClassifySessions = "bot_classify_sessions"
 )
 
 // BotBridgeHandler 处理 bot_* 工具的业务实现（由 botruntime.Runtime 实现）。
@@ -170,6 +172,21 @@ func botBridgeToolDefs() []*botBridgeTool {
 					"permMode": {"type": "string", "enum": ["default", "dontAsk", "bypass"], "description": "可选权限模式，留空按 webapp 规则默认"}
 				},
 				"required": ["title", "prompt"]
+			}`,
+		},
+		{
+			name:     BotToolClassifySessions,
+			desc:     "按用户现有会话分类目录（session_folders）的名称与目录内会话标题自动归类 webapp 会话。只修改会话所属分类（folder_id），不会重启会话轨道；拿不准的会话保守保留未分类。默认 dryRun=true 只返回归类建议不写入；建议先预览并把建议去向告诉用户确认，用户同意后再用 dryRun=false 执行。",
+			readOnly: false,
+			schema: `{
+				"type": "object",
+				"properties": {
+					"scope": {"type": "string", "enum": ["unfiled", "all"], "description": "unfiled 只整理未分类会话（默认）；all 允许调整已有归属"},
+					"sessionIds": {"type": "array", "items": {"type": "string"}, "description": "可选：只处理指定会话 id 列表"},
+					"dryRun": {"type": "boolean", "description": "true 只预览不写入（默认 true，先给用户看建议）；false 实际写入归类"},
+					"allowCreateFolders": {"type": "boolean", "description": "是否允许为 ≥4 条聚堆主题建议新建目录，默认 false"},
+					"maxAssign": {"type": "integer", "description": "单次最多归类条数，默认 80，上限 500"}
+				}
 			}`,
 		},
 		{

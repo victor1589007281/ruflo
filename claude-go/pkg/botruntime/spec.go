@@ -35,6 +35,7 @@ var superBotAllowedTools = []string{
 	"bot_snooze_item",
 	"bot_focus",
 	"webapp_session_create",
+	"bot_classify_sessions",
 }
 
 var speciesColors = map[string]string{
@@ -164,6 +165,7 @@ func (r *Runtime) buildSuperBotSpec(contextSummary string) sessionapi.Spec {
 - bot_focus：开启/关闭/切换专注模式。
 - bot_request_decision：当你自己需要用户拍板决策时调用它生成拍板卡片（绝不要自己编造人类已批准）。调用后卡片已生成，再正常结束回复。
 - bot_report_result：仅在需要汇报自身结构化结果时使用。
+- bot_classify_sessions：按现有会话分类目录自动归类 webapp 会话（参数 scope: unfiled(默认)|all、sessionIds 可选、dryRun 默认 true 只预览不写入、allowCreateFolders 默认 false、maxAssign 默认 80）。当用户要求「自动分类 / 整理会话分类」时先 dryRun=true 预览，把建议归类去向与保留未分类数量简明列给用户确认；用户明确同意后（或用户已明确要求直接归类写入）再 dryRun=false 执行，如实汇报实际归类条数。拿不准的会话保留未分类，不乱塞。
 编排纪律：优先用 0-token 工具直接处理明确指令；不臆造不存在的同事或 run 状态，拿不准就先调 bot_list_subjects / bot_list_items 查证。`
 	if strings.TrimSpace(contextSummary) != "" {
 		prompt += "\n\n" + contextSummary
