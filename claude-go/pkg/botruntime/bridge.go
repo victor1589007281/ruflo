@@ -10,6 +10,7 @@ import (
 
 	"github.com/anthropic/claude-go/pkg/botcontract"
 	"github.com/anthropic/claude-go/pkg/botstore"
+	"github.com/anthropic/claude-go/pkg/sessionapi"
 	"github.com/anthropic/claude-go/pkg/tool/builtin"
 )
 
@@ -102,6 +103,8 @@ func (r *Runtime) HandleBotTool(ctx context.Context, sessionID, toolName string,
 		return r.handleToolDispatch(ctxBg, sessionID, args, col)
 	case builtin.BotToolWebappSessionCreate:
 		return r.handleToolWebappSessionCreate(ctxBg, sessionID, args, col)
+	case builtin.BotToolClassifySessions:
+		return r.handleToolClassifySessions(ctxBg, sessionID, args, col)
 	case builtin.BotToolListSubjects:
 		return r.handleToolListSubjects(ctxBg, sessionID, args)
 	case builtin.BotToolListItems:
@@ -401,6 +404,79 @@ func (r *Runtime) handleToolWebappSessionCreate(ctx context.Context, sessionID s
 		SubjectKey:  subKey,
 	})
 	b, _ := json.Marshal(out)
+	return string(b), nil
+}
+
+// handleToolClassifySessions 调 webapp 内部自动分类接口；dryRun 未传时默认 true（先预览后写入）。
+func (r *Runtime) handleToolClassifySessions(ctx context.Context, sessionID string, raw json.RawMessage, col *turnCollector) (string, error) {
+	userID, _, _, err := r.resolveBridgeIdentity(ctx, sessionID, col)
+	if err != nil {
+		return "", err
+	}
+	var a struct {
+		Scope              string   `json:"scope"`
+		SessionIds         []string `json:"sessionIds"`
+		DryRun             *bool    `json:"dryRun"`
+		AllowCreateFolders bool     `json:"allowCreateFolders"`
+		MaxAssign          int      `json:"maxAssign"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return "", fmt.Errorf("%w: 解析 bot_classify_sessions 参数失败: %v", botcontract.ErrInvalidInput, err)
+	}
+	scope := strings.TrimSpace(a.Scope)
+	if scope != "all" {
+		scope = "unfiled"
+	}
+	dryRun := true
+	if a.DryRun != nil {
+		dryRun = *a.DryRun
+	}
+	maxAssign := a.MaxAssign
+	if maxAssign <= 0 {
+		maxAssign = 80
+	}
+	if maxAssign > 500 {
+		maxAssign = 500
+	}
+	if r.webappSessions == nil {
+		r.webappSessions = sessionapi.NewWebappSessionClient()
+	}
+	cli := r.webappSessions
+
+	res, err := cli.ClassifySessions(ctx, sessionapi.ClassifySessionsInput{
+		OwnerID:            userID,
+		Scope:              scope,
+		SessionIds:         a.SessionIds,
+		DryRun:             dryRun,
+		AllowCreateFolders: a.AllowCreateFolders,
+		MaxAssign:          maxAssign,
+	})
+	if err != nil {
+		return "", err
+	}
+	out := map[string]any{
+		"ok":                res.OK,
+		"dryRun":            res.DryRun,
+		"scope":             res.Scope,
+		"totalCandidates":   res.TotalCandidates,
+		"proposedCount":     res.ProposedCount,
+		"unassignedCount":   res.UnassignedCount,
+		"appliedCount":      res.AppliedCount,
+		"skippedNotAllowed": res.SkippedNotAllowed,
+		"proposed":          res.Proposed,
+		"unassigned":        res.Unassigned,
+		"createdFolders":    res.CreatedFolders,
+		"folderSummary":     res.FolderSummary,
+	}
+	if res.DryRun {
+		out["note"] = "当前为预览（未写入）。请把建议归类列表告知用户确认；用户同意后以 dryRun=false 再次调用执行写入。"
+	} else {
+		out["note"] = fmt.Sprintf("已写入归类 %d 条（仅修改会话分类归属，不会重启会话轨道）。", res.AppliedCount)
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return "", err
+	}
 	return string(b), nil
 }
 

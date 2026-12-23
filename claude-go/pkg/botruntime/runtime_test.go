@@ -826,7 +826,7 @@ func TestRunSuperBotTurnAndBridgeTools(t *testing.T) {
 	})
 	// Spec 检查。
 	sp, gerr := fx.Get(ctx, botcontract.SuperBotSessionID)
-	if gerr != nil || sp.Name != "Super Bot·头狼" || sp.ToolProfile != "chat" || sp.AllowedTools == nil || len(*sp.AllowedTools) != 9 {
+	if gerr != nil || sp.Name != "Super Bot·头狼" || sp.ToolProfile != "chat" || sp.AllowedTools == nil || len(*sp.AllowedTools) != 10 {
 		t.Fatalf("Super Bot Spec 不符: %+v err=%v", sp, gerr)
 	}
 	// 中枢 run 本身应为 completed 而非 waiting_human。
