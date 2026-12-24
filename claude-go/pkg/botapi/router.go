@@ -22,6 +22,11 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("GET /api/bot/messages", s.handleMessages)
 	mux.HandleFunc("POST /api/bot/actions", s.handleActions)
 	mux.HandleFunc("POST /api/bot/dispatch", s.handleDispatchHTTP)
+	mux.HandleFunc("GET /api/bot/chat/turns/{turnId}", s.handleChatTurn)
+	mux.HandleFunc("GET /api/bot/runs/{runId}/report", s.handleRunReport)
+	mux.HandleFunc("GET /api/bot/roles", s.handleListRoles)
+	mux.HandleFunc("POST /api/bot/roles/migration-preview", s.handleRoleMigrationPreview)
+	mux.HandleFunc("POST /api/bot/roles/migrate", s.handleRoleMigrate)
 
 	mux.HandleFunc("GET /api/bot/subjects", s.handleSubjects)
 	mux.HandleFunc("GET /api/bot/subjects/{key}", s.handleSubjectDetail)
@@ -89,6 +94,30 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	uid := userIDFromCtx(ctx)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	beforeSeq, _ := strconv.ParseInt(r.URL.Query().Get("beforeSeq"), 10, 64)
+
+	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+	if afterSeq <= 0 {
+		if v, err := strconv.ParseInt(r.URL.Query().Get("afterSeq"), 10, 64); err == nil && v > afterSeq {
+			afterSeq = v
+		}
+	}
+	sinceSeq, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+	if afterSeq <= 0 && sinceSeq > 0 {
+		afterSeq = sinceSeq
+	}
+	if afterSeq > 0 {
+		msgs, err := s.listMessagesAfter(ctx, uid, afterSeq, beforeSeq, limit)
+		if err != nil {
+			writeJSONStatus(w, http.StatusInternalServerError, botcontract.ErrorResponse{Error: err.Error()})
+			return
+		}
+		if msgs == nil {
+			msgs = []botcontract.ChatMessage{}
+		}
+		seq, _ := s.store.LatestSeq(ctx, uid)
+		writeJSONStatus(w, http.StatusOK, map[string]any{"messages": msgs, "seq": seq})
+		return
+	}
 
 	msgs, err := s.store.ListChat(ctx, uid, limit, beforeSeq)
 	if err != nil {

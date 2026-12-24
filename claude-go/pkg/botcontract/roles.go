@@ -1,0 +1,82 @@
+package botcontract
+
+// RoleDTO 是 GET /api/bot/roles 返回的角色条目（严格 camelCase）。
+type RoleDTO struct {
+	SubjectKey        string   `json:"subjectKey"`
+	Name              string   `json:"name"`
+	ExecutorType      string   `json:"executorType"`
+	AgentName         string   `json:"agentName"`
+	ModelAlias        string   `json:"modelAlias"`
+	MaxTurns          int      `json:"maxTurns"`
+	MaxTokens         int      `json:"maxTokens"`
+	TimeoutSec        int      `json:"timeoutSec"`
+	SessionPolicy     string   `json:"sessionPolicy"`
+	PermMode          string   `json:"permMode"`
+	SessionID         string   `json:"sessionId"`
+	LegacySessionIDs  []string `json:"legacySessionIds"`
+	LegacySubjectKeys []string `json:"legacySubjectKeys"`
+	IsScheduleDerived bool     `json:"isScheduleDerived"`
+	Archived          bool     `json:"archived"`
+}
+
+// RoleMigrationItem 是 migration-preview 的一条角色迁移建议。
+type RoleMigrationItem struct {
+	SubjectKey       string   `json:"subjectKey"`
+	Name             string   `json:"name"`
+	FromExecutor     string   `json:"fromExecutor"`
+	FromSessionID    string   `json:"fromSessionId"`
+	ToExecutor       string   `json:"toExecutor"`
+	ToAgentName      string   `json:"toAgentName"`
+	Action           string   `json:"action"`
+	TargetSubjectKey string   `json:"targetSubjectKey"`
+	Warnings         []string `json:"warnings"`
+}
+
+// RoleMergePlanItem 描述派生主体合并进主角色。
+type RoleMergePlanItem struct {
+	FromSubjectKey string `json:"fromSubjectKey"`
+	IntoSubjectKey string `json:"intoSubjectKey"`
+	Name           string `json:"name"`
+}
+
+// RoleMigrationPreview 是 POST /api/bot/roles/migration-preview 的响应。
+type RoleMigrationPreview struct {
+	OK        bool                `json:"ok"`
+	Items     []RoleMigrationItem `json:"items"`
+	MergePlan []RoleMergePlanItem `json:"mergePlan"`
+}
+
+// RoleMigrateRequest 是 POST /api/bot/roles/migrate 的请求体。
+type RoleMigrateRequest struct {
+	SubjectKeys []string `json:"subjectKeys"`
+	Mode        string   `json:"mode"` // recommended | selected
+	ApplyMerge  *bool    `json:"applyMerge"`
+}
+
+// ShouldApplyMerge 报告是否执行派生主体合并（默认 true）。
+func (r RoleMigrateRequest) ShouldApplyMerge() bool {
+	return r.ApplyMerge == nil || *r.ApplyMerge
+}
+
+// RoleMigratedItem 是一条成功迁移结果。
+type RoleMigratedItem struct {
+	SubjectKey        string   `json:"subjectKey"`
+	SessionID         string   `json:"sessionId"`
+	PreviousSessionID string   `json:"previousSessionId"`
+	ExecutorType      string   `json:"executorType"`
+	MergedSubjects    []string `json:"mergedSubjects"`
+}
+
+// RoleMigrateError 是一条迁移失败记录。
+type RoleMigrateError struct {
+	SubjectKey string `json:"subjectKey"`
+	Error      string `json:"error"`
+}
+
+// RoleMigrateResponse 是 POST /api/bot/roles/migrate 的响应。
+type RoleMigrateResponse struct {
+	OK         bool               `json:"ok"`
+	Migrated   []RoleMigratedItem `json:"migrated"`
+	Errors     []RoleMigrateError `json:"errors"`
+	BackupPath string             `json:"backupPath"`
+}

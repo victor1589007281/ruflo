@@ -161,7 +161,7 @@ func TestChatLLMFallbackAndFailureModes(t *testing.T) {
 		t.Fatalf("RunSuperBotTurn should be called once, got %d", turnCalls)
 	}
 
-	// 2. LLM 完全失败且无产出 -> HTTP 502，user 消息已保留
+	// 2. LLM 超时失败且无产出 -> HTTP 504，user 消息保留且落 ⚠️ 警示气泡
 	tEnv.rt.mu.Lock()
 	tEnv.rt.turnReply = ""
 	tEnv.rt.turnItems = nil
@@ -169,30 +169,61 @@ func TestChatLLMFallbackAndFailureModes(t *testing.T) {
 	tEnv.rt.turnErr = context.DeadlineExceeded
 	tEnv.rt.mu.Unlock()
 
-	rec502 := doSigned(t, srv, "POST", "/api/bot/chat", uid, botcontract.ChatRequest{Text: "再深入分析一下另一个复杂问题 xyz"})
-	if rec502.Code != http.StatusBadGateway {
-		t.Fatalf("expected 502, got %d body=%s", rec502.Code, rec502.Body.String())
+	recTimeout := doSigned(t, srv, "POST", "/api/bot/chat", uid, botcontract.ChatRequest{Text: "再深入分析一下另一个复杂问题 xyz"})
+	if recTimeout.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504, got %d body=%s", recTimeout.Code, recTimeout.Body.String())
+	}
+	bodyTimeout := decodeResp[map[string]any](t, recTimeout)
+	if bodyTimeout["ok"] != false {
+		t.Fatalf("timeout body must be ok:false, got %+v", bodyTimeout)
+	}
+	if _, ok := bodyTimeout["partialText"]; !ok {
+		t.Fatalf("timeout body must carry partialText key: %+v", bodyTimeout)
+	}
+	if _, ok := bodyTimeout["receipts"]; !ok {
+		t.Fatalf("timeout body must carry receipts key: %+v", bodyTimeout)
 	}
 	msgs, _ := tEnv.st.ListChat(ctx, uid, 50, 0)
 	userCount := 0
+	warnCount := 0
 	for _, m := range msgs {
 		if m.Role == "user" && m.Text == "再深入分析一下另一个复杂问题 xyz" {
 			userCount++
 		}
+		if m.Role == "assistant" && strings.HasPrefix(m.Text, "⚠️") {
+			warnCount++
+		}
 	}
 	if userCount != 1 {
-		t.Fatalf("user message must be persisted even on 502, found %d", userCount)
+		t.Fatalf("user message must be persisted even on 504, found %d", userCount)
+	}
+	if warnCount < 1 {
+		t.Fatalf("expected warning bubble persisted on failure, msgs=%+v", msgs)
 	}
 
-	// 3. LLM 部分产出 + err -> OK:true 保留 items
+	// 3. 部分产出 + 超时 err -> HTTP 504 ok:false + partialText + ⚠️ 前缀部分输出消息（不伪装 200 成功）
 	tEnv.rt.mu.Lock()
 	tEnv.rt.turnErr = context.DeadlineExceeded
 	tEnv.rt.turnItems = []botcontract.BotItem{created}
-	tEnv.rt.turnReply = ""
+	tEnv.rt.turnReply = "中断前已确认支付网关连接池耗尽"
 	tEnv.rt.mu.Unlock()
-	resPartial := decodeResp[botcontract.ChatResponse](t, doSigned(t, srv, "POST", "/api/bot/chat", uid, botcontract.ChatRequest{Text: "继续刚才的分析但模型会超时"}))
-	if !resPartial.OK || resPartial.Reply == nil || len(resPartial.Items) == 0 {
-		t.Fatalf("partial tool output should return ok:true with items: %+v", resPartial)
+	recPartial := doSigned(t, srv, "POST", "/api/bot/chat", uid, botcontract.ChatRequest{Text: "继续刚才的分析但模型会超时"})
+	if recPartial.Code != http.StatusGatewayTimeout {
+		t.Fatalf("partial+timeout want 504, got %d body=%s", recPartial.Code, recPartial.Body.String())
+	}
+	bodyPartial := decodeResp[map[string]any](t, recPartial)
+	if bodyPartial["ok"] != false || bodyPartial["partialText"] != "中断前已确认支付网关连接池耗尽" {
+		t.Fatalf("partial timeout body wrong: %+v", bodyPartial)
+	}
+	msgs, _ = tEnv.st.ListChat(ctx, uid, 50, 0)
+	foundPartialBubble := false
+	for _, m := range msgs {
+		if m.Role == "assistant" && m.Text == partialWarningPrefix+"中断前已确认支付网关连接池耗尽" {
+			foundPartialBubble = true
+		}
+	}
+	if !foundPartialBubble {
+		t.Fatalf("expected exact warning partial bubble in chat, got %+v", msgs)
 	}
 
 	// 4. 空文本 / 非法 JSON -> 400

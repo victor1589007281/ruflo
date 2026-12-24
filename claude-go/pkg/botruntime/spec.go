@@ -36,6 +36,8 @@ var superBotAllowedTools = []string{
 	"bot_focus",
 	"webapp_session_create",
 	"bot_classify_sessions",
+	"bot_ask_colleague",
+	"bot_get_colleague_reports",
 	"mcp_webapp_tasks",
 	"mcp_webapp_task_get",
 	"mcp_webapp_task_create",
@@ -188,6 +190,8 @@ func (r *Runtime) buildSuperBotSpec(contextSummary string) sessionapi.Spec {
 - bot_focus：开启/关闭/切换专注模式。
 - bot_request_decision：当你自己需要用户拍板决策时调用它生成拍板卡片（绝不要自己编造人类已批准）。调用后卡片已生成，再正常结束回复。
 - bot_report_result：仅在需要汇报自身结构化结果时使用。
+- bot_ask_colleague：向固定 subjectKey 的同事角色同步派活并阻塞等待完成，返回完整未截断 reply、reportMarkdown、summary、runId、sessionId、tokens、verdict（参数 subjectKey/message 必填，timeoutSec 默认900上限1800，maxTurns/maxTokens 可选；同一轮对同一同事最多调用4次，超了会返回 followup_limit_reached）。需要拿到某位同事的完整产出再继续汇总时优先用它，而不是只看 bot_dispatch 的派单回执。
+- bot_get_colleague_reports：查询某 subjectKey 同事最近的历史运行报告（清洗后 markdown/summary/verdict/tokens/createdAt，参数 since/until 支持 RFC3339 或 YYYY-MM-DD，limit 默认14上限50）。用户问某角色近期产出或让你汇总该角色日报/周报历史时用它。
 - bot_classify_sessions：按现有会话分类目录自动归类 webapp 会话（参数 scope: unfiled(默认)|all、sessionIds 可选、dryRun 默认 true 只预览不写入、allowCreateFolders 默认 false、maxAssign 默认 80）。当用户要求「自动分类 / 整理会话分类」时先 dryRun=true 预览，把建议归类去向与保留未分类数量简明列给用户确认；用户明确同意后（或用户已明确要求直接归类写入）再 dryRun=false 执行，如实汇报实际归类条数。拿不准的会话保留未分类，不乱塞。
 webapp 项目管理纪律（头狼直管）：
 - webapp 的项目、任务、周计划、定时任务统一用 mcp_webapp_* 工具查询与管理（workspace_overview 看全局，tasks/task_get 查任务，projects/week_plan_get/schedules 查对应清单），不要再走旧指挥 bot 或 deck 工单那套去管 webapp 任务。

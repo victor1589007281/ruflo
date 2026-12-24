@@ -103,6 +103,14 @@ type Spec struct {
 	// 或 "rc" (Remote Control 单会话串行)。空 = 由 webapp 默认策略决定。
 	// 与 Backend/Template 一样属于外部执行器寻址信息, 不参与 SpecHash。
 	ExecutionTrack string `json:"executionTrack,omitempty"`
+
+	// 以下字段为角色执行配置扩展，仅透传给外部执行器（如 WebappExecutor），不参与 SpecHash：
+	Executor      string `json:"executor,omitempty"`      // native | claude-cli（webapp remote_config.executor）
+	MaxTurns      int    `json:"maxTurns,omitempty"`      // 单轮最大模型轮数，<=0 不限
+	MaxTokens     int    `json:"maxTokens,omitempty"`     // run 级累计 token 预算，<=0 不限
+	AgentName     string `json:"agentName,omitempty"`     // 指定 agent / 人设名
+	RoleKey       string `json:"roleKey,omitempty"`       // 固定角色 key（通常等于 subjectKey），供复用 session 查找
+	SessionPolicy string `json:"sessionPolicy,omitempty"` // reuse_role_session | fresh_session
 }
 
 // ToolsAllow 是构造"只允许这些工具"的白名单的便捷写法。

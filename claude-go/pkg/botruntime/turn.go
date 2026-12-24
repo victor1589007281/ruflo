@@ -22,6 +22,7 @@ type workerTurnParams struct {
 	subjectKey      string
 	prompt          string
 	expectedInputID string // 非空时：若该 queued run_input 已被前序轮次消费，则不再重复跑一轮
+	timeoutSec      int    // >0 时覆盖单轮 turn 超时（秒）
 }
 
 // Dispatch 同步创建会话、subject 身份与 queued run 行，然后异步起 worker turn。
@@ -82,15 +83,78 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 		cwd = r.cfg.Cwd
 	}
 
+	// 若派生定时主体已合并进主角色，后续派发直接绑定到固定主角色 subjectKey。
+	if subjectKey != "" {
+		if preMeta, err := r.loadRoleMeta(ctx, userID, subjectKey); err == nil && preMeta != nil && strings.TrimSpace(preMeta.MergedInto) != "" {
+			subjectKey = strings.TrimSpace(preMeta.MergedInto)
+			req.SubjectKey = subjectKey
+			existingSub = nil
+			for i := range existingSubs {
+				if existingSubs[i].Key == subjectKey {
+					existingSub = &existingSubs[i]
+					break
+				}
+			}
+		}
+	}
+
+	// 合并角色固定执行配置（bot_role_meta）：req 显式给出的字段优先，未给出的取角色持久配置。
+	roleMeta, _ := r.loadRoleMeta(ctx, userID, subjectKey)
+	if roleMeta != nil {
+		if strings.TrimSpace(req.ExecutorType) == "" {
+			req.ExecutorType = roleMeta.ExecutorType
+		}
+		if strings.TrimSpace(req.AgentName) == "" {
+			req.AgentName = roleMeta.AgentName
+		}
+		if req.MaxTurns <= 0 {
+			req.MaxTurns = roleMeta.MaxTurns
+		}
+		if req.MaxTokens <= 0 {
+			req.MaxTokens = roleMeta.MaxTokens
+		}
+		if req.TimeoutSec <= 0 {
+			req.TimeoutSec = roleMeta.TimeoutSec
+		}
+		if strings.TrimSpace(req.SessionPolicy) == "" {
+			req.SessionPolicy = roleMeta.SessionPolicy
+		}
+		if strings.TrimSpace(req.PermMode) == "" {
+			req.PermMode = roleMeta.PermMode
+		}
+		if strings.TrimSpace(req.ToolProfile) == "" {
+			req.ToolProfile = roleMeta.ToolProfile
+		}
+		if len(req.AllowedTools) == 0 {
+			req.AllowedTools = append([]string(nil), roleMeta.AllowedTools...)
+		}
+		if r.explicitDispatchModel(req) == "" && roleMeta.ModelAlias != "" {
+			req.ModelAlias = roleMeta.ModelAlias
+			req.ModelExplicit = true
+		}
+	}
+
+	execType := strings.ToLower(strings.TrimSpace(req.ExecutorType))
+	isOneShot := req.IsOneShot() || execType == "oneshot_agent"
+	isNativeRole := execType == "claude_native" || execType == "native" || isOneShot
+	isWebappClaudeRole := execType == "webapp_claude"
+	turnTimeoutSec := 0
+	if isNativeRole || isWebappClaudeRole {
+		turnTimeoutSec = req.TimeoutSec
+		if turnTimeoutSec <= 0 {
+			turnTimeoutSec = 1800
+		}
+	}
+
 	// R1：subjectKind == claude_session 且未给出有效外部 sessionID（或误传 bot_sess_）时，
 	// 创建真实 webapp 会话，绝不落入本地 bot_sess_ 工位会话分支。
 	if subjectKind == botcontract.KindClaudeSession && (strings.TrimSpace(req.SessionID) == "" || isLegacyBotSessionID(req.SessionID)) {
 		out, createdSub, err := r.createWebappSessionCore(ctx, userID, createWebappSessionArgs{
-			Title:         firstNonEmptyStr(strings.TrimSpace(req.Name), title),
-			Prompt:        promptText,
-			Model:         r.explicitDispatchModel(req),
-			Cwd:           strings.TrimSpace(req.Cwd),
-			RemoteBackend: "",
+			Title:          firstNonEmptyStr(strings.TrimSpace(req.Name), title),
+			Prompt:         promptText,
+			Model:          r.explicitDispatchModel(req),
+			Cwd:            strings.TrimSpace(req.Cwd),
+			RemoteBackend:  "",
 			ExecutionTrack: r.colleagueTrack,
 		}, subjectKey, species, role)
 		if err != nil {
@@ -144,6 +208,52 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 	if req.SessionID != "" && subjectKind == botcontract.KindClaudeSession {
 		sessionID = req.SessionID
 		spec = buildWorkerSpec(sessionID, req, subjectKey, modelAlias, cwd)
+	} else if r.botWorkerExec != nil && subjectKind == botcontract.KindBot && (isNativeRole || isWebappClaudeRole) {
+		// 固定角色 claude_native / oneshot_agent / webapp_claude：钉死 executionTrack='rc'、remoteBackend='claude-go'，
+		// 绝不经 withColleagueTrack 改成 bunny。claude_native/oneshot 用 executor='native'，webapp_claude 用 'claude-cli'。
+		freshSession := isOneShot || strings.TrimSpace(req.SessionPolicy) == "fresh_session" || roleMetaFreshPolicy(roleMeta, isOneShot)
+		if freshSession {
+			sessionID = newUUIDString()
+			r.markRCSession(sessionID)
+		} else {
+			cand := strings.TrimSpace(req.SessionID)
+			if cand == "" && roleMeta != nil {
+				cand = roleMeta.SessionID
+			}
+			if cand == "" && existingSub != nil {
+				cand = existingSub.SessionID
+			}
+			sessionID = r.resolveRcBotSessionID(userID, subjectKey, cand)
+		}
+		spec = buildRoleWorkerSpec(sessionID, req, subjectKey, r.explicitDispatchModel(req), cwd, freshSession, isWebappClaudeRole)
+		spec.PermissionMode = resolveRolePermMode(req.PermMode, isWebappClaudeRole, r.cfg.PermissionMode)
+		spec.AllowedTools = mergeRoleAllowedTools(req.AllowedTools)
+		if spec.ToolProfile == "" {
+			spec.ToolProfile = resolveRoleToolProfile(spec.AllowedTools)
+		}
+		if spec.Executor == "native" {
+			r.markNativeSession(sessionID)
+		} else {
+			r.markRCSession(sessionID)
+			r.markNonBunnySession(sessionID)
+		}
+		if err := ensureSessionSpecWith(ctx, r.botWorkerExec, spec); err != nil {
+			return nil, botcontract.Subject{}, err
+		}
+		if we, ok := r.botWorkerExec.(*sessionapi.WebappExecutor); ok && spec.RoleKey != "" && !freshSession {
+			we.BindRoleSession(spec.RoleKey, we.SessionIDFor(sessionID))
+		}
+		modelAlias = spec.ModelAlias
+		// 持久化角色执行配置（保留迁移产生的 legacy 列表 / archived / 派生标记）。
+		if roleMeta != nil {
+			metaToSave := *roleMeta
+			mergeRoleMetaFromDispatch(&metaToSave, req, spec, sessionID, execType, freshSession)
+			_ = r.upsertRoleMeta(ctx, metaToSave)
+		} else {
+			metaToSave := roleMetaRow{UserID: userID, SubjectKey: subjectKey, LegacySessionIDs: []string{}, LegacySubjectKeys: []string{}}
+			mergeRoleMetaFromDispatch(&metaToSave, req, spec, sessionID, execType, freshSession)
+			_ = r.upsertRoleMeta(ctx, metaToSave)
+		}
 	} else if r.botWorkerExec != nil && subjectKind == botcontract.KindBot {
 		// 同事 bot 改走 webapp Remote Control 会话（claude-cli，无 MaxTurns 限制）。
 		cand := strings.TrimSpace(req.SessionID)
@@ -228,6 +338,7 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 		r.executeWorkerTurn(bgCtx, workerTurnParams{
 			userID: userID, runID: runID, sessionID: sessionID,
 			subjectKey: subjectKey, prompt: promptText,
+			timeoutSec: turnTimeoutSec,
 		})
 	})
 	if !started {
@@ -617,6 +728,7 @@ func (r *Runtime) RunSuperBotTurn(ctx context.Context, userID, userText string, 
 	defer r.superBotMu.Unlock()
 
 	sessionID := botcontract.SuperBotSessionID
+	installBotSuperToolsHook()
 	summary := r.buildSuperBotContextSummary(ctx, userID, contextKeys)
 	spec := r.buildSuperBotSpec(summary)
 	if err := r.ensureSessionSpec(ctx, spec); err != nil {
@@ -690,7 +802,11 @@ func (r *Runtime) RunSuperBotTurn(ctx context.Context, userID, userText string, 
 		_, _ = r.st.UpdateRunState(dbCtx, userID, runID, botcontract.RunStateRunning, botcontract.RunStateCompleted, reply, "")
 	} else {
 		state, lReply, errText := classifyRunError(runErr, r.exec, sessionID, hostRunID)
-		_, _ = r.st.UpdateRunState(dbCtx, userID, runID, botcontract.RunStateRunning, state, lReply, errText)
+		persistReply := reply
+		if lReply != "" {
+			persistReply = lReply
+		}
+		_, _ = r.st.UpdateRunState(dbCtx, userID, runID, botcontract.RunStateRunning, state, persistReply, errText)
 	}
 
 	ids, itemMap, receipts := col.snapshot()
@@ -757,9 +873,8 @@ func (r *Runtime) buildSuperBotContextSummary(ctx context.Context, userID string
 func (r *Runtime) executeWorkerTurn(ctx context.Context, p workerTurnParams) {
 	r.executeWorkerTurnInner(ctx, p)
 	// 自动结果卡与 AppendChat 回执在 L1/L2/gate 全部释放之后再写，避免占用并发槽做非模型 IO。
-	if ctx.Err() == nil {
-		r.ensureAutoResultReceipt(context.Background(), p.userID, p.runID)
-	}
+	// 超时/失败终态同样要写（内部使用脱离取消的 ctx 并只处理 completed/failed），不能因 ctx 取消而漏写部分输出。
+	r.ensureAutoResultReceipt(context.Background(), p.userID, p.runID)
 }
 
 func (r *Runtime) executeWorkerTurnInner(ctx context.Context, p workerTurnParams) {
@@ -775,6 +890,9 @@ func (r *Runtime) executeWorkerTurnInner(ctx context.Context, p workerTurnParams
 	if r.isRCSession(p.sessionID) {
 		slotWait = r.rcSlotWaitTimeout
 		turnTimeout = r.rcTurnTimeout
+	}
+	if p.timeoutSec > 0 {
+		turnTimeout = time.Duration(p.timeoutSec) * time.Second
 	}
 
 	bunnySess := r.isBunnyBotSession(p.sessionID)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/anthropic/claude-go/pkg/botcontract"
 	"github.com/anthropic/claude-go/pkg/botdesk"
@@ -41,76 +40,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.metrics.IncFastPath(false)
-	// 未命中 fast-path：落库 user 消息后交给 Super Bot LLM 轮。
-	um := s.appendUserChat(ctx, uid, req.Text, req.MessageID)
-	if s.rt == nil {
-		replyText := "对话执行引擎尚未就绪；你仍可使用「批准」「派只蜜蜂…」「延后30分」等快捷指令直接操作桌面。"
-		rm := s.appendAssistantChat(ctx, uid, &botcontract.ChatMessage{Role: "assistant", Kind: "text", Text: replyText})
-		seq, _ := s.store.LatestSeq(ctx, uid)
-		writeJSONStatus(w, http.StatusOK, botcontract.ChatResponse{
-			OK:          true,
-			UserMessage: um,
-			Reply:       rm,
-			Seq:         seq,
-		})
+	// 未命中 fast-path：落库 user 消息后交给 Super Bot LLM 轮（fast-path / 精确选项 label 即使 async:true 也保持同步 200）。
+	if req.Async {
+		s.handleAsyncChat(ctx, w, uid, req)
 		return
 	}
-
-	turnCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	replyText, items, receipts, err := s.rt.RunSuperBotTurn(turnCtx, uid, req.Text, req.ContextKeys)
-	cancel()
-
-	if err != nil && len(items) == 0 && len(receipts) == 0 {
-		// 完全无产出：502 且保留已落库的 user 消息。
-		writeJSONStatus(w, http.StatusBadGateway, botcontract.ErrorResponse{Error: err.Error()})
-		return
-	}
-
-	kind := "text"
-	if replyText == "" {
-		if err != nil {
-			replyText = "已执行部分操作，模型整理回复超时；可点击下方卡片继续拍板"
-		} else {
-			replyText = "已收到，正在为你跟进。"
-		}
-	}
-	itemIDs := make([]string, 0, len(items))
-	for _, it := range items {
-		if it.ID != "" {
-			itemIDs = append(itemIDs, it.ID)
-		}
-	}
-	rm := s.appendAssistantChat(ctx, uid, &botcontract.ChatMessage{
-		Role:     "assistant",
-		Kind:     kind,
-		Text:     replyText,
-		ItemIDs:  itemIDs,
-		Receipts: receipts,
-	})
-	if len(items) > 0 {
-		byID := make(map[string]botcontract.BotItem, len(items))
-		for _, it := range items {
-			byID[it.ID] = it
-		}
-		ordered := make([]botcontract.BotItem, 0, len(items))
-		for _, id := range itemIDs {
-			if it, ok := byID[id]; ok {
-				ordered = append(ordered, it)
-			}
-		}
-		rm.Items = ordered
-	}
-
-	seq, _ := s.store.LatestSeq(ctx, uid)
-	writeJSONStatus(w, http.StatusOK, botcontract.ChatResponse{
-		OK:          true,
-		UserMessage: um,
-		Reply:       rm,
-		Items:       nonNilItems(items),
-		Receipts:    receipts,
-		FastPath:    "",
-		Seq:         seq,
-	})
+	s.handleSyncSuperBotChat(ctx, w, uid, req)
 }
 
 func (s *Server) handleFastPathChat(ctx context.Context, w http.ResponseWriter, uid string, req botcontract.ChatRequest, cmd botdesk.Command) {
