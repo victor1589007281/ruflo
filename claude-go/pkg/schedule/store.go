@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	_ "modernc.org/sqlite"
 )
 
 // Fixed-width 9-digit UTC fractional seconds keeps lexicographic order identical
@@ -70,8 +70,9 @@ func openSQLite(dbPath string) (*sql.DB, error) {
 			}
 		}
 	}
-	dsn = dsn + sep + "_journal_mode=WAL&_busy_timeout=5000"
-	db, err := sql.Open("sqlite3", dsn)
+	// 纯 Go modernc.org/sqlite（与 botstore 一致），支持 CGO_ENABLED=0 的控制面镜像。
+	dsn = dsn + sep + "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
