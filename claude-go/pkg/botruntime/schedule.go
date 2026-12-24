@@ -97,14 +97,18 @@ func (r *Runtime) resolveScheduledRoleSubjectKey(ctx context.Context, userID, su
 	subjectKey = strings.TrimSpace(subjectKey)
 	roleName = strings.TrimSpace(roleName)
 	if subjectKey != "" {
-		resolved := strings.TrimSpace(r.resolveRoleSubjectKey(ctx, userID, subjectKey))
-		if resolved == "" {
-			resolved = subjectKey
+		// 显式固定 subjectKey 优先且绝不串台：沿 merged_into 链跳转到规范主角色（带环保护）；
+		// 若跳转后 subjects 行尚未落库（如旧调度预留的 subj_sched_<schedule-uuid> 行研方向卡），
+		// 仍按该固定 key 建/复用专属角色，绝不因找不到行而退化成 roleName 匹配把多个方向压到一个角色上。
+		resolved := subjectKey
+		for i := 0; i < 8; i++ {
+			next := strings.TrimSpace(r.resolveRoleSubjectKey(ctx, userID, resolved))
+			if next == "" || next == resolved {
+				break
+			}
+			resolved = next
 		}
-		if _, ok, err := r.findSubject(ctx, userID, resolved); err == nil && ok {
-			return resolved, nil
-		}
-		// SubjectKey 在该用户名下查不到：继续尝试用 RoleName 匹配规范角色。
+		return resolved, nil
 	}
 
 	roles, err := r.ListRoles(ctx, userID)
@@ -122,7 +126,7 @@ func (r *Runtime) resolveScheduledRoleSubjectKey(ctx context.Context, userID, su
 			availableNames = append(availableNames, role.Name)
 		}
 	}
-	// 注意：BFF 迁移刻意把原 subj_sched_* 的 subjectKey 清空，因此按 RoleName 解析时只匹配非派生主角色，
+	// 仅当未给出显式 SubjectKey 时才按 RoleName 解析：只匹配非派生主角色，
 	// 绝不回退命中另一个 IsScheduleDerived 派生角色。
 	if roleName != "" {
 		// 1. 名称完全相等。
@@ -176,6 +180,33 @@ func (r *Runtime) ExecuteScheduledTask(ctx context.Context, in ScheduledTaskInpu
 	}
 }
 
+// scheduledDispatchSubjectMeta 计算定时 bot_dispatch 传给 Dispatch 的 SubjectKind/SessionID/Name/Role：
+//   - 普通角色与 workflow 派生主体统一按 KindBot（native 角色分支）执行，保留原卡片 Name 不被 otter-xxxxxx 覆盖；
+//   - KindClaudeSession（webapp 会话投影卡）保留其 KindClaudeSession 与 SessionID，走 deliverToWebappSession，
+//     绝不覆写成 local KindBot 或丢失绑定会话。
+func scheduledDispatchSubjectMeta(r *Runtime, ctx context.Context, userID, subjectKey string, in ScheduledTaskInput, execType string) (subjectKind, sessionID, name, role string) {
+	subjectKind = botcontract.KindBot
+	if sub, ok, err := r.findSubject(ctx, userID, subjectKey); err == nil && ok {
+		if strings.TrimSpace(sub.Name) != "" {
+			name = strings.TrimSpace(sub.Name)
+		}
+		if strings.TrimSpace(sub.Role) != "" && sub.Role != "webapp 会话" {
+			role = strings.TrimSpace(sub.Role)
+		}
+		if sub.Kind == botcontract.KindClaudeSession || sub.Kind == "claude_session" {
+			subjectKind = botcontract.KindClaudeSession
+			sessionID = strings.TrimSpace(sub.SessionID)
+		}
+	}
+	if name == "" {
+		name = firstNonEmptyStr(strings.TrimSpace(in.RoleName), subjectKey)
+	}
+	if role == "" {
+		role = firstNonEmptyStr(strings.TrimSpace(in.RoleName), "专家同事")
+	}
+	return subjectKind, sessionID, name, role
+}
+
 func (r *Runtime) execScheduledBotDispatch(ctx context.Context, userID string, in ScheduledTaskInput, timeoutSec int) (ScheduledTaskOutcome, error) {
 	// 固定 subjectKey 派发：绝不走 deriveScheduleSubjectKey 另造 subj_sched_*；
 	// 已合并派生 key 重定向主角色；SubjectKey 为空时按 RoleName（角色名或去后缀的标题）匹配规范主角色。
@@ -199,12 +230,18 @@ func (r *Runtime) execScheduledBotDispatch(ctx context.Context, userID string, i
 		permMode = m.PermMode
 	}
 
+	subjectKind, sessionID, reqName, reqRole := scheduledDispatchSubjectMeta(r, ctx, userID, subjectKey, in, execType)
+
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
 	dispatchReq := botcontract.DispatchRequest{
 		SubjectKey:    subjectKey,
-		Title:         truncateRunes(firstNonEmptyStr(in.RoleName, promptText), 20),
+		SubjectKind:   subjectKind,
+		SessionID:     sessionID,
+		Name:          reqName,
+		Role:          reqRole,
+		Title:         truncateRunes(firstNonEmptyStr(reqName, promptText), 20),
 		Prompt:        promptText,
 		ExecutorType:  execType,
 		AgentName:     in.AgentName,
@@ -233,12 +270,12 @@ func (r *Runtime) execScheduledBotDispatch(ctx context.Context, userID string, i
 		cur = run
 	}
 	clean := botcontract.ParseReportMarkdown(cur.Reply)
-	sessionID := r.webappSessionIDFor(cur.SessionID)
+	webSessionID := r.webappSessionIDFor(cur.SessionID)
 	out := ScheduledTaskOutcome{
 		Accepted:       true,
 		ExternalRunID:  cur.ID,
 		SubjectKey:     subjectKey,
-		SessionID:      sessionID,
+		SessionID:      webSessionID,
 		InputTokens:    int64(cur.InputTokens),
 		OutputTokens:   int64(cur.OutputTokens),
 		ReportMarkdown: clean.Markdown,

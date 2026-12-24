@@ -324,6 +324,10 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 	if existingSub != nil {
 		sub.Steer = existingSub.Steer
 		sub.Supplement = existingSub.Supplement
+		// 复用既有角色卡且调用方未显式指定 Name 时，保留原角色名，避免被 species-suffix 默认名覆盖。
+		if strings.TrimSpace(req.Name) == "" && strings.TrimSpace(existingSub.Name) != "" {
+			sub.Name = existingSub.Name
+		}
 	}
 	if err := r.st.UpsertSubjectSpec(ctx, userID, sub); err != nil {
 		_, _ = r.st.UpdateRunState(context.Background(), userID, runID, botcontract.RunStateQueued, botcontract.RunStateFailed, "", "登记 subject 失败: "+err.Error())
