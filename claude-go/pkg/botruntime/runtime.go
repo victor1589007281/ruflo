@@ -5,6 +5,7 @@ package botruntime
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -67,8 +68,14 @@ type Runtime struct {
 	adm            *admission.Controller
 
 	rcSessions        sync.Map // sessionID -> struct{}（走 botWorkerExec 的 RC 会话）
+	nativeSessions    sync.Map // sessionID -> struct{}（claude_native / oneshot native 会话，绝不当 bunny 会话）
+	nonBunnySessions  sync.Map // sessionID -> struct{}（固定 rc 轨道会话，含 claude_native 与 webapp_claude，不走 bunny 并发）
+	nativeSessChecked sync.Map // sessionID -> bool（惰性查 bot_role_meta 并缓存结果）
 	boundRcBots       sync.Map // 已在本进程完成 webapp ensure 的 bot RC 会话缓存
 	rcSlotWaitTimeout time.Duration
+
+	sideDBMu sync.Mutex
+	sideDB   *sql.DB
 	rcTurnTimeout     time.Duration
 
 	l1Sem        chan struct{} // L1 业务并发信号量
@@ -171,8 +178,16 @@ func New(st *botstore.Store, exec sessionapi.SessionExecutor, cfg Config) (*Runt
 		bgCancel:          bgCancel,
 	}
 	builtin.SetBotBridgeHandler(r)
+	defaultRuntime.Store(r)
+	installBotSuperToolsHook()
 	return r, nil
 }
+
+// defaultRuntime 保存最近一次成功创建的 Runtime（botapi 懒加载装配，供定时任务适配层获取实例）。
+var defaultRuntime atomic.Pointer[Runtime]
+
+// DefaultRuntime 返回最近由 New 创建的 Runtime；尚未初始化时返回 nil。
+func DefaultRuntime() *Runtime { return defaultRuntime.Load() }
 
 // ActiveRunCount 返回当前占用 L1 的 run 数。
 func (r *Runtime) ActiveRunCount() int { return int(r.activeRuns.Load()) }
@@ -198,6 +213,13 @@ func (r *Runtime) Stop() {
 		case <-done:
 		case <-time.After(3 * time.Second):
 		}
+
+		r.sideDBMu.Lock()
+		if r.sideDB != nil {
+			_ = r.sideDB.Close()
+			r.sideDB = nil
+		}
+		r.sideDBMu.Unlock()
 	})
 }
 

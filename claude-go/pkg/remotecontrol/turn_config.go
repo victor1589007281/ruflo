@@ -40,6 +40,12 @@ func turnValidateConfig(cfg SessionConfig) error {
 	if !types.ValidPermissionMode(types.PermissionMode(cfg.PermMode)) {
 		return fmt.Errorf("%w: invalid permMode %q", ErrInvalidInput, cfg.PermMode)
 	}
+	if cfg.MaxTurns < 0 {
+		return fmt.Errorf("%w: maxTurns must be >= 0", ErrInvalidInput)
+	}
+	if cfg.MaxTokens < 0 {
+		return fmt.Errorf("%w: maxTokens must be >= 0", ErrInvalidInput)
+	}
 	return nil
 }
 
@@ -92,6 +98,26 @@ func turnApplyPatch(base SessionConfig, patch ConfigPatch) (SessionConfig, bool)
 		out.AgentInterop = *patch.AgentInterop
 		changed = true
 	}
+	if patch.MaxTurns != nil {
+		v := *patch.MaxTurns
+		if v < 0 {
+			v = 0
+		}
+		if v != out.MaxTurns {
+			out.MaxTurns = v
+			changed = true
+		}
+	}
+	if patch.MaxTokens != nil {
+		v := *patch.MaxTokens
+		if v < 0 {
+			v = 0
+		}
+		if v != out.MaxTokens {
+			out.MaxTokens = v
+			changed = true
+		}
+	}
 	if patch.ClearAllowRules {
 		changed = true
 	}
@@ -126,6 +152,12 @@ func turnValidatePatch(patch ConfigPatch) error {
 		if err != nil || !st.IsDir() {
 			return fmt.Errorf("%w: cwd is not an existing directory: %s", ErrInvalidInput, cwd)
 		}
+	}
+	if patch.MaxTurns != nil && *patch.MaxTurns < 0 {
+		return fmt.Errorf("%w: maxTurns must be >= 0 (0 = unlimited)", ErrInvalidInput)
+	}
+	if patch.MaxTokens != nil && *patch.MaxTokens < 0 {
+		return fmt.Errorf("%w: maxTokens must be >= 0 (0 = unlimited)", ErrInvalidInput)
 	}
 	return nil
 }
@@ -246,6 +278,9 @@ func (t *TurnController) applyRuntimeConfig(ctx context.Context, cfg SessionConf
 	t.mu.Unlock()
 	if r != nil {
 		_ = r.SetPermissionMode(cfg.PermMode)
+		if b, ok := r.(interface{ SetBudgetLimits(int, int) }); ok {
+			b.SetBudgetLimits(cfg.MaxTurns, cfg.MaxTokens)
+		}
 	}
 	t.syncAllowRules()
 }
@@ -465,6 +500,10 @@ func turnBuildSpec(sid string, cfg SessionConfig, ownerApp, ownerKey string) ses
 		ToolProfile: "coding",
 		OwnerID:     ownerKey,
 		App:         ownerApp,
+	}
+	if cfg.MaxTokens > 0 {
+		// 仅非零时写入：零值不改变既有 SpecHash，避免未配置预算的会话发生无意义漂移。
+		sp.MaxRunTokens = cfg.MaxTokens
 	}
 	return sp
 }

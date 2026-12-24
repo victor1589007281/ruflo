@@ -150,6 +150,38 @@ type SessionConfig struct {
 	Executor         string `json:"executor"`                   // "native"|"claude-cli"（默认 native）
 	SubagentApproval *bool  `json:"subagentApproval,omitempty"` // 默认 true
 	AgentInterop     bool   `json:"agentInterop"`
+	MaxTurns         int    `json:"maxTurns,omitempty"`  // 单轮最大模型轮数，<=0 不限
+	MaxTokens        int    `json:"maxTokens,omitempty"` // run 级累计 token 预算，<=0 不限（兼容 maxRunTokens 输入别名）
+}
+
+// UnmarshalJSON 兼容 maxRunTokens / snake_case 预算别名输入，保持零值语义向后兼容。
+func (c *SessionConfig) UnmarshalJSON(data []byte) error {
+	type plain SessionConfig
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	var aux struct {
+		MaxTurnsSnake    *int `json:"max_turns"`
+		MaxTokensSnake   *int `json:"max_tokens"`
+		MaxRunTokens     *int `json:"maxRunTokens"`
+		MaxRunTokensSnake *int `json:"max_run_tokens"`
+	}
+	if err := json.Unmarshal(data, &aux); err == nil {
+		if p.MaxTurns == 0 && aux.MaxTurnsSnake != nil {
+			p.MaxTurns = *aux.MaxTurnsSnake
+		}
+		if p.MaxTokens == 0 {
+			for _, v := range []*int{aux.MaxTokensSnake, aux.MaxRunTokens, aux.MaxRunTokensSnake} {
+				if v != nil {
+					p.MaxTokens = *v
+					break
+				}
+			}
+		}
+	}
+	*c = SessionConfig(p)
+	return nil
 }
 
 // SubagentApprovalOn 报告是否允许子代理继承 Interactor（默认 true，除非显式 false）。
@@ -329,6 +361,39 @@ type ConfigPatch struct {
 	SubagentApproval *bool   `json:"subagentApproval,omitempty"`
 	AgentInterop     *bool   `json:"agentInterop,omitempty"`
 	ClearAllowRules  bool    `json:"clearAllowRules,omitempty"`
+	MaxTurns         *int    `json:"maxTurns,omitempty"`  // <=0 表示清除上限恢复不限
+	MaxTokens        *int    `json:"maxTokens,omitempty"` // run 级累计 token 预算；<=0 恢复不限（兼容 maxRunTokens 输入别名）
+}
+
+// UnmarshalJSON 兼容 maxRunTokens / snake_case 预算别名输入，显式 0 同样生效（用于清除上限）。
+func (p *ConfigPatch) UnmarshalJSON(data []byte) error {
+	type plain ConfigPatch
+	var out plain
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err == nil {
+		pickInt := func(keys ...string) *int {
+			for _, k := range keys {
+				if v, ok := raw[k]; ok {
+					var n int
+					if json.Unmarshal(v, &n) == nil {
+						return &n
+					}
+				}
+			}
+			return nil
+		}
+		if out.MaxTurns == nil {
+			out.MaxTurns = pickInt("max_turns")
+		}
+		if out.MaxTokens == nil {
+			out.MaxTokens = pickInt("maxRunTokens", "max_tokens", "max_run_tokens")
+		}
+	}
+	*p = ConfigPatch(out)
+	return nil
 }
 
 type ConfigResult struct {

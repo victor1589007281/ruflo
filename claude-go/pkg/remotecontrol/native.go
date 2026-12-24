@@ -5,14 +5,45 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/anthropic/claude-go/pkg/engine"
 	"github.com/anthropic/claude-go/pkg/feishu"
 	"github.com/anthropic/claude-go/pkg/types"
 )
+
+// internal_hook 位于 pkg/engine 内部不可直接 import；这里通过 linkname 拿到公开构造函数
+// （返回单个指针，与 unsafe.Pointer 返回 ABI 一致），再用反射写回公开的 Engine.RunBudget 字段。
+//
+//go:linkname nativeNewRunBudgetGate github.com/anthropic/claude-go/pkg/engine/internal_hook.NewRunBudgetGate
+func nativeNewRunBudgetGate(limit int) unsafe.Pointer
+
+type runBudgetProbe interface {
+	Spent() int
+	Exhausted() bool
+	Limit() int
+}
+
+func installNativeRunBudget(eng *engine.QueryEngine, limit int) (restore func(), probe runBudgetProbe) {
+	if eng == nil || limit <= 0 {
+		return func() {}, nil
+	}
+	f := reflect.ValueOf(eng).Elem().FieldByName("RunBudget")
+	if !f.IsValid() || !f.CanSet() || !f.CanInterface() {
+		return func() {}, nil
+	}
+	old := reflect.New(f.Type()).Elem()
+	old.Set(f)
+	ptr := nativeNewRunBudgetGate(limit)
+	fresh := reflect.NewAt(f.Type().Elem(), ptr)
+	f.Set(fresh)
+	p, _ := fresh.Interface().(runBudgetProbe)
+	return func() { f.Set(old) }, p
+}
 
 // native.go — 进程内 NativeRunner（Executor="native", RunnerMode="inprocess"）。
 //
@@ -134,6 +165,9 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 		}
 	}
 	ov.AllowSubagentInteractor = cfg.SubagentApprovalOn()
+	if cfg.MaxTurns > 0 {
+		ov.MaxTurns = cfg.MaxTurns
+	}
 	if cfg.Model != "" {
 		ov.Model = cfg.Model
 	}
@@ -146,6 +180,17 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 		ov.PermModeOverride = &pm
 	}
 	runCtx = engine.WithRunOverrides(runCtx, ov)
+
+	// run 级累计 token 预算：在底层引擎上挂一个独立的 RunBudgetGate（本轮结束后还原），
+	// 引擎在轮次边界耗尽时以 budget_exhausted 终态停止，绝不伪造 completed。
+	var budgetProbe runBudgetProbe
+	restoreBudget := func() {}
+	if cfg.MaxTokens > 0 && r.deps.SM != nil {
+		if sess := r.deps.SM.Get(r.deps.SessionID); sess != nil && sess.Engine != nil {
+			restoreBudget, budgetProbe = installNativeRunBudget(sess.Engine, cfg.MaxTokens)
+		}
+	}
+	defer restoreBudget()
 
 	// 2. 组装多模态附加块与提示词。SubmitStreamBlocks 会在 extraBlocks 之后自动追加
 	// userContent 文本块，因此这里 extraBlocks 只放图片等媒体块，文本类附件合并进 text，
@@ -220,12 +265,36 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 			ErrText:  errText,
 		}, nil
 	}
+	budgetExceeded := budgetProbe != nil && budgetProbe.Exhausted()
 	if err != nil {
+		es := err.Error()
+		if strings.Contains(es, "budget_exhausted") || strings.Contains(es, "max_tokens_exhausted") || strings.Contains(es, "run token budget exhausted") {
+			budgetExceeded = true
+		}
+	}
+	if budgetExceeded {
+		limit, spent := cfg.MaxTokens, 0
+		if budgetProbe != nil {
+			limit = budgetProbe.Limit()
+			spent = budgetProbe.Spent()
+		}
 		return TurnRunResult{
 			Reply:    reply,
 			NumTurns: numTurns,
 			Status:   "failed",
-			ErrText:  err.Error(),
+			ErrText:  fmt.Sprintf("max_tokens_exhausted: run token budget exceeded (limit=%d, spent=%d)", limit, spent),
+		}, nil
+	}
+	if err != nil {
+		errText := err.Error()
+		if cfg.MaxTurns > 0 && strings.Contains(errText, "max_turns") {
+			errText = fmt.Sprintf("max_turns_exhausted: reached maxTurns=%d (%s)", cfg.MaxTurns, errText)
+		}
+		return TurnRunResult{
+			Reply:    reply,
+			NumTurns: numTurns,
+			Status:   "failed",
+			ErrText:  errText,
 		}, nil
 	}
 	// 对齐 webapp remoteControl 伪 result 过滤纪律：completed 回合 result 文本必须非空。
@@ -288,6 +357,20 @@ func (r *NativeRunner) SetPermissionMode(mode string) error {
 	defer r.mu.Unlock()
 	r.cfg.PermMode = mode
 	return nil
+}
+
+// SetBudgetLimits 热更新执行器的 maxTurns / maxTokens 上限（<=0 表示不限）。
+func (r *NativeRunner) SetBudgetLimits(maxTurns, maxTokens int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if maxTurns < 0 {
+		maxTurns = 0
+	}
+	if maxTokens < 0 {
+		maxTokens = 0
+	}
+	r.cfg.MaxTurns = maxTurns
+	r.cfg.MaxTokens = maxTokens
 }
 
 // Health 报告执行器健康信息。
