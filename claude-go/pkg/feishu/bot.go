@@ -802,7 +802,11 @@ func NewBot(config *BotConfig) (*Bot, error) {
 		bot.cronSched.SetLease(cluster.NewFileLease(leaseDir, 5*time.Minute))
 		log.Printf("[Cron] 分布式选主已启用, 租约目录: %s", leaseDir)
 	}
-	bot.cronSched.Start()
+	if strings.TrimSpace(os.Getenv("LEGACY_CRON_ENABLED")) == "0" {
+		log.Printf("[Cron] LEGACY_CRON_ENABLED=0：停用 legacy cron_jobs 调度循环，交由统一调度内核执行（已导入 builtin_sync 任务）")
+	} else {
+		bot.cronSched.Start()
+	}
 
 	// 13. 初始化 Vision 客户端 (经 L1 网关: vision.LLMClient = SimpleComplete + RawComplete,
 	//     两件套都由 llmgw.SimpleClient 转调, 故网关接口必须带 Raw)

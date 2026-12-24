@@ -62,22 +62,90 @@ type ScheduledTaskOutcome struct {
 	ErrorText      string `json:"errorText"`
 }
 
-func (r *Runtime) resolveScheduleUserID(ctx context.Context, hint string) string {
+func (r *Runtime) resolveScheduleUserID(ctx context.Context, hint, subjectKey string) string {
 	if h := strings.TrimSpace(hint); h != "" {
 		return h
+	}
+	// 固定角色归属优先：按 subjects.key 找到角色真正的属主（避免多用户库里 knownUserIDs 字典序选错人）。
+	subjectKey = strings.TrimSpace(subjectKey)
+	if subjectKey != "" {
+		if db, err := r.sideDBConn(ctx); err == nil {
+			var uid string
+			if err := db.QueryRowContext(ctx, `SELECT user_id FROM subjects WHERE key = ? LIMIT 1`, subjectKey).Scan(&uid); err == nil && strings.TrimSpace(uid) != "" {
+				return strings.TrimSpace(uid)
+			}
+		}
+	}
+	// 其次选持有角色最多的桌面属主（本部署单主用户桌面，其他 user_id 往往只有 1 个外部/验收卡片）。
+	if db, err := r.sideDBConn(ctx); err == nil {
+		var uid string
+		if err := db.QueryRowContext(ctx, `SELECT user_id FROM subjects GROUP BY user_id ORDER BY COUNT(*) DESC, MAX(updated_at) DESC LIMIT 1`).Scan(&uid); err == nil && strings.TrimSpace(uid) != "" {
+			return strings.TrimSpace(uid)
+		}
 	}
 	known := r.knownUserIDs()
 	if len(known) > 0 {
 		sort.Strings(known)
 		return known[0]
 	}
-	if db, err := r.sideDBConn(ctx); err == nil {
-		var uid string
-		if err := db.QueryRowContext(ctx, `SELECT user_id FROM subjects GROUP BY user_id ORDER BY COUNT(*) DESC LIMIT 1`).Scan(&uid); err == nil && strings.TrimSpace(uid) != "" {
-			return strings.TrimSpace(uid)
+	return "default"
+}
+
+// resolveScheduledRoleSubjectKey 把定时任务的 SubjectKey（可能为 subj_sched_* 已合并派生 key 或空串）
+// 与 RoleName（如 "AI 运行质量官" / "行研官" / 带“日报”后缀的任务标题）解析成固定主角色 subjectKey。
+func (r *Runtime) resolveScheduledRoleSubjectKey(ctx context.Context, userID, subjectKey, roleName string) (string, error) {
+	subjectKey = strings.TrimSpace(subjectKey)
+	roleName = strings.TrimSpace(roleName)
+	if subjectKey != "" {
+		resolved := strings.TrimSpace(r.resolveRoleSubjectKey(ctx, userID, subjectKey))
+		if resolved == "" {
+			resolved = subjectKey
+		}
+		if _, ok, err := r.findSubject(ctx, userID, resolved); err == nil && ok {
+			return resolved, nil
+		}
+		// SubjectKey 在该用户名下查不到：继续尝试用 RoleName 匹配规范角色。
+	}
+
+	roles, err := r.ListRoles(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	nonArchived := make([]botcontract.RoleDTO, 0, len(roles))
+	availableNames := make([]string, 0, len(roles))
+	for _, role := range roles {
+		if role.Archived {
+			continue
+		}
+		nonArchived = append(nonArchived, role)
+		if !role.IsScheduleDerived && role.Name != "" {
+			availableNames = append(availableNames, role.Name)
 		}
 	}
-	return "default"
+	// 注意：BFF 迁移刻意把原 subj_sched_* 的 subjectKey 清空，因此按 RoleName 解析时只匹配非派生主角色，
+	// 绝不回退命中另一个 IsScheduleDerived 派生角色。
+	if roleName != "" {
+		// 1. 名称完全相等。
+		for _, role := range nonArchived {
+			if role.Name == roleName && !role.IsScheduleDerived {
+				return role.SubjectKey, nil
+			}
+		}
+		// 2. 复用迁移预览的 normalizeRoleCore / matchMainRole 打分匹配（剥离“日报/定时任务”等后缀，带歧义护栏）。
+		mains := make([]botcontract.Subject, 0, len(nonArchived))
+		for _, role := range nonArchived {
+			if role.IsScheduleDerived {
+				continue
+			}
+			mains = append(mains, botcontract.Subject{Key: role.SubjectKey, Name: role.Name, Role: role.Name})
+		}
+		if m, ok := matchMainRole(botcontract.Subject{Name: roleName, Role: roleName}, mains); ok && m.Key != "" {
+			return m.Key, nil
+		}
+	}
+
+	return "", fmt.Errorf("无法解析定时任务目标角色（subjectKey=%q roleName=%q）；可选主角色: %s",
+		subjectKey, roleName, strings.Join(availableNames, "、"))
 }
 
 // ExecuteScheduledTask 执行一次统一调度的目标任务（targetKind = bot_dispatch | super_bot）。
@@ -90,7 +158,7 @@ func (r *Runtime) ExecuteScheduledTask(ctx context.Context, in ScheduledTaskInpu
 	if timeoutSec <= 0 {
 		timeoutSec = 1800
 	}
-	userID := r.resolveScheduleUserID(ctx, in.UserID)
+	userID := r.resolveScheduleUserID(ctx, in.UserID, in.SubjectKey)
 	r.noteUser(userID)
 
 	kind := strings.TrimSpace(in.TargetKind)
@@ -109,10 +177,14 @@ func (r *Runtime) ExecuteScheduledTask(ctx context.Context, in ScheduledTaskInpu
 }
 
 func (r *Runtime) execScheduledBotDispatch(ctx context.Context, userID string, in ScheduledTaskInput, timeoutSec int) (ScheduledTaskOutcome, error) {
-	// 固定 subjectKey 派发：绝不走 deriveScheduleSubjectKey 另造 subj_sched_*；若传入已合并的派生 key，重定向到主角色。
-	subjectKey := r.resolveRoleSubjectKey(ctx, userID, strings.TrimSpace(in.SubjectKey))
-	if subjectKey == "" {
-		return ScheduledTaskOutcome{Accepted: false}, errors.New("bot_dispatch 缺少固定 subjectKey")
+	// 固定 subjectKey 派发：绝不走 deriveScheduleSubjectKey 另造 subj_sched_*；
+	// 已合并派生 key 重定向主角色；SubjectKey 为空时按 RoleName（角色名或去后缀的标题）匹配规范主角色。
+	subjectKey, resolveErr := r.resolveScheduledRoleSubjectKey(ctx, userID, in.SubjectKey, in.RoleName)
+	if resolveErr != nil || subjectKey == "" {
+		if resolveErr == nil {
+			resolveErr = errors.New("bot_dispatch 未能确定固定 subjectKey")
+		}
+		return ScheduledTaskOutcome{Accepted: false}, resolveErr
 	}
 	promptText := strings.TrimSpace(in.Prompt)
 	if promptText == "" {
