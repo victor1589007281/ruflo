@@ -292,7 +292,7 @@ func TestMCPProtocolAndTools(t *testing.T) {
 		t.Fatalf("ping wrong: %s", recPing.Body.String())
 	}
 
-	// tools/list 6 tools（含 webapp_session_create）
+	// tools/list 8 tools（含 webapp_session_create、bot_ask_colleague、bot_get_colleague_reports）
 	recList := postMCP(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
 	var listResp struct {
 		Result struct {
@@ -300,8 +300,17 @@ func TestMCPProtocolAndTools(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(recList.Body.Bytes(), &listResp)
-	if len(listResp.Result.Tools) != 6 {
-		t.Fatalf("expected 6 MCP tools, got %d", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 8 {
+		t.Fatalf("expected 8 MCP tools, got %d", len(listResp.Result.Tools))
+	}
+	hasColleagueTools := map[string]bool{}
+	for _, tl := range listResp.Result.Tools {
+		if tl.Name == "bot_ask_colleague" || tl.Name == "bot_get_colleague_reports" {
+			hasColleagueTools[tl.Name] = true
+		}
+	}
+	if !hasColleagueTools["bot_ask_colleague"] || !hasColleagueTools["bot_get_colleague_reports"] {
+		t.Fatalf("MCP tools/list 缺少 bot_ask_colleague / bot_get_colleague_reports: %+v", listResp.Result.Tools)
 	}
 	hasWebappCreate := false
 	for _, tl := range listResp.Result.Tools {

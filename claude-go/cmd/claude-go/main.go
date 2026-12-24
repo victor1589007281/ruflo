@@ -36,6 +36,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/anthropic/claude-go/cmd/claude-go/internal/schedwire"
 	"github.com/anthropic/claude-go/pkg/agent"
 	"github.com/anthropic/claude-go/pkg/agent/modelconfig"
 	"github.com/anthropic/claude-go/pkg/agentbind"
@@ -2130,7 +2131,23 @@ JSON 配置文件示例:
 						if botDBPath == "" {
 							botDBPath = filepath.Join(stateDir, "bot.db")
 						}
-						botapi.MountLazy(mux, func() (http.Handler, error) {
+						// getBotStack 惰性单例构建 bot store/runtime/http handler：botapi.MountLazy 与统一调度内核
+						// 共用同一份实例（同一 bot.db 连接、同一 botruntime.Runtime），失败不缓存以便下次重试。
+						type botStack struct {
+							handler http.Handler
+							rt      *botruntime.Runtime
+							srv     *botapi.Server
+						}
+						var (
+							botStackMu sync.Mutex
+							botStackV  *botStack
+						)
+						getBotStack := func() (*botStack, error) {
+							botStackMu.Lock()
+							defer botStackMu.Unlock()
+							if botStackV != nil {
+								return botStackV, nil
+							}
 							if botRef == nil {
 								return nil, fmt.Errorf("bot 尚未初始化")
 							}
@@ -2234,9 +2251,58 @@ JSON 配置文件示例:
 								return nil, err
 							}
 							srv.StartBackground(context.Background())
-							return srv.Handler(), nil
+							bs := &botStack{handler: srv.Handler(), rt: rt, srv: srv}
+							botStackV = bs
+							return bs, nil
+						}
+						botapi.MountLazy(mux, func() (http.Handler, error) {
+							bs, err := getBotStack()
+							if err != nil {
+								return nil, err
+							}
+							return bs.handler, nil
 						})
 						fmt.Printf("[BotDesk] 已挂载 /api/bot 与 /api/desk 到 wiki API 端口 %d（惰性初始化）\n",
+							config.Wiki.APIPort)
+
+						// 统一调度内核 (/api/schedules/*): 与 botapi 同端口同 mux，外层套相同 HMAC 鉴权。
+						// 执行器复用进程内 botruntime（bot_dispatch/super_bot）与 feishu TriggerSyncNow（builtin_sync）。
+						legacyCronPath := os.Getenv("SCHEDULE_LEGACY_CRON_PATH")
+						if legacyCronPath == "" {
+							legacyCronPath = filepath.Join(stateDir, "cron", "cron_jobs.json")
+						}
+						schedDBPath := os.Getenv("SCHEDULE_DB_PATH")
+						if schedDBPath == "" {
+							schedDBPath = filepath.Join(stateDir, "scheduler", "schedule.db")
+						}
+						schedW := schedwire.New(schedwire.Options{
+							DBPath:          schedDBPath,
+							LegacyCronPath:  legacyCronPath,
+							DefaultTimezone: "Asia/Shanghai",
+							HMACSecret:      os.Getenv("BOT_HMAC_SECRET"),
+							EnsureStack: func() error {
+								_, err := getBotStack()
+								return err
+							},
+							Executor: newScheduleBotExecutor(func() (*botruntime.Runtime, *botapi.Server, error) {
+								bs, err := getBotStack()
+								if err != nil {
+									return nil, nil, err
+								}
+								return bs.rt, bs.srv, nil
+							}),
+							BuiltinSync: func(ctx context.Context, source string) (string, error) {
+								if botRef == nil {
+									return "", fmt.Errorf("bot 尚未初始化")
+								}
+								return botRef.TriggerSyncNow(ctx, source)
+							},
+						})
+						schedH := schedW.Handler()
+						mux.Handle("/api/schedules", schedH)
+						mux.Handle("/api/schedules/", schedH)
+						schedW.Start(context.Background())
+						fmt.Printf("[Schedule] 已挂载 /api/schedules 到 wiki API 端口 %d（Asia/Shanghai 统一调度内核）\n",
 							config.Wiki.APIPort)
 					},
 					func(mux *http.ServeMux) {

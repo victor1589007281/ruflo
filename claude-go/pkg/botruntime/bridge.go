@@ -25,6 +25,8 @@ type turnCollector struct {
 	itemIDs  []string
 	itemMap  map[string]botcontract.BotItem
 	receipts []botcontract.ChatReceipt
+
+	askColleagueCounts map[string]int
 }
 
 func (c *turnCollector) addItem(it botcontract.BotItem) {
@@ -115,6 +117,10 @@ func (r *Runtime) HandleBotTool(ctx context.Context, sessionID, toolName string,
 		return r.handleToolSnoozeItem(ctxBg, sessionID, args)
 	case builtin.BotToolFocus:
 		return r.handleToolFocus(ctxBg, sessionID, args)
+	case BotToolAskColleague:
+		return r.handleToolAskColleague(ctxBg, sessionID, args, col)
+	case BotToolGetColleagueReport:
+		return r.handleToolGetColleagueReports(ctxBg, sessionID, args, col)
 	default:
 		return "", fmt.Errorf("未知的 bot 工具: %s", toolName)
 	}

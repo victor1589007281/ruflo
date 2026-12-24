@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/anthropic/claude-go/pkg/botcontract"
@@ -49,6 +50,12 @@ func (r *Runtime) bunnyWorkerCapable() bool {
 func (r *Runtime) isBunnyBotSession(sessionID string) bool {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" || sid == botcontract.SuperBotSessionID || !r.bunnyWorkerCapable() {
+		return false
+	}
+	if _, ok := r.nonBunnySessions.Load(sid); ok {
+		return false
+	}
+	if r.isNativeSession(sid) {
 		return false
 	}
 	return r.isRCSession(sid)
@@ -186,11 +193,11 @@ func (r *Runtime) BindBotRcSessionsForUser(ctx context.Context, userID string) {
 
 // createWebappSessionArgs 是 webapp_session_create 的内部参数结构。
 type createWebappSessionArgs struct {
-	Title         string `json:"title"`
-	Prompt        string `json:"prompt"`
-	Model         string `json:"model"`
-	ModelAlias    string `json:"modelAlias"`
-	Cwd           string `json:"cwd"`
+	Title          string `json:"title"`
+	Prompt         string `json:"prompt"`
+	Model          string `json:"model"`
+	ModelAlias     string `json:"modelAlias"`
+	Cwd            string `json:"cwd"`
 	RemoteBackend  string `json:"remoteBackend"`
 	PermMode       string `json:"permMode"`
 	ExecutionTrack string `json:"executionTrack"`
@@ -270,10 +277,10 @@ func (r *Runtime) createWebappSessionCore(ctx context.Context, userID string, in
 		r.webappSessions = sessionapi.NewWebappSessionClient()
 	}
 	res, err := r.webappSessions.CreateSession(ctx, sessionapi.CreateWebappSessionInput{
-		Title:         in.Title,
-		Prompt:        in.Prompt,
-		Model:         in.Model, // 留空即不传，由 webapp 用默认模型，绝不强塞 BOT_DEFAULT_MODEL
-		Cwd:           in.Cwd,
+		Title:          in.Title,
+		Prompt:         in.Prompt,
+		Model:          in.Model, // 留空即不传，由 webapp 用默认模型，绝不强塞 BOT_DEFAULT_MODEL
+		Cwd:            in.Cwd,
 		RemoteBackend:  in.RemoteBackend,
 		PermMode:       in.PermMode,
 		ExecutionTrack: in.ExecutionTrack,
@@ -310,14 +317,14 @@ func (r *Runtime) createWebappSessionCore(ctx context.Context, userID string, in
 	_, _ = r.st.UpsertSubjects(ctx, userID, []botcontract.Subject{sub})
 
 	out := map[string]any{
-		"ok":         true,
-		"sessionId":  res.SessionID,
-		"openUrl":    res.OpenURL,
-		"title":      firstNonEmptyStr(res.Title, in.Title),
-		"model":      res.Model,
+		"ok":             true,
+		"sessionId":      res.SessionID,
+		"openUrl":        res.OpenURL,
+		"title":          firstNonEmptyStr(res.Title, in.Title),
+		"model":          res.Model,
 		"executionTrack": in.ExecutionTrack,
-		"subjectKey": sub.Key,
-		"message":    fmt.Sprintf("已创建新的 webapp 会话，首条任务指令已提交。打开链接：%s", res.OpenURL),
+		"subjectKey":     sub.Key,
+		"message":        fmt.Sprintf("已创建新的 webapp 会话，首条任务指令已提交。打开链接：%s", res.OpenURL),
 	}
 	_ = now
 	return out, &sub, nil
@@ -400,13 +407,27 @@ func firstNonEmptyStr(vals ...string) string {
 	return ""
 }
 
-// ensureAutoResultReceipt 在 worker run 到达 completed/failed 且尚无 ResultCard 时：
-// 1) 写入简版结果卡（先 GetRun 复查，避免覆盖并发 bot_report_result 写卡）；
-// 2) 通过 AppendChat 给用户写一条可见回执消息（绝不触发头狼 LLM 新回合、不 CreateWakeup）。
-func (r *Runtime) ensureAutoResultReceipt(ctx context.Context, userID, runID string) {
-	if ctx == nil {
-		ctx = context.Background()
+func (r *Runtime) markNonBunnySession(sessionID string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid != "" {
+		r.nonBunnySessions.Store(sid, struct{}{})
 	}
+}
+
+// ensureAutoResultReceipt 在 worker run 到达 completed/failed 且尚无 ResultCard 时：
+//  1. 用 ParseReportMarkdown 清洗契约 JSON 包装，写完整 report_markdown + run_id 结果卡（先 GetRun 复查防覆盖手动卡）；
+//  2. AppendChat 写一条 kind='text' 回执，正文为完整清洗 Markdown（超 20000 runes 分段并附提示，绝不截成 300 字），
+//     不触发头狼 LLM 新回合、不 CreateWakeup。
+func (r *Runtime) ensureAutoResultReceipt(ctx context.Context, userID, runID string) {
+	// 脱离外层可能已取消/超时的 turn ctx，确保失败/超时 run 也能落结果卡与聊天回执。
+	base := context.Background()
+	if ctx != nil {
+		base = context.WithoutCancel(ctx)
+	}
+	dbCtx, dbCancel := context.WithTimeout(base, 20*time.Second)
+	defer dbCancel()
+	ctx = dbCtx
+
 	cur, err := r.st.GetRun(ctx, userID, runID)
 	if err != nil || cur == nil {
 		return
@@ -418,9 +439,20 @@ func (r *Runtime) ensureAutoResultReceipt(ctx context.Context, userID, runID str
 		return
 	}
 
-	promptLine := firstLineRunes(cur.Prompt, 24)
-	reply := strings.TrimSpace(cur.Reply)
-	isEmptyReply := reply == "" || reply == "(无回复内容)"
+	subjectName := ""
+	roleName := ""
+	if sub, ok, ferr := r.findSubject(ctx, userID, cur.SubjectKey); ferr == nil && ok {
+		subjectName = sub.Name
+		roleName = firstNonEmptyStr(sub.Name, sub.Role)
+	}
+
+	clean := botcontract.ParseReportMarkdown(cur.Reply)
+	cleanMD := strings.TrimSpace(clean.Markdown)
+	name := firstNonEmptyStr(nonBoilerplateTitle(roleName), reportHeadingTitle(cleanMD), nonBoilerplateTitle(subjectName), "任务报告")
+	title := name + " · " + reportDateLabel(cur)
+
+	replyTrim := strings.TrimSpace(cur.Reply)
+	isEmptyReply := replyTrim == "" || replyTrim == "(无回复内容)"
 
 	var card botcontract.ResultCard
 	var chatText string
@@ -428,27 +460,41 @@ func (r *Runtime) ensureAutoResultReceipt(ctx context.Context, userID, runID str
 		if isEmptyReply {
 			return
 		}
+		summarySrc := firstNonEmptyStr(clean.Summary, cleanMD, cur.Reply)
 		card = botcontract.ResultCard{
-			Title:   firstNonEmptyStr(promptLine, "任务完成"),
-			Summary: truncateRunes(reply, 800),
-			Verdict: "info",
+			Title:          title,
+			Summary:        truncateRunes(summarySrc, 4000),
+			Verdict:        "info",
+			ReportMarkdown: cleanMD,
+			RunID:          runID,
 		}
-		chatText = "已完成：" + truncateRunes(reply, 300)
+		chatText = capReportBodyRunes(cleanMD, 20000, reportSegmentSuffix)
+		if chatText == "" {
+			chatText = capReportBodyRunes(summarySrc, 20000, reportSegmentSuffix)
+		}
 	} else {
 		errText := strings.TrimSpace(cur.Error)
 		if errText == "" {
 			errText = "执行失败"
 		}
-		summary := truncateRunes(errText, 500)
-		chatText = "未完成：" + truncateRunes(errText, 260)
+		sumParts := []string{errText}
 		if !isEmptyReply {
-			summary += "\n\n部分回复摘要：" + truncateRunes(reply, 500)
-			chatText += "\n部分回复：" + truncateRunes(reply, 200)
+			sumParts = append(sumParts, firstNonEmptyStr(clean.Summary, cleanMD))
 		}
+		summarySrc := strings.TrimSpace(strings.Join(sumParts, "\n\n"))
 		card = botcontract.ResultCard{
-			Title:   "未完成：" + firstNonEmptyStr(firstLineRunes(cur.Prompt, 20), "执行失败"),
-			Summary: truncateRunes(summary, 800),
-			Verdict: "fail",
+			Title:          name + " · 未完成：" + reportDateLabel(cur),
+			Summary:        truncateRunes(summarySrc, 4000),
+			Verdict:        "fail",
+			ReportMarkdown: cleanMD,
+			RunID:          runID,
+		}
+		// 失败/中断同样把部分输出完整给出（带警示说明，不伪装完整结论）。
+		if !isEmptyReply {
+			partialBody := capReportBodyRunes(firstNonEmptyStr(cleanMD, cur.Reply), 20000, reportSegmentSuffix)
+			chatText = "⚠️ 本轮执行未完成（" + truncateRunes(errText, 200) + "），以下仅为已产出的部分内容：\n\n" + partialBody
+		} else {
+			chatText = "⚠️ 本轮执行未完成：" + errText
 		}
 	}
 
@@ -461,10 +507,6 @@ func (r *Runtime) ensureAutoResultReceipt(ctx context.Context, userID, runID str
 		return
 	}
 
-	subjectName := ""
-	if sub, ok, ferr := r.findSubject(ctx, userID, cur.SubjectKey); ferr == nil && ok {
-		subjectName = sub.Name
-	}
 	_, _ = r.st.AppendChat(ctx, userID, &botcontract.ChatMessage{
 		Role:       "assistant",
 		Kind:       "text",
@@ -474,6 +516,60 @@ func (r *Runtime) ensureAutoResultReceipt(ctx context.Context, userID, runID str
 		SourceName: subjectName,
 		ResultCard: &card,
 	})
+}
+
+const reportSegmentSuffix = "\n\n[正文过长已分段，完整报告点下方报告卡查看]"
+
+func capReportBodyRunes(s string, max int, suffix string) string {
+	s = strings.TrimSpace(s)
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + suffix
+}
+
+func nonBoilerplateTitle(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimLeft(s, "#")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	for _, bp := range []string{"角色与职责说明", "角色与职责", "本次任务目标", "任务目标", "角色说明", "职责说明", "工作职责", "输出要求"} {
+		if strings.HasPrefix(s, bp) {
+			return ""
+		}
+	}
+	return truncateRunes(s, 60)
+}
+
+func reportHeadingTitle(md string) string {
+	for _, line := range strings.Split(md, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "#") {
+			if title := nonBoilerplateTitle(t); title != "" {
+				return title
+			}
+		}
+	}
+	return ""
+}
+
+func reportDateLabel(cur *botcontract.Run) string {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil || loc == nil {
+		loc = time.Local
+	}
+	for _, s := range []string{cur.FinishedAt, cur.CreatedAt} {
+		if t, ok := parseRunTime(s); ok {
+			return t.In(loc).Format("2006-01-02")
+		}
+	}
+	return time.Now().In(loc).Format("2006-01-02")
 }
 
 func firstLineRunes(s string, n int) string {

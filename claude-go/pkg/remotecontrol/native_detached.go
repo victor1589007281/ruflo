@@ -460,6 +460,9 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 		Model:                   model,
 		AllowSubagentInteractor: cfg.SubagentApprovalOn(),
 	}
+	if cfg.MaxTurns > 0 {
+		ov.MaxTurns = cfg.MaxTurns
+	}
 	if interactor != nil {
 		ov.Interactor = interactor
 	}

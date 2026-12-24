@@ -133,6 +133,35 @@ var mcpTools = []mcpToolSpec{
 			"required": []string{"itemId"},
 		},
 	},
+	{
+		Name:        "bot_ask_colleague",
+		Description: "向指定同事角色（subjectKey）追问或派发一次协作任务并同步等待终态，返回完整未截断的最终回复 reply、清洗后的 reportMarkdown、runId、sessionId 与 token 用量。同一 Super Bot 回合内对同一 subjectKey 最多追问 4 次。",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"subjectKey": map[string]any{"type": "string", "description": "同事角色固定 subjectKey"},
+				"message":    map[string]any{"type": "string", "description": "追问或任务指令内容"},
+				"timeoutSec": map[string]any{"type": "integer", "description": "等待超时秒数，默认 900，上限 1800"},
+				"maxTurns":   map[string]any{"type": "integer", "description": "可选最大轮数预算"},
+				"maxTokens":  map[string]any{"type": "integer", "description": "可选最大 token 预算"},
+			},
+			"required": []string{"subjectKey", "message"},
+		},
+	},
+	{
+		Name:        "bot_get_colleague_reports",
+		Description: "查询指定同事角色（subjectKey）的历史报告列表（含完整清洗 Markdown、摘要、结论状态与 token 用量），支持 since/until（RFC3339 或 YYYY-MM-DD）与 limit（默认 14，上限 50）。",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"subjectKey": map[string]any{"type": "string", "description": "同事角色固定 subjectKey"},
+				"since":      map[string]any{"type": "string", "description": "起始时间（RFC3339 或 YYYY-MM-DD，含当日）"},
+				"until":      map[string]any{"type": "string", "description": "截止时间（RFC3339 或 YYYY-MM-DD，含当日）"},
+				"limit":      map[string]any{"type": "integer", "description": "返回条数上限，默认 14，最大 50"},
+			},
+			"required": []string{"subjectKey"},
+		},
+	},
 }
 
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
@@ -354,6 +383,38 @@ func (s *Server) executeMCPTool(r *http.Request, uid, name string, args json.Raw
 			Version:      in.Version,
 		})
 		return mkResult(res, !res.OK && !res.RequiresConfirm), true
+
+	case "bot_ask_colleague":
+		caller, ok := s.rt.(interface {
+			AskColleagueTool(ctx context.Context, userID string, args json.RawMessage) (map[string]any, error)
+		})
+		if !ok {
+			return mkResult(map[string]any{"ok": false, "error": "当前运行时不支持 bot_ask_colleague"}, true), true
+		}
+		out, err := caller.AskColleagueTool(ctx, uid, args)
+		if err != nil {
+			return mkResult(map[string]any{"ok": false, "error": err.Error()}, true), true
+		}
+		if out == nil {
+			out = map[string]any{"ok": true}
+		}
+		return mkResult(out, false), true
+
+	case "bot_get_colleague_reports":
+		getter, ok := s.rt.(interface {
+			GetColleagueReports(ctx context.Context, userID string, args json.RawMessage) (map[string]any, error)
+		})
+		if !ok {
+			return mkResult(map[string]any{"ok": false, "error": "当前运行时不支持 bot_get_colleague_reports"}, true), true
+		}
+		out, err := getter.GetColleagueReports(ctx, uid, args)
+		if err != nil {
+			return mkResult(map[string]any{"ok": false, "error": err.Error()}, true), true
+		}
+		if out == nil {
+			out = map[string]any{"ok": true, "reports": []any{}}
+		}
+		return mkResult(out, false), true
 	}
 	return mcpToolResult{}, false
 }

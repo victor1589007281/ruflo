@@ -35,6 +35,58 @@ type WebappExecutor struct {
 	mu         sync.Mutex
 	lastRun    map[string]string // session/binding key → last reserved runID
 	runSession map[string]string // reserved runID → session/binding key（供 Inject 反查）
+
+	// bindingSession 记录原始 bindingKey / spec.ID 到 webapp 实际 session_id 的映射，
+	// 以及 roleKey → sessionId 的角色会话复用缓存（sessionPolicy=reuse_role_session）。
+	bindingSession map[string]string
+	roleSessions   map[string]string
+	turnUsage      map[string]*Usage // 本地 Reserve runID → 远端回合回报的 token 用量（若有）
+}
+
+// NewWebappExecutorWith 允许显式指定 webapp baseURL / service token / http.Client（测试与自定义网关用）。
+func NewWebappExecutorWith(baseURL, token string, httpClient *http.Client) *WebappExecutor {
+	w := NewWebappExecutor()
+	if strings.TrimSpace(baseURL) != "" {
+		w.baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	}
+	if strings.TrimSpace(token) != "" {
+		w.token = strings.TrimSpace(token)
+	}
+	if httpClient != nil {
+		w.client = httpClient
+	}
+	return w
+}
+
+// SessionIDFor 返回给定 bindingKey / 请求 sessionID 对应的 webapp 实际 session_id（未知时原样返回）。
+func (w *WebappExecutor) SessionIDFor(id string) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if v := w.bindingSession[strings.TrimSpace(id)]; v != "" {
+		return v
+	}
+	return id
+}
+
+// RoleSessionID 返回已缓存的某 roleKey 复用会话 sessionId（无则空串）。
+func (w *WebappExecutor) RoleSessionID(roleKey string) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.roleSessions[strings.TrimSpace(roleKey)]
+}
+
+// BindRoleSession 把 roleKey 与已创建/迁移得到的 sessionId 绑定，供后续同角色复用。
+func (w *WebappExecutor) BindRoleSession(roleKey, sessionID string) {
+	roleKey, sessionID = strings.TrimSpace(roleKey), strings.TrimSpace(sessionID)
+	if roleKey == "" || sessionID == "" {
+		return
+	}
+	w.mu.Lock()
+	if w.roleSessions == nil {
+		w.roleSessions = map[string]string{}
+	}
+	w.roleSessions[roleKey] = sessionID
+	w.mu.Unlock()
 }
 
 // ErrRunCancelled 表示 webapp 会话服务明确回报的回合终态 cancelled。
@@ -155,18 +207,33 @@ func httpStatusOf(err error) int {
 }
 
 type webappBindingResp struct {
-	OK            bool   `json:"ok"`
-	BindingKey    string `json:"binding_key"`
-	SessionID     string `json:"session_id"`
-	Template      string `json:"template"`
-	TemplateHash  string `json:"template_hash"`
-	OwnerID       string `json:"owner_id"`
-	ChangeKey     string `json:"change_key"`
-	Model         string `json:"model"`
-	SpecCwd       string `json:"spec_cwd"`
-	Cwd           string `json:"cwd"`
-	RemoteBackend string `json:"remote_backend"`
-	ExecutionTrack string `json:"executionTrack"`
+	OK                bool   `json:"ok"`
+	BindingKey        string `json:"binding_key"`
+	BindingKeyCamel   string `json:"bindingKey"`
+	SessionID         string `json:"session_id"`
+	SessionIDCamel    string `json:"sessionId"`
+	Template          string `json:"template"`
+	TemplateHash      string `json:"template_hash"`
+	TemplateHashCamel string `json:"templateHash"`
+	OwnerID           string `json:"owner_id"`
+	ChangeKey         string `json:"change_key"`
+	Model             string `json:"model"`
+	SpecCwd           string `json:"spec_cwd"`
+	Cwd               string `json:"cwd"`
+	RemoteBackend     string `json:"remote_backend"`
+	ExecutionTrack    string `json:"executionTrack"`
+}
+
+func (b *webappBindingResp) normalize() {
+	if b.SessionID == "" {
+		b.SessionID = b.SessionIDCamel
+	}
+	if b.TemplateHash == "" {
+		b.TemplateHash = b.TemplateHashCamel
+	}
+	if b.BindingKey == "" {
+		b.BindingKey = b.BindingKeyCamel
+	}
 }
 
 func bindingSpec(id string, b webappBindingResp) Spec {
@@ -189,14 +256,48 @@ func bindingSpec(id string, b webappBindingResp) Spec {
 
 func (w *WebappExecutor) Get(ctx context.Context, id string) (Spec, error) {
 	var out webappBindingResp
-	err := w.doJSON(ctx, http.MethodGet, "/internal/claude-agent-sessions/bindings/"+url.PathEscape(id), nil, &out)
+	err := w.doJSON(ctx, http.MethodGet, "/internal/claude-agent-sessions/bindings/"+url.PathEscape(w.sessionIDFor(id)), nil, &out)
 	if err != nil {
 		if httpStatusOf(err) == http.StatusNotFound {
 			return Spec{}, ErrNotFound
 		}
 		return Spec{}, err
 	}
+	out.normalize()
 	return bindingSpec(id, out), nil
+}
+
+func (w *WebappExecutor) sessionIDFor(id string) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.bindingSession != nil {
+		if v := w.bindingSession[strings.TrimSpace(id)]; v != "" {
+			return v
+		}
+	}
+	return id
+}
+
+func (w *WebappExecutor) rememberBinding(origID, bindingKey, roleKey string, reuseRole bool, sessionID string) {
+	if strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.bindingSession == nil {
+		w.bindingSession = map[string]string{}
+	}
+	w.bindingSession[origID] = sessionID
+	if bindingKey != "" {
+		w.bindingSession[bindingKey] = sessionID
+	}
+	w.bindingSession[sessionID] = sessionID
+	if roleKey != "" && reuseRole {
+		if w.roleSessions == nil {
+			w.roleSessions = map[string]string{}
+		}
+		w.roleSessions[roleKey] = sessionID
+	}
 }
 
 func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
@@ -205,8 +306,36 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 		// 兼容调用方只填 Name 的情况；template 仍以服务侧注册表为准。
 		template = strings.TrimSpace(spec.Name)
 	}
+	origID := spec.ID
+	bindingKey := strings.TrimSpace(spec.ID)
+	roleKey := strings.TrimSpace(spec.RoleKey)
+	reuseRole := roleKey != "" && strings.TrimSpace(spec.SessionPolicy) != "fresh_session"
+
+	// 同角色且 sessionPolicy=reuse_role_session（或未显式要求 fresh_session）时复用已缓存 sessionId。
+	// webapp ensureBotRcSession 令 sessions.id = bindingKey，因此复用即把 bindingKey 指回既有 sessionId。
+	w.mu.Lock()
+	if w.bindingSession != nil {
+		if existing := w.bindingSession[bindingKey]; existing != "" {
+			bindingKey = existing
+		}
+	}
+	if reuseRole && w.roleSessions != nil {
+		if cached := w.roleSessions[roleKey]; cached != "" {
+			bindingKey = cached
+		}
+	}
+	w.mu.Unlock()
+	if bindingKey == "" {
+		bindingKey = origID
+	}
+
+	execType := strings.TrimSpace(spec.Executor)
+	if execType == "claude_native" {
+		execType = "native"
+	}
+
 	body := map[string]any{
-		"bindingKey": spec.ID,
+		"bindingKey": bindingKey,
 		"template":   template,
 		"ownerId":    spec.OwnerID,
 		"cwd":        MapCwdForWebapp(spec.Cwd),
@@ -224,14 +353,35 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 	if strings.TrimSpace(spec.App) != "" {
 		body["app"] = spec.App
 	}
-	if spec.Backend == "webapp-claude-go-rc" {
+	if spec.Backend == "webapp-claude-go-rc" || execType != "" {
 		body["remoteBackend"] = "claude-go"
 	}
 	if pm := strings.TrimSpace(spec.PermissionMode); pm != "" {
 		body["permMode"] = pm
 	}
-	if et := strings.TrimSpace(spec.ExecutionTrack); et != "" {
+	// 轨道与执行器一致性：一旦声明了 executor（native/claude-cli），必须钉在 RC 轨道，
+	// 避免 webapp 默认 bunny 轨道绕过 /rc/config 与 native runner。
+	if execType != "" {
+		body["executor"] = execType
+		body["executionTrack"] = "rc"
+	} else if et := strings.TrimSpace(spec.ExecutionTrack); et != "" {
 		body["executionTrack"] = et
+	}
+	if spec.MaxTurns > 0 {
+		body["maxTurns"] = spec.MaxTurns
+	}
+	if spec.MaxTokens > 0 {
+		body["maxTokens"] = spec.MaxTokens
+		body["maxRunTokens"] = spec.MaxTokens
+	}
+	if roleKey != "" {
+		body["roleKey"] = roleKey
+	}
+	if an := strings.TrimSpace(spec.AgentName); an != "" {
+		body["agentName"] = an
+	}
+	if spec.AllowedTools != nil {
+		body["allowedTools"] = append([]string{}, (*spec.AllowedTools)...)
 	}
 	var out webappBindingResp
 	err := w.doJSON(ctx, http.MethodPost, "/internal/claude-agent-sessions/ensure", body, &out)
@@ -244,8 +394,14 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 		}
 		return err
 	}
-	if out.TemplateHash == "" {
-		return fmt.Errorf("webapp_session_ensure_empty_hash: binding=%s", spec.ID)
+	out.normalize()
+	resolvedSID := strings.TrimSpace(out.SessionID)
+	if resolvedSID == "" {
+		resolvedSID = bindingKey
+	}
+	w.rememberBinding(origID, bindingKey, roleKey, strings.TrimSpace(spec.SessionPolicy) != "fresh_session", resolvedSID)
+	if out.TemplateHash == "" && strings.TrimSpace(out.SessionID) == "" {
+		return fmt.Errorf("webapp_session_ensure_empty_hash: binding=%s", bindingKey)
 	}
 	return nil
 }
@@ -283,7 +439,39 @@ type webappTurnResp struct {
 	Reply     string `json:"reply"`
 	Error     string `json:"error"`
 	SessionID string `json:"session_id"`
-	Pending   any    `json:"pending"`
+
+	InputTokens       int `json:"input_tokens"`
+	InputTokensCamel  int `json:"inputTokens"`
+	OutputTokens      int `json:"output_tokens"`
+	OutputTokensCamel int `json:"outputTokens"`
+	CacheReadTokens   int `json:"cacheReadTokens"`
+}
+
+func (t webappTurnResp) usage() *Usage {
+	in := t.InputTokens
+	if in == 0 {
+		in = t.InputTokensCamel
+	}
+	out := t.OutputTokens
+	if out == 0 {
+		out = t.OutputTokensCamel
+	}
+	if in == 0 && out == 0 {
+		return nil
+	}
+	return &Usage{In: in, Out: out, CacheRead: t.CacheReadTokens}
+}
+
+func (w *WebappExecutor) recordTurnUsage(runID string, u *Usage) {
+	if u == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.turnUsage == nil {
+		w.turnUsage = map[string]*Usage{}
+	}
+	w.turnUsage[runID] = u
+	w.mu.Unlock()
 }
 
 func (w *WebappExecutor) Run(ctx context.Context, runID, id, text string, obs RunObserver) (string, error) {
@@ -291,6 +479,7 @@ func (w *WebappExecutor) Run(ctx context.Context, runID, id, text string, obs Ru
 }
 
 // RunWithTurnKey 以稳定的 turnKey 提交回合；turnKey 为空时退回本次 runID。
+// 返回错误时尽力保留最后一次观测到的部分 reply，供上层如实上报 partialText。
 func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id, text string, obs RunObserver) (string, error) {
 	_ = obs // 运行中插话由调用方通过 Inject(runID, text) 触发。
 	var created webappTurnResp
@@ -298,11 +487,12 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 	if key == "" {
 		key = runID
 	}
+	bindingID := w.sessionIDFor(id)
 	body := map[string]any{
 		"turnKey": key,
 		"prompt":  text,
 	}
-	err := w.doJSON(ctx, http.MethodPost, "/internal/claude-agent-sessions/bindings/"+url.PathEscape(id)+"/turns", body, &created)
+	err := w.doJSON(ctx, http.MethodPost, "/internal/claude-agent-sessions/bindings/"+url.PathEscape(bindingID)+"/turns", body, &created)
 	if err != nil {
 		return "", err
 	}
@@ -314,6 +504,12 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 		return "", fmt.Errorf("webapp_session_turn_id_missing: binding=%s", id)
 	}
 
+	cancelRemote := func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = w.doJSON(cctx, http.MethodPost, "/internal/claude-agent-sessions/turns/"+url.PathEscape(turnID)+"/cancel", map[string]any{}, nil)
+		cancel()
+	}
+
 	interval := 700 * time.Millisecond
 	if v := strings.TrimSpace(os.Getenv("CLAUDE_GO_WEBAPP_TURN_POLL_MS")); v != "" {
 		if n, e := time.ParseDuration(v + "ms"); e == nil && n >= 100*time.Millisecond {
@@ -321,26 +517,34 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 		}
 	}
 	consecutiveErrs := 0
+	lastReply := ""
+	recordUsage := func(v webappTurnResp) {
+		if u := v.usage(); u != nil {
+			w.recordTurnUsage(runID, u)
+		}
+	}
 	for {
 		if ctx.Err() != nil {
-			// 图节点取消/超时：通知 webapp 取消该回合，避免后台继续烧 token。
-			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = w.doJSON(cctx, http.MethodPost, "/internal/claude-agent-sessions/turns/"+url.PathEscape(turnID)+"/cancel", map[string]any{}, nil)
-			cancel()
-			return "", ctx.Err()
+			cancelRemote()
+			return lastReply, ctx.Err()
 		}
 		var view webappTurnResp
 		err := w.doJSON(ctx, http.MethodGet, "/internal/claude-agent-sessions/turns/"+url.PathEscape(turnID), nil, &view)
 		if err != nil {
 			if ctx.Err() != nil {
-				return "", ctx.Err()
+				cancelRemote()
+				return lastReply, ctx.Err()
 			}
 			consecutiveErrs++
 			if consecutiveErrs >= 5 {
-				return "", fmt.Errorf("webapp_session_turn_poll_failed: %w", err)
+				return lastReply, fmt.Errorf("webapp_session_turn_poll_failed: %w", err)
 			}
 		} else {
 			consecutiveErrs = 0
+			if view.Reply != "" {
+				lastReply = view.Reply
+			}
+			recordUsage(view)
 			status := strings.ToLower(strings.TrimSpace(view.Status))
 			switch status {
 			case "succeeded", "completed":
@@ -355,24 +559,29 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 				}
 				return view.Reply, fmt.Errorf("webapp session run failed: %s", msg)
 			case "cancelled":
-				return "", fmt.Errorf("%w: turn_id=%s", ErrRunCancelled, turnID)
+				return view.Reply, fmt.Errorf("%w: turn_id=%s", ErrRunCancelled, turnID)
 			}
 		}
 		t := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = w.doJSON(cctx, http.MethodPost, "/internal/claude-agent-sessions/turns/"+url.PathEscape(turnID)+"/cancel", map[string]any{}, nil)
-			cancel()
-			return "", ctx.Err()
+			cancelRemote()
+			return lastReply, ctx.Err()
 		case <-t.C:
 		}
 	}
 }
 
-func (w *WebappExecutor) Tokens(_ context.Context, _ string) (*Usage, error) {
-	// webapp 会话的 token 口径由 RC 会话状态维护；图侧暂不伪造，明确报未知。
+func (w *WebappExecutor) Tokens(_ context.Context, runID string) (*Usage, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.turnUsage != nil {
+		if u, ok := w.turnUsage[runID]; ok && u != nil {
+			cp := *u
+			return &cp, nil
+		}
+	}
 	return nil, nil
 }
 

@@ -192,13 +192,15 @@ type RunPatch struct {
 
 // ResultCard schema（bot_report_result 工具与结果卡消息共用）。
 type ResultCard struct {
-	Title     string   `json:"title"`
-	Summary   string   `json:"summary"`
-	Verdict   string   `json:"verdict,omitempty"` // pass | fail | info
-	Metrics   []string `json:"metrics,omitempty"` // 形如 "p99=39ms"
-	Artifacts []string `json:"artifacts,omitempty"`
-	Checks    []string `json:"checks,omitempty"`
-	Risks     []string `json:"risks,omitempty"`
+	Title          string   `json:"title"`
+	Summary        string   `json:"summary"`
+	Verdict        string   `json:"verdict,omitempty"` // pass | fail | info
+	Metrics        []string `json:"metrics,omitempty"` // 形如 "p99=39ms"
+	Artifacts      []string `json:"artifacts,omitempty"`
+	Checks         []string `json:"checks,omitempty"`
+	Risks          []string `json:"risks,omitempty"`
+	ReportMarkdown string   `json:"report_markdown,omitempty"` // 完整清洗后的 Markdown 报告（自定义 JSON 同时输出 camelCase）
+	RunID          string   `json:"run_id,omitempty"`          // 关联 runId（自定义 JSON 同时输出 run_id/runId）
 }
 
 type RunInput struct {
@@ -370,6 +372,16 @@ type DispatchRequest struct {
 	Irreversible  bool     `json:"irreversible,omitempty"`
 	SubjectKind   string   `json:"subjectKind,omitempty"` // 默认 bot；claude_session 时 sessionId 指向既有会话
 	SessionID     string   `json:"sessionId,omitempty"`
+
+	// 角色执行配置扩展（camelCase 为主 JSON tag，UnmarshalJSON 同时接受 snake_case）。
+	ExecutorType  string         `json:"executorType,omitempty"`  // claude_native | webapp_claude | oneshot_agent
+	AgentName     string         `json:"agentName,omitempty"`     // 自定义 agent / 人设名
+	MaxTurns      int            `json:"maxTurns,omitempty"`      // 单轮最大模型轮数，<=0 不限
+	MaxTokens     int            `json:"maxTokens,omitempty"`     // 单轮 run 级累计 token 预算，<=0 不限
+	TimeoutSec    int            `json:"timeoutSec,omitempty"`    // 单次执行超时秒数
+	SessionPolicy string         `json:"sessionPolicy,omitempty"` // reuse_role_session | fresh_session
+	PermMode      string         `json:"permMode,omitempty"`      // default | dontAsk | bypass | acceptEdits | auto | plan
+	OneShot       OneShotConfig  `json:"oneShot,omitempty"`       // 一次性执行配置（或布尔 true）
 }
 
 type ActionRequest struct {
@@ -415,6 +427,7 @@ type ChatRequest struct {
 	Text        string   `json:"text"`
 	ContextKeys []string `json:"contextKeys,omitempty"` // @ 关联的 subject keys
 	MessageID   string   `json:"messageId,omitempty"`   // 客户端幂等 id（可选）
+	Async       bool     `json:"async,omitempty"`       // true 时立即 202 异步受理 Super Bot 轮
 }
 
 type ChatResponse struct {

@@ -3,6 +3,7 @@ package botapi
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -81,6 +82,19 @@ type Server struct {
 	bgCancel  context.CancelFunc
 	closeOnce sync.Once
 	stopCh    chan struct{}
+
+	chatTurnsMu       sync.Mutex
+	chatTurns         map[string]chatTurnRecord
+	chatTurnDBMu      sync.Mutex
+	chatTurnsInitOnce sync.Once
+	chatTurnsInitErr  error
+	chatTurnsLastGC   time.Time
+
+	asyncBusyMu sync.Mutex
+	asyncBusy   map[string]bool
+
+	sideDBMu sync.Mutex
+	sideDB   *sql.DB
 }
 
 // New 构造 Server：Secret 少于 32 字节或 Store 为 nil 时立即 fail-closed 报错。
@@ -111,9 +125,14 @@ func New(d Deps) (*Server, error) {
 		nowFn:             time.Now,
 		nonces:            make(map[string]time.Time),
 		stopCh:            make(chan struct{}),
+		chatTurns:         make(map[string]chatTurnRecord),
+		asyncBusy:         make(map[string]bool),
 	}
 	s.mux = s.buildMux()
 	s.handler = s.recoverMiddleware(s.hmacMiddleware(s.trackActiveMiddleware(s.mux)))
+	if err := s.ensureChatTurnsSchema(); err != nil {
+		log.Printf("[botapi] init bot_chat_turns warning: %v", err)
+	}
 	return s, nil
 }
 
@@ -193,6 +212,12 @@ func (s *Server) Close() error {
 		if s.bgCancel != nil {
 			s.bgCancel()
 		}
+		s.sideDBMu.Lock()
+		if s.sideDB != nil {
+			_ = s.sideDB.Close()
+			s.sideDB = nil
+		}
+		s.sideDBMu.Unlock()
 	})
 	return nil
 }
