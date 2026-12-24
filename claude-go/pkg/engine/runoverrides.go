@@ -176,3 +176,19 @@ func (e *QueryEngine) LastTerminal() types.Terminal {
 	defer e.mu.Unlock()
 	return e.lastTerminal
 }
+
+func (e *QueryEngine) noteTurnCount(n int) {
+	e.mu.Lock()
+	e.lastTurnCount = n
+	e.mu.Unlock()
+}
+
+// LastTurnCount 返回最近一次 queryLoop 已推进的模型轮数（含触发 max_turns 的那一轮）。
+func (e *QueryEngine) LastTurnCount() int {
+	if e == nil {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastTurnCount
+}

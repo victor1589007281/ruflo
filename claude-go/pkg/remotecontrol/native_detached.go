@@ -545,6 +545,12 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 		}
 	}
 
+	numTurns := 1
+	if sm != nil {
+		if n := sm.LastRunTurnCount(h.sessionID); n > 0 {
+			numTurns = n
+		}
+	}
 	reply := replyStr
 	if strings.TrimSpace(reply) == "" {
 		reply = replyTextDelta.String()
@@ -552,7 +558,7 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	if ctx.Err() != nil || runCtx.Err() != nil || errors.Is(err, context.Canceled) {
 		return TurnRunResult{
 			Reply:    reply,
-			NumTurns: 1,
+			NumTurns: numTurns,
 			Status:   "cancelled",
 			ErrText:  "interrupted by user",
 		}
@@ -560,7 +566,7 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	if err != nil {
 		return TurnRunResult{
 			Reply:    reply,
-			NumTurns: 1,
+			NumTurns: numTurns,
 			Status:   "failed",
 			ErrText:  cliSanitizeLogLine(err.Error()),
 		}
@@ -570,7 +576,7 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	}
 	return TurnRunResult{
 		Reply:    reply,
-		NumTurns: 1,
+		NumTurns: numTurns,
 		Status:   "completed",
 	}
 }

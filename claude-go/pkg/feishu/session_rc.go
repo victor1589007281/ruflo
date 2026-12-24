@@ -129,7 +129,29 @@ func (sm *SessionManager) ReserveAndRunStream(ctx context.Context, id string, bl
 		}
 		return reply, runID, ctxErr
 	}
+	// 流正常排空不等于业务成功：max_turns 耗尽 / run 预算耗尽 / 异常终态只写在
+	// Engine.LastTerminal()，不会发 StreamEventError。漏掉这一步会把跑满轮数被掐停的
+	// 回合误报成 completed + "(无回复内容)"（与 runSessionMessageStream 同一收口判据）。
+	maxTurnsCfg := 0
+	if sess.Engine.Config != nil {
+		maxTurnsCfg = sess.Engine.Config.MaxTurns
+	}
+	if termErr := resolveStreamRunError(runCtx.Err(), sess.Engine.LastTerminal(), maxTurnsCfg, runErr); termErr != nil {
+		return reply, runID, termErr
+	}
 	return reply, runID, runErr
+}
+
+// LastRunTurnCount 返回指定会话最近一次引擎 run 推进到的模型轮数（供 native RC 如实填 numTurns）。
+func (sm *SessionManager) LastRunTurnCount(id string) int {
+	if sm == nil || id == "" {
+		return 0
+	}
+	sess := sm.Get(id)
+	if sess == nil || sess.Engine == nil {
+		return 0
+	}
+	return sess.Engine.LastTurnCount()
 }
 
 // ensureSessionInitialized 包装 ensureSession 并保护未初始化 sessions map 的 SessionManager。

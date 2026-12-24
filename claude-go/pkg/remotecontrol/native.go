@@ -203,6 +203,7 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	}
 
 	reply, _, err := r.streamer.ReserveAndRunStream(runCtx, r.deps.SessionID, blocks, promptText, emitFn)
+	numTurns := nativeNumTurns(r.streamer, r.deps.SessionID)
 
 	if errors.Is(err, feishu.ErrSessionBusy) {
 		return TurnRunResult{}, feishu.ErrSessionBusy
@@ -214,7 +215,7 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 		}
 		return TurnRunResult{
 			Reply:    reply,
-			NumTurns: 1,
+			NumTurns: numTurns,
 			Status:   "cancelled",
 			ErrText:  errText,
 		}, nil
@@ -222,7 +223,7 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	if err != nil {
 		return TurnRunResult{
 			Reply:    reply,
-			NumTurns: 1,
+			NumTurns: numTurns,
 			Status:   "failed",
 			ErrText:  err.Error(),
 		}, nil
@@ -233,9 +234,19 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	}
 	return TurnRunResult{
 		Reply:    reply,
-		NumTurns: 1,
+		NumTurns: numTurns,
 		Status:   "completed",
 	}, nil
+}
+
+// nativeNumTurns 优先读底层引擎最近一次 run 的真实轮数；streamer 未提供该观测接口时退回 1（与历史兜底一致）。
+func nativeNumTurns(streamer any, sessionID string) int {
+	if p, ok := streamer.(interface{ LastRunTurnCount(string) int }); ok {
+		if n := p.LastRunTurnCount(sessionID); n > 0 {
+			return n
+		}
+	}
+	return 1
 }
 
 func (r *NativeRunner) emit(msgType string, fields map[string]any) {

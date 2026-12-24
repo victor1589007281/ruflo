@@ -151,6 +151,9 @@ type QueryEngine struct {
 	// lastTerminal 最近一次 queryLoop 的终态。见 SubmitMessage 里的赋值处。
 	lastTerminal types.Terminal
 
+	// lastTurnCount 最近一次 queryLoop 已推进的模型轮数（e.mu 保护），供 RC 回合如实上报 numTurns。
+	lastTurnCount int
+
 	// ========== 运行中入站通道 (21.8.12 P5 / D6-3 缺口 2 级 2) ==========
 	//
 	// 改造前 QueryEngine **没有**"往运行中的 loop 注入内容"的入口: SubmitMessage /
@@ -1632,6 +1635,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 	transcriptSink, _ := e.SessionStore.(transcriptMetaSink)
 
 	turnCount := 0
+	e.noteTurnCount(0)
 	// toolCallsUsed 是本 run 已**执行**的工具调用数（Moqi R-H10 的工具预算口径）。
 	toolCallsUsed := 0
 	// webToolCalls 本 run 已交给执行面的联网工具调用数 (WebSearch/WebFetch)。
@@ -2884,6 +2888,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			if handled > 0 && len(toolUseBlocks) == 0 {
 				// 本次模型请求只交了图: 计一轮, 回模型拿第一个动作。
 				turnCount++
+				e.noteTurnCount(turnCount)
 				continue
 			}
 		}
@@ -2898,6 +2903,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		//
 		// 顺序上让 max_turns 优先: 两个判据同时命中时, "步数用完了"是更准确的自述。
 		turnCount++
+		e.noteTurnCount(turnCount)
 		if e.RunBudget != nil && e.RunBudget.Exhausted() {
 			stopped := fmt.Sprintf(
 				"⛔ 本 run 的 token 预算已耗尽 (上限 %d, 已消耗 %d), 停止继续调用模型。",
@@ -3039,6 +3045,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 					}
 					edgState = nil
 					turnCount++
+					e.noteTurnCount(turnCount)
 					continue
 				}
 				toolUseBlocks[0].Input = args
