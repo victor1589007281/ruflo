@@ -42,6 +42,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/metrics"
 	"github.com/anthropic/claude-go/pkg/permissions"
 	"github.com/anthropic/claude-go/pkg/prompt"
+	"github.com/anthropic/claude-go/pkg/sandbox"
 	"github.com/anthropic/claude-go/pkg/tool"
 	"github.com/anthropic/claude-go/pkg/tool/builtin"
 	"github.com/anthropic/claude-go/pkg/trace"
@@ -330,6 +331,9 @@ type Config struct {
 	IsNonInteractive    bool
 	Debug               bool
 	SessionID           string
+	// Sandbox 可选的统一沙箱服务实例；仅在 sandbox.bash.via_service 灰度开启时
+	// 经 toolSandbox 适配注入 ToolContext.Sandbox，零值 nil 保持原有执行路径。
+	Sandbox sandbox.SandboxService
 	// OwnerID 是租户/用户身份 (Moqi R-H6) 的**部署级默认值**。
 	//
 	// 优先级是 ctx > 本字段 > types.DefaultOwnerID（见 engine/owner.go 的 ownerFrom）。

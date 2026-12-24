@@ -52,6 +52,7 @@ type ServerConfig struct {
 	URLs      []string          `json:"urls,omitempty"`      // 多后端列表（HTTP，优先于 URL）
 	StickyKey string            `json:"stickyKey,omitempty"` // 会话粘性键；空则按连接生成
 	Env       map[string]string `json:"env,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"` // HTTP 自定义请求头 (非空值随每次 HTTP 请求发送)
 }
 
 // Connection 与单个 MCP 服务器的连接
@@ -192,6 +193,10 @@ func LoadServerConfigsFromFile(path string) ([]ServerConfig, error) {
 		sc.Name = name
 		if sc.Transport == "" {
 			sc.Transport = "stdio"
+		}
+		sc.URL = os.ExpandEnv(sc.URL)
+		for k, v := range sc.Headers {
+			sc.Headers[k] = os.ExpandEnv(v)
 		}
 		out = append(out, sc)
 	}
@@ -429,6 +434,7 @@ func (conn *Connection) legacyConnect(ctx context.Context, version string) error
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	conn.applyCustomHeaders(req)
 	resp, err := conn.httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("initialize 请求失败: %w", err)
@@ -619,6 +625,7 @@ func (conn *Connection) httpRequest(ctx context.Context, method string, params i
 	if conn.sessionID != "" {
 		req.Header.Set(HeaderSession, conn.sessionID)
 	}
+	conn.applyCustomHeaders(req)
 
 	resp, err := conn.httpClient.Do(req)
 	if err != nil {
@@ -657,6 +664,18 @@ func (conn *Connection) httpRequest(ctx context.Context, method string, params i
 		return nil, &ProtocolError{Code: env.Error.Code, Message: env.Error.Message, Data: env.Error.Data}
 	}
 	return env.Result, nil
+}
+
+// applyCustomHeaders 把配置的自定义请求头写到 HTTP 请求上 (跳过空名/空值)。
+// 放在固定头之后, 使每个 HTTP 请求 (discover / tools/list / tools/call / 兼容 initialize)
+// 都携带配置的鉴权头。
+func (conn *Connection) applyCustomHeaders(req *http.Request) {
+	for k, v := range conn.Config.Headers {
+		if strings.TrimSpace(k) == "" || v == "" {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
 }
 
 // parseEnvelopeError 从错误响应体解析 ProtocolError（含协商 data.supported）。

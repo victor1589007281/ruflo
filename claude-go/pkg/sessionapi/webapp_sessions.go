@@ -51,9 +51,10 @@ type CreateWebappSessionInput struct {
 	Prompt        string `json:"prompt"`
 	Model         string `json:"model,omitempty"`
 	Cwd           string `json:"cwd,omitempty"`
-	RemoteBackend string `json:"remoteBackend,omitempty"`
-	PermMode      string `json:"permMode,omitempty"`
-	OwnerID       string `json:"ownerId,omitempty"`
+	RemoteBackend  string `json:"remoteBackend,omitempty"`
+	PermMode       string `json:"permMode,omitempty"`
+	ExecutionTrack string `json:"executionTrack,omitempty"`
+	OwnerID        string `json:"ownerId,omitempty"`
 }
 
 // CreateWebappSessionResult 对应成功响应 {ok, sessionId, openUrl, title, model}。

@@ -1,0 +1,73 @@
+# 沙箱 NetworkPolicy 模板示例。
+# 1) claude-go-sandbox-default-deny：对带 claude-go.sandbox="true" 的 Pod 默认全拒绝入站与出站。
+#    注意 YAML 中显式写出 ingress: [] 与 egress: []（K8s 语义：policyTypes 包含对应方向且规则为空数组 = 拒绝全部）。
+# 2) claude-go-sandbox-baseline-allow：与 default-deny 叠加（NetworkPolicy 之间取并集），提供安全基线放行：
+#    - 入站：允许同 namespace 内 Pod 访问，以及带 label claude-go/control-plane="true" 的控制面 namespace 访问；
+#      如需进一步限制到控制面 supervisor 的具体 TCP 端口区间，可取消注释下方 ports 段或收紧 namespaceSelector。
+#    - 出站：默认只允许 kube-system DNS（UDP/TCP 53），禁止沙箱 Pod 任意出网；
+#      supervisor 回连/回调所需的出站端口请按文件末尾注释示例按需开启（最小化放行端口，不要放 0-65535 全网段）。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: claude-go-sandbox-default-deny
+  namespace: claude-go-sandbox
+  labels:
+    app.kubernetes.io/managed-by: claude-go
+spec:
+  podSelector:
+    matchLabels:
+      claude-go.sandbox: "true"
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: claude-go-sandbox-baseline-allow
+  namespace: claude-go-sandbox
+  labels:
+    app.kubernetes.io/managed-by: claude-go
+spec:
+  podSelector:
+    matchLabels:
+      claude-go.sandbox: "true"
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    # 允许同 namespace 内其它沙箱/辅助 Pod 互访
+    - from:
+        - podSelector: {}
+    # 允许带 claude-go/control-plane="true" 标签的控制面 namespace 连入沙箱
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              claude-go/control-plane: "true"
+      # 若需将入站严格收敛到 supervisor TCP 端口区间，取消下方注释并填写具体端口
+      #（建议逐个列出具体 supervisor 监听端口，或仅限最小端口段，避免大范围开放）：
+      # ports:
+      #   - protocol: TCP
+      #     port: 18080
+      #   - protocol: TCP
+      #     port: 18089
+  egress:
+    # 允许集群 DNS 解析（kube-dns）
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # 放开 supervisor 回连/回调出站端口的示例（将 control-plane ns 打 label 后取消注释，按实际端口修改）：
+    # - to:
+    #     - namespaceSelector:
+    #         matchLabels:
+    #           claude-go/control-plane: "true"
+    #   ports:
+    #     - protocol: TCP
+    #       port: 18080

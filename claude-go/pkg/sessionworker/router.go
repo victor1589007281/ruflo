@@ -15,8 +15,8 @@ import (
 // Router 会话级多 worker 路由。进程级单例; 每个被路由的会话在这里开一个
 // sessionState (workers + ledger + mux)。
 type Router struct {
-	mu      sync.Mutex
-	cfg     Config
+	mu       sync.Mutex
+	cfg      Config
 	sessions map[string]*sessionState
 
 	admit   *admission.Controller
@@ -148,6 +148,7 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 		return nil, err
 	}
 	entry.WorkerID = target.ID
+	mode = applyDeliveryPreference(target, mode, msg.Delivery)
 
 	switch mode {
 	case ModeSteer:
@@ -177,6 +178,33 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 	default:
 		return nil, fmt.Errorf("sessionworker: 未知投递模式 %q", mode)
 	}
+}
+
+// applyDeliveryPreference 对已命中已有 worker 的投递模式应用调用方偏好。
+// 新 worker / 槽位上限排队两种模式保持原样 ("new_worker" / "queued" 语义不能被覆盖丢真)。
+func applyDeliveryPreference(target *Worker, mode, delivery string) string {
+	if mode == ModeNewWorker || mode == ModeQueued || target == nil {
+		return mode
+	}
+	switch strings.ToLower(strings.TrimSpace(delivery)) {
+	case "queue", "next_turn", "inbox":
+		switch target.State() {
+		case StateRunning, StateWaitingUser:
+			return ModeNextTurn
+		default:
+			return ModeNewTurn
+		}
+	case "steer":
+		switch target.State() {
+		case StateRunning, StateWaitingUser:
+			return ModeSteer
+		default:
+			return ModeNewTurn
+		}
+	case "new_turn":
+		return ModeNewTurn
+	}
+	return mode
 }
 
 func (r *Router) countMode(m string) {
@@ -369,12 +397,19 @@ func (r *Router) spawnWorker(s *sessionState, msg IncomingMessage) (*Worker, err
 			if msg.RequireWorktree || others > 0 {
 				info, err := r.ws.Ensure(repo, s.sessionID, id, "")
 				if err != nil {
-					return nil, fmt.Errorf("worktree 隔离失败: %w", err)
+					// 未强制 requireWorktree 时, worktree 失败 (如会话 Cwd 是普通目录而非
+					// git 仓) 不应阻断多任务并发 —— 回落共享会话 Cwd, 继续并行执行。
+					if msg.RequireWorktree {
+						return nil, fmt.Errorf("worktree 隔离失败: %w", err)
+					}
+					s.mux.Append(SessionEvent{Kind: EvError, WorkerID: id,
+						Error: "worktree 不可用, 回落共享工作目录: " + err.Error(), At: time.Now()})
+				} else {
+					w.SetWorktree(&WorktreeView{
+						Name: info.Name, Path: info.Path, Branch: info.Branch,
+						State: info.State, Checkpoint: info.Checkpoint,
+					})
 				}
-				w.SetWorktree(&WorktreeView{
-					Name: info.Name, Path: info.Path, Branch: info.Branch,
-					State: info.State, Checkpoint: info.Checkpoint,
-				})
 			}
 		}
 	}
@@ -666,14 +701,14 @@ type SessionWorkers struct {
 
 // Totals 汇总。
 type Totals struct {
-	Sessions         int `json:"sessions"`
-	Workers          int `json:"workers"`
-	Running          int `json:"running"`
-	WaitingUser      int `json:"waitingUser"`
-	Queued           int `json:"queued"`
-	WaitingResource  int `json:"waitingResource"`
-	Stopped          int `json:"stopped"`
-	Idle             int `json:"idle"`
+	Sessions        int `json:"sessions"`
+	Workers         int `json:"workers"`
+	Running         int `json:"running"`
+	WaitingUser     int `json:"waitingUser"`
+	Queued          int `json:"queued"`
+	WaitingResource int `json:"waitingResource"`
+	Stopped         int `json:"stopped"`
+	Idle            int `json:"idle"`
 }
 
 // WorkersSnapshot 监控快照。

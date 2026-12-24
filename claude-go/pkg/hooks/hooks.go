@@ -800,7 +800,7 @@ func (r *Runner) executeCommandHook(config types.HookConfig, input types.HookInp
 		return nil, fmt.Errorf("序列化 hook 输入失败: %w", err)
 	}
 
-	result, runErr := sandbox.DefaultManager().Run(ctx, sandbox.CommandSpec{
+	spec := sandbox.CommandSpec{
 		Purpose:             "hook",
 		Runtime:             "process",
 		AllowUnsafeFallback: true,
@@ -812,7 +812,25 @@ func (r *Runner) executeCommandHook(config types.HookConfig, input types.HookInp
 			PreviewMaxBytes: 128 * 1024,
 			LogMaxBytes:     1024 * 1024,
 		},
-	})
+	}
+	var result *sandbox.CommandResult
+	var runErr error
+	if sandbox.ServiceEnabled() {
+		// 灰度语义：hooks 走统一 SandboxService 以纳入统一调度、隔离后端与质量指标。
+		// hooks 命令来自部署方本地配置而非模型输入，trustDomain 用 trusted-internal；
+		// 默认 PreferredDrivers 不强行锁定 process（优先配置/隔离后端），
+		// AllowUnsafeFallback 跟随全局沙箱配置而非原硬编码 true —— 若环境内无可用隔离后端且
+		// 未显式开启 allowUnsafeFallback，hook 会明确报错而不是静默退回宿主裸进程（灰度 fail-closed）。
+		// timeout / stdin / limits 映射与原路径完全一致；原路径本身未显式设置 Env/Cwd（继承宿主 cwd/env）。
+		svcSpec := spec
+		svcSpec.Runtime = ""
+		svcSpec.TrustDomain = sandbox.TrustDomainInternal
+		svcSpec.AllowUnsafeFallback = sandbox.CurrentConfig().AllowUnsafeFallback
+		result, runErr = sandbox.RunThroughService(ctx, svcSpec, nil, nil, sandbox.TrustDomainInternal)
+	} else {
+		// 开关关闭：原 process 路径参数一字不差。
+		result, runErr = sandbox.DefaultManager().Run(ctx, spec)
+	}
 	stdoutPreview := ""
 	stderrPreview := ""
 	if result != nil {

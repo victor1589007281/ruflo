@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/sandbox"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -163,6 +164,12 @@ type ToolCallObservation struct {
 	Duration  time.Duration
 }
 
+// ToolSandbox 是工具侧可调用的统一沙箱执行窄接口（由 engine 侧适配 SandboxService 注入）。
+// 与 SandboxService.Run 同语义：非零退出通常同时返回非 nil CommandResult 与 error。
+type ToolSandbox interface {
+	RunSandbox(ctx context.Context, spec sandbox.CommandSpec) (*sandbox.CommandResult, error)
+}
+
 // ToolContext 工具执行时的上下文环境。
 // 对应 TS: Tool.ts 中的 ToolUseContext (简化版)。
 // 包含当前工作目录、权限模式、消息历史等运行时信息。
@@ -236,6 +243,10 @@ type ToolContext struct {
 	// 每次运行建一个 —— 必须按 run 隔离: BashTool 是全局共享实例, 把账本挂在
 	// 工具上会让并发的两个 run 互相把对方的目标算成"已访问"。
 	BashMerge *BashMergeGuard `json:"-"`
+
+	// Sandbox 可选的统一沙箱执行入口（灰度开启且装配方注入时非 nil）。
+	// nil 时 Bash 等工具保持原有本地/默认执行路径，不序列化。
+	Sandbox ToolSandbox `json:"-"`
 
 	// WriteRoot 非空时, Write/Edit 只允许落在这个目录内 (含子目录)。
 	//

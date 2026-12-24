@@ -1,0 +1,14 @@
+# 沙箱专用 Namespace。
+# PSA enforce=baseline：禁止 privileged、hostNetwork/hostPID/hostIPC、危险 capabilities 等高危配置。
+# 注意：privileged 容器与 hostNetwork/hostPID 沙箱 shell 无法跑在 enforce: baseline 之下！
+# 因此 shell 探针、动态添加容器与工作负载全部使用非 privileged 安全上下文（见 HardenedSecurityContext）。
+# 同时打上 claude-go.sandbox-admission: "true"：仅该标签让 ValidatingAdmissionPolicy 在此 namespace 生效。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: claude-go-sandbox
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: latest
+    claude-go.sandbox-admission: "true"
+    app.kubernetes.io/managed-by: claude-go

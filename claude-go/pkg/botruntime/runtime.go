@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,6 +36,11 @@ type Config struct {
 	// RcSlotWaitTimeout 是走 WorkerExecutor 的同事排队等槽上限（默认 30 分钟）；RcTurnTimeout <=0 表示不限制单轮时长。
 	RcSlotWaitTimeout time.Duration
 	RcTurnTimeout     time.Duration
+	// ColleagueExecutionTrack 指定 webapp 同事会话执行轨道: "bunny"(默认) 或 "rc"。
+	// 也可由环境变量 BOT_COLLEAGUE_EXECUTION_TRACK 指定；仅在使用 WebappExecutor 同事执行器时生效。
+	ColleagueExecutionTrack string
+	// BunnyMaxConcurrentPerSession 限制同一 bunny 同事会话内本地并发挂起回合上限（默认 6）。
+	BunnyMaxConcurrentPerSession int
 }
 
 // sessionMeta 记录 sessionID 最近一次由本运行时绑定的归属信息（只读快照值）。
@@ -74,6 +80,8 @@ type Runtime struct {
 	sessionStates sync.Map // sessionID -> *sessionTurnState
 	sessionIndex  sync.Map // sessionID -> sessionMeta
 	knownUsers    sync.Map // userID -> struct{}
+
+	colleagueTrack string // 同事执行轨道: bunny | rc
 
 	// toolCollectors 按 sessionID 存放正在执行的 turn 的收集器，作为 ctx 透传之外的
 	// 双保险（同一会话由 session gate 保证同一时刻只有一个 turn 在 Run）。
@@ -118,6 +126,18 @@ func New(st *botstore.Store, exec sessionapi.SessionExecutor, cfg Config) (*Runt
 			cfg.Cwd = wd
 		}
 	}
+	track := strings.ToLower(strings.TrimSpace(cfg.ColleagueExecutionTrack))
+	if track == "" {
+		track = strings.ToLower(strings.TrimSpace(os.Getenv("BOT_COLLEAGUE_EXECUTION_TRACK")))
+	}
+	if track == "rc" {
+		cfg.ColleagueExecutionTrack = "rc"
+	} else {
+		cfg.ColleagueExecutionTrack = "bunny"
+	}
+	if cfg.BunnyMaxConcurrentPerSession <= 0 {
+		cfg.BunnyMaxConcurrentPerSession = 6
+	}
 
 	adm := admission.NewController(admission.Config{
 		Enabled:              true,
@@ -146,6 +166,7 @@ func New(st *botstore.Store, exec sessionapi.SessionExecutor, cfg Config) (*Runt
 		turnTimeout:       8 * time.Minute,
 		rcSlotWaitTimeout: rcSlotWait,
 		rcTurnTimeout:     cfg.RcTurnTimeout,
+		colleagueTrack:    cfg.ColleagueExecutionTrack,
 		bgCtx:             bgCtx,
 		bgCancel:          bgCancel,
 	}
@@ -239,7 +260,11 @@ func (r *Runtime) getSessionTurnState(sessionID string) *sessionTurnState {
 	if v, ok := r.sessionStates.Load(sessionID); ok {
 		return v.(*sessionTurnState)
 	}
-	ss := &sessionTurnState{gate: make(chan struct{}, 1)}
+	capN := 1
+	if r.isBunnyBotSession(sessionID) {
+		capN = r.bunnyMaxInflightPerSession()
+	}
+	ss := &sessionTurnState{gate: make(chan struct{}, capN)}
 	actual, _ := r.sessionStates.LoadOrStore(sessionID, ss)
 	return actual.(*sessionTurnState)
 }
@@ -314,9 +339,9 @@ func (r *Runtime) acquireGate(ctx context.Context, sessionID string, timeout tim
 	defer cancel()
 	select {
 	case ss.gate <- struct{}{}:
-		ss.activeTurns.Store(1)
+		ss.activeTurns.Add(1)
 		return true, func() {
-			ss.activeTurns.Store(0)
+			ss.activeTurns.Add(-1)
 			<-ss.gate
 		}
 	case <-wctx.Done():

@@ -42,6 +42,8 @@ type specHashInput struct {
 	MaxRunTokens int       `json:"maxRunTokens"`
 	App          string    `json:"app"`
 	AppRef       string    `json:"appRef"`
+	// ★ 必须 omitempty: 空值不进入 JSON, 保证未声明 permissionMode 的旧 Spec hash 不变。
+	PermissionMode string `json:"permissionMode,omitempty"`
 }
 
 // SpecHash 返回规范化 Spec 的 sha256 (小写 hex)。
@@ -50,14 +52,15 @@ type specHashInput struct {
 // 三态白名单保真: nil (不限) 与 &[] (全拒) 的 hash 不同。
 func SpecHash(spec Spec) string {
 	in := specHashInput{
-		SystemPrompt: spec.SystemPrompt,
-		Cwd:          spec.Cwd,
-		ModelAlias:   spec.ModelAlias,
-		ToolProfile:  spec.ToolProfile,
-		AllowedTools: normalizeAllowedTools(spec.AllowedTools),
-		MaxRunTokens: spec.MaxRunTokens,
-		App:          spec.App,
-		AppRef:       spec.AppRef,
+		SystemPrompt:   spec.SystemPrompt,
+		Cwd:            spec.Cwd,
+		ModelAlias:     spec.ModelAlias,
+		ToolProfile:    spec.ToolProfile,
+		AllowedTools:   normalizeAllowedTools(spec.AllowedTools),
+		MaxRunTokens:   spec.MaxRunTokens,
+		App:            spec.App,
+		AppRef:         spec.AppRef,
+		PermissionMode: spec.PermissionMode,
 	}
 	raw, err := json.Marshal(in)
 	if err != nil {

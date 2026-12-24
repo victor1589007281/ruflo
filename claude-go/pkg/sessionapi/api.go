@@ -92,6 +92,17 @@ type Spec struct {
 	// 形态约定见 pkg/types/app.go。
 	App    string `json:"app,omitempty"`
 	AppRef string `json:"appRef,omitempty"`
+
+	// PermissionMode 覆盖本会话 (及其派生 worker 会话) 的权限档:
+	// default | auto | plan | bypass | dontAsk | acceptEdits。
+	// 空 = 沿用全局 permissionMode。多 worker (bunny) 执行体没有交互式审批桥时,
+	// 调用方需要显式声明 bypass 等档位, 否则 Bash/写入工具会停在权限确认。
+	PermissionMode string `json:"permissionMode,omitempty"`
+
+	// ExecutionTrack 指定 webapp 侧 claude-go 执行轨道: "bunny" (多 worker 粘性并发)
+	// 或 "rc" (Remote Control 单会话串行)。空 = 由 webapp 默认策略决定。
+	// 与 Backend/Template 一样属于外部执行器寻址信息, 不参与 SpecHash。
+	ExecutionTrack string `json:"executionTrack,omitempty"`
 }
 
 // ToolsAllow 是构造"只允许这些工具"的白名单的便捷写法。

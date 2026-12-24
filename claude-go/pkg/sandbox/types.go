@@ -21,6 +21,29 @@ const (
 	FailureSetup         FailureKind = "sandbox_setup_failed"
 	FailureRuntime       FailureKind = "sandbox_runtime_unavailable"
 	FailureProcessFailed FailureKind = "process_failed"
+
+	// v2.0 契约扩展 FailureKind（区分池/准入/隔离能力/租约 fence 失败与普通命令失败）。
+	FailurePoolExhausted        FailureKind = "sandbox_pool_exhausted"
+	FailureIsolationUnsupported FailureKind = "sandbox_isolation_unsupported"
+	FailureLeaseFenced          FailureKind = "sandbox_lease_fenced"
+	FailureQuotaExceeded        FailureKind = "sandbox_quota_exceeded"
+	FailureNodeCapacity         FailureKind = "sandbox_node_capacity"
+	FailureAdmissionDenied      FailureKind = "sandbox_admission_denied"
+	FailureVolumeNotReady       FailureKind = "sandbox_volume_not_ready"
+	FailureVolumeCleanup        FailureKind = "sandbox_volume_cleanup"
+	FailureShellRetired         FailureKind = "sandbox_shell_retired"
+	FailureSnapshotIncompatible FailureKind = "sandbox_snapshot_incompatible"
+	FailureRestoreHook          FailureKind = "sandbox_restore_hook_failed"
+	FailureInterruptedByRestart FailureKind = "sandbox_interrupted_by_restart"
+)
+
+// NetworkMode 是网络策略三态请求：0 值继承配置，另两态显式禁网或显式申请出网。
+type NetworkMode string
+
+const (
+	NetworkInherit  NetworkMode = ""
+	NetworkDisabled NetworkMode = "none"
+	NetworkAllowed  NetworkMode = "allowed"
 )
 
 type ResourceLimits struct {
@@ -34,17 +57,23 @@ type ResourceLimits struct {
 }
 
 type CommandSpec struct {
-	ID                    string
-	Purpose               string
-	Cwd                   string
-	Args                  []string
-	Env                   map[string]string
-	Stdin                 []byte
-	Image                 string
-	Runtime               string
-	RequireIsolation      bool
-	AllowUnsafeFallback   bool
-	NetworkDisabled       bool
+	ID                  string
+	Purpose             string
+	Cwd                 string
+	Args                []string
+	Env                 map[string]string
+	Stdin               []byte
+	Image               string
+	Runtime             string
+	RequireIsolation    bool
+	AllowUnsafeFallback bool
+	NetworkDisabled     bool
+	// NetworkMode 三态网络请求（优先于 NetworkDisabled；NetworkAllowed 可显式覆盖配置默认禁网）。
+	NetworkMode NetworkMode
+	// 以下身份字段由可信调用方（Engine/Team/CLI）填写，绝不来自模型生成的命令参数。
+	OwnerID               string
+	SessionID             string
+	TrustDomain           string
 	KeepSandboxOnFailure  bool
 	DisableDockerAutoPull bool
 	Limits                ResourceLimits
@@ -65,7 +94,16 @@ type CommandResult struct {
 	LogDir          string        `json:"logDir,omitempty"`
 	OutputTruncated bool          `json:"outputTruncated,omitempty"`
 	RuntimeDetail   string        `json:"runtimeDetail,omitempty"`
-	Err             error         `json:"-"`
+	// v2.0 契约新增字段（向后兼容，旧字段不删）。
+	AcquirePath    string        `json:"acquirePath,omitempty"`
+	FallbackFrom   string        `json:"fallbackFrom,omitempty"`
+	DriverName     string        `json:"driverName,omitempty"`
+	TrustDomain    string        `json:"trustDomain,omitempty"`
+	IsolationClass string        `json:"isolationClass,omitempty"`
+	ReleaseAckMs   float64       `json:"releaseAckMs,omitempty"`
+	SetupDuration  time.Duration `json:"setupDuration,omitempty"`
+	ExecOverheadMs float64       `json:"execOverheadMs,omitempty"`
+	Err            error         `json:"-"`
 }
 
 // Failed 判定结果是否算失败: Err 非空、退出码非零、FailureKind 非 None 三者任一成立; nil 接收者视为成功。
@@ -137,10 +175,14 @@ func (s CommandSpec) normalized() CommandSpec {
 	if s.Image == "" {
 		s.Image = defaultImageForArgs(s.Args)
 	}
-	// 注意：这一组是单向守卫 —— 只能把 false 补成 cfg 的值, 调用方无法用显式 false
-	// 覆盖 cfg 里的 true (即"配置禁网就禁网", 这多半是刻意的安全默认, 但表达力是单向的)。
-	if !s.NetworkDisabled {
-		s.NetworkDisabled = cfg.NetworkDisabled
+	// 网络三态归一：显式 NetworkMode 优先，其次旧 NetworkDisabled 单向 bool，最后 cfg 默认。
+	// 旧 runner 读 s.NetworkDisabled，所以这里同步回旧字段，保证 docker 等旧实现也遵守三态结果。
+	if s.NetworkMode == NetworkAllowed {
+		s.NetworkDisabled = false
+	} else if s.NetworkMode == NetworkDisabled || s.NetworkDisabled || cfg.NetworkDisabled {
+		s.NetworkDisabled = true
+	} else {
+		s.NetworkDisabled = false
 	}
 	if !s.DisableDockerAutoPull {
 		s.DisableDockerAutoPull = cfg.Docker.DisableAutoPull

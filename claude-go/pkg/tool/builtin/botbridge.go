@@ -169,7 +169,8 @@ func botBridgeToolDefs() []*botBridgeTool {
 					"model": {"type": "string", "description": "可选模型别名；留空则不传，使用 webapp 默认模型"},
 					"cwd": {"type": "string", "description": "可选工作目录；非空时必须是已存在的目录"},
 					"remoteBackend": {"type": "string", "enum": ["local", "claude-go"], "description": "远端执行后端，默认 local"},
-					"permMode": {"type": "string", "enum": ["default", "dontAsk", "bypass"], "description": "可选权限模式，留空按 webapp 规则默认"}
+					"permMode": {"type": "string", "enum": ["default", "dontAsk", "bypass"], "description": "可选权限模式，留空按 webapp 规则默认"},
+					"executionTrack": {"type": "string", "enum": ["bunny", "rc"], "description": "可选执行轨道：bunny（多 worker 粘性并发，默认）或 rc（Remote Control 串行）"}
 				},
 				"required": ["title", "prompt"]
 			}`,

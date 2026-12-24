@@ -818,6 +818,7 @@ type MCPServerEntry struct {
 	URL       string            `json:"url,omitempty"`
 	Transport string            `json:"transport,omitempty"`
 	Env       map[string]string `json:"env,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
 }
 
 // HookEntry Hook 配置条目

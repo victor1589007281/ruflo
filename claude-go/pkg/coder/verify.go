@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/anthropic/claude-go/pkg/sandbox"
 )
 
 // Verifier 客观终态判定。退出码 0 = 通过。
@@ -46,6 +48,9 @@ func (v CommandVerifier) Verify(ctx context.Context, dir string) (bool, string, 
 		var cancel context.CancelFunc
 		cctx, cancel = context.WithTimeout(ctx, v.Timeout)
 		defer cancel()
+	}
+	if sandbox.CoderVerifyViaServiceEnabled() {
+		return v.verifyViaSandbox(cctx, dir)
 	}
 	cmd := exec.CommandContext(cctx, v.Cmd[0], v.Cmd[1:]...)
 	cmd.Dir = dir
@@ -81,6 +86,84 @@ func (v CommandVerifier) Verify(ctx context.Context, dir string) (bool, string, 
 	}
 	// 命令不存在 / 权限 —— 环境问题, 与"代码写没写好"无关。
 	return false, truncate(out, 8000), fmt.Errorf("验证命令无法执行: %w", err)
+}
+
+// verifyEnvAllowlist 是走统一沙箱时唯一允许透传给验证命令的环境变量白名单。
+// 绝不把整份 os.Environ()（含 API Key/Token/Secret）灌入容器或共享沙箱。
+var verifyEnvAllowlist = map[string]bool{
+	"PATH": true, "HOME": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true,
+	"TMPDIR": true, "TMP": true, "TEMP": true,
+	"GOCACHE": true, "GOPATH": true, "GOMODCACHE": true, "GOROOT": true, "CGO_ENABLED": true,
+	"GOFLAGS": true, "GOOS": true, "GOARCH": true,
+}
+
+func buildVerifySandboxEnv() map[string]string {
+	env := make(map[string]string)
+	for _, kv := range os.Environ() {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && verifyEnvAllowlist[k] {
+			env[k] = v
+		}
+	}
+	// 与原路径 append(os.Environ(), "GOFLAGS=-mod=mod") 一致：显式覆盖验证构建模式。
+	env["GOFLAGS"] = "-mod=mod"
+	return env
+}
+
+// verifyViaSandbox 灰度路径：通过 RunThroughService 走统一沙箱（Purpose="team-verification" 触发路由到 TeamVerification.Driver）。
+// 判定优先级与原 Verify 保持一致：先看 cctx/沙箱超时，再判非零退出（passed=false, err=nil），最后才算沙箱基础设施错误。
+func (v CommandVerifier) verifyViaSandbox(cctx context.Context, dir string) (bool, string, error) {
+	spec := sandbox.CommandSpec{
+		Purpose:     "team-verification",
+		Cwd:         dir,
+		Args:        append([]string(nil), v.Cmd...),
+		Env:         buildVerifySandboxEnv(),
+		TrustDomain: sandbox.TrustDomainTeam,
+		Limits: sandbox.ResourceLimits{
+			Timeout: v.Timeout,
+		},
+	}
+	result, runErr := sandbox.RunThroughService(cctx, spec, nil, nil, sandbox.TrustDomainTeam)
+
+	out := ""
+	if result != nil {
+		out = result.CombinedPreview
+		if out == "" {
+			out = result.StdoutPreview + result.StderrPreview
+		}
+	}
+	// 1. 本地 context 超时/取消优先（与 exec.CommandContext 路径同口径）。
+	if cerr := cctx.Err(); cerr != nil {
+		if cerr == context.DeadlineExceeded {
+			return false, truncate(out, 8000), fmt.Errorf("验证命令超时 (%s) —— 这是环境问题, 不是代码问题", v.Timeout)
+		}
+		return false, truncate(out, 8000), fmt.Errorf("验证被中止: %w", cerr)
+	}
+	if result == nil {
+		if runErr != nil {
+			return false, "", fmt.Errorf("验证命令无法执行: %w", runErr)
+		}
+		return false, "", fmt.Errorf("验证命令无法执行: sandbox 返回空结果")
+	}
+	// 沙箱侧判定的超时同样按超时环境错误处理，不伪装成代码未通过。
+	if result.FailureKind == sandbox.FailureTimeout {
+		return false, truncate(out, 8000), fmt.Errorf("验证命令超时 (%s) —— 这是环境问题, 不是代码问题", v.Timeout)
+	}
+	// 2. 普通非零退出 = 没通过（正常业务路径，err=nil）；即使底层返回了非 nil error（exit status N）也不当基础设施故障。
+	if result.FailureKind == sandbox.FailureProcessFailed || (result.FailureKind == sandbox.FailureNone && result.ExitCode != 0) {
+		return false, truncate(out, 8000), nil
+	}
+	if runErr == nil && result.FailureKind == sandbox.FailureNone && result.ExitCode == 0 {
+		return true, truncate(out, 8000), nil
+	}
+	// 3. 其余沙箱/基础设施失败（OOM/Runtime/Setup/Pool 等）才是 err。
+	if runErr == nil {
+		runErr = result.Err
+	}
+	if runErr != nil {
+		return false, truncate(out, 8000), fmt.Errorf("验证命令无法执行: %w", runErr)
+	}
+	return false, truncate(out, 8000), fmt.Errorf("验证命令无法执行: %s %s", result.FailureKind, result.RuntimeDetail)
 }
 
 // skipDirs 指纹计算时跳过的目录。

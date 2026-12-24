@@ -36,6 +36,51 @@ func (r *Runtime) markRCSession(sessionID string) {
 	}
 }
 
+// bunnyWorkerCapable 仅当同事执行器为真实 WebappExecutor 且轨道为 bunny 时为真。
+// 测试里的内存/本地 mock 执行器不会误入多 worker 并发分支，保持原有串行语义。
+func (r *Runtime) bunnyWorkerCapable() bool {
+	if r.colleagueTrack != "bunny" || r.botWorkerExec == nil {
+		return false
+	}
+	_, ok := r.botWorkerExec.(*sessionapi.WebappExecutor)
+	return ok
+}
+
+func (r *Runtime) isBunnyBotSession(sessionID string) bool {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" || sid == botcontract.SuperBotSessionID || !r.bunnyWorkerCapable() {
+		return false
+	}
+	return r.isRCSession(sid)
+}
+
+func (r *Runtime) bunnyMaxInflightPerSession() int {
+	if r.cfg.BunnyMaxConcurrentPerSession > 0 {
+		return r.cfg.BunnyMaxConcurrentPerSession
+	}
+	return 6
+}
+
+// withColleagueTrack 给发往 webapp 的同事会话 Spec 附上执行轨道与权限档。
+// bunny worker 没有交互式审批桥，默认 bypass 避免 Bash/写文件卡在权限确认。
+func (r *Runtime) withColleagueTrack(spec sessionapi.Spec) sessionapi.Spec {
+	if spec.Template == BotRcTemplate || spec.Backend == "webapp-claude-go-rc" {
+		track := strings.TrimSpace(r.colleagueTrack)
+		if track == "" {
+			track = "bunny"
+		}
+		spec.ExecutionTrack = track
+		if spec.PermissionMode == "" {
+			pm := strings.TrimSpace(r.cfg.PermissionMode)
+			if pm == "" && track == "bunny" {
+				pm = "bypass"
+			}
+			spec.PermissionMode = pm
+		}
+	}
+	return spec
+}
+
 func (r *Runtime) isRCSession(sessionID string) bool {
 	if strings.TrimSpace(sessionID) == "" {
 		return false
@@ -98,9 +143,9 @@ func (r *Runtime) BindBotRcSession(ctx context.Context, userID string, sub botco
 			return sessionID, nil
 		}
 	}
-	spec := buildRcWorkerSpec(sessionID, botcontract.DispatchRequest{
+	spec := r.withColleagueTrack(buildRcWorkerSpec(sessionID, botcontract.DispatchRequest{
 		Species: sub.Species, Name: sub.Name, Role: sub.Role,
-	}, sub.Key, "", r.cfg.Cwd)
+	}, sub.Key, "", r.cfg.Cwd))
 	if err := ensureSessionSpecWith(ctx, r.botWorkerExec, spec); err != nil {
 		return sub.SessionID, err
 	}
@@ -146,8 +191,9 @@ type createWebappSessionArgs struct {
 	Model         string `json:"model"`
 	ModelAlias    string `json:"modelAlias"`
 	Cwd           string `json:"cwd"`
-	RemoteBackend string `json:"remoteBackend"`
-	PermMode      string `json:"permMode"`
+	RemoteBackend  string `json:"remoteBackend"`
+	PermMode       string `json:"permMode"`
+	ExecutionTrack string `json:"executionTrack"`
 }
 
 func (a *createWebappSessionArgs) normalizeAndValidate() (string, error) {
@@ -178,6 +224,11 @@ func (a *createWebappSessionArgs) normalizeAndValidate() (string, error) {
 		return "", fmt.Errorf("%w: permMode 仅支持 default / dontAsk / bypass", botcontract.ErrInvalidInput)
 	}
 	a.PermMode = pm
+	et := strings.ToLower(strings.TrimSpace(a.ExecutionTrack))
+	if et != "" && et != "bunny" && et != "rc" {
+		return "", fmt.Errorf("%w: executionTrack 仅支持 bunny 或 rc", botcontract.ErrInvalidInput)
+	}
+	a.ExecutionTrack = et
 	cwd := strings.TrimSpace(a.Cwd)
 	if cwd != "" {
 		st, err := os.Stat(cwd)
@@ -201,6 +252,17 @@ func (r *Runtime) createWebappSessionCore(ctx context.Context, userID string, in
 	if strings.TrimSpace(userID) == "" {
 		return nil, nil, fmt.Errorf("%w: userID 不能为空", botcontract.ErrInvalidInput)
 	}
+	if strings.TrimSpace(in.ExecutionTrack) == "" {
+		in.ExecutionTrack = r.colleagueTrack
+	}
+	if strings.EqualFold(in.ExecutionTrack, "bunny") {
+		if strings.TrimSpace(in.RemoteBackend) == "" {
+			in.RemoteBackend = "claude-go"
+		}
+		if strings.TrimSpace(in.PermMode) == "" {
+			in.PermMode = "bypass"
+		}
+	}
 	if _, err := in.normalizeAndValidate(); err != nil {
 		return nil, nil, err
 	}
@@ -212,9 +274,10 @@ func (r *Runtime) createWebappSessionCore(ctx context.Context, userID string, in
 		Prompt:        in.Prompt,
 		Model:         in.Model, // 留空即不传，由 webapp 用默认模型，绝不强塞 BOT_DEFAULT_MODEL
 		Cwd:           in.Cwd,
-		RemoteBackend: in.RemoteBackend,
-		PermMode:      in.PermMode,
-		OwnerID:       userID,
+		RemoteBackend:  in.RemoteBackend,
+		PermMode:       in.PermMode,
+		ExecutionTrack: in.ExecutionTrack,
+		OwnerID:        userID,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -252,6 +315,7 @@ func (r *Runtime) createWebappSessionCore(ctx context.Context, userID string, in
 		"openUrl":    res.OpenURL,
 		"title":      firstNonEmptyStr(res.Title, in.Title),
 		"model":      res.Model,
+		"executionTrack": in.ExecutionTrack,
 		"subjectKey": sub.Key,
 		"message":    fmt.Sprintf("已创建新的 webapp 会话，首条任务指令已提交。打开链接：%s", res.OpenURL),
 	}

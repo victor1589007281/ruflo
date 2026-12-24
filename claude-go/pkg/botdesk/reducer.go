@@ -9,17 +9,17 @@ import (
 )
 
 const (
-	redDoneWindow       = 15 * time.Minute
-	redBubbleTitleMax   = 40
-	redBubbleErrMax     = 50
-	redBubbleReplyMax   = 30
-	redDefaultKind      = botcontract.KindBot
-	redFallbackRunning  = "执行中…"
-	redFallbackQueued   = "排队等待槽位…"
-	redFallbackBlocked  = "执行受阻，点击查看"
-	redFallbackWaiting  = "等待人工拍板"
-	redFallbackIdle     = "空闲 · 点击派活"
-	redDefaultSpecies   = botcontract.SpeciesDog
+	redDoneWindow      = 15 * time.Minute
+	redBubbleTitleMax  = 40
+	redBubbleErrMax    = 50
+	redBubbleReplyMax  = 30
+	redDefaultKind     = botcontract.KindBot
+	redFallbackRunning = "执行中…"
+	redFallbackQueued  = "排队等待槽位…"
+	redFallbackBlocked = "执行受阻，点击查看"
+	redFallbackWaiting = "等待人工拍板"
+	redFallbackIdle    = "空闲 · 点击派活"
+	redDefaultSpecies  = botcontract.SpeciesDog
 )
 
 // ValidSubjectState 校验字符串是否为契约定义的 7 种 subject 状态之一。
@@ -129,8 +129,9 @@ func ReduceSubject(obs botcontract.SubjectObservation, runs []botcontract.Run, i
 		}
 		sub.Bubble = title
 
-	// ② 存在 waiting_human 的 run → needs_you（即使 item 尚未落库）
-	case redHasRunState(subRuns, botcontract.RunStateWaitingHuman):
+	// ② 存在 waiting_human 的 run → needs_you（即使 item 尚未落库）；
+	// 但处于 triaging 分诊中的 run 尚未轮到人类，不投成 needs_you。
+	case redHasRunStateExcept(subRuns, botcontract.RunStateWaitingHuman, redTriagingRunIDs(items)):
 		sub.State = botcontract.SubjectNeedsYou
 		if len(allOpen) > 0 {
 			if title := redRunes(allOpen[0].Title, redBubbleTitleMax); strings.TrimSpace(title) != "" {
@@ -351,4 +352,26 @@ func redWithinWindow(r botcontract.Run, now time.Time, window time.Duration) boo
 	// 允许 1 分钟的时钟偏移（刚写入的未来 finished_at 仍算刚完成），上限 15 分钟。
 	d := now.Sub(t)
 	return d <= window && d >= -time.Minute
+}
+
+func redTriagingRunIDs(items []botcontract.BotItem) map[string]bool {
+	var out map[string]bool
+	for _, it := range items {
+		if it.State == botcontract.ItemStateTriaging && it.RunID != "" {
+			if out == nil {
+				out = make(map[string]bool)
+			}
+			out[it.RunID] = true
+		}
+	}
+	return out
+}
+
+func redHasRunStateExcept(runs []botcontract.Run, state string, exceptRunIDs map[string]bool) bool {
+	for _, r := range runs {
+		if r.State == state && !exceptRunIDs[r.ID] {
+			return true
+		}
+	}
+	return false
 }

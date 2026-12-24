@@ -1195,6 +1195,8 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			// engine.go 同一段注释 —— 默认声明 + nil checker = 全量停摆。
 			Confirmed:   ov.Confirmation,
 			Idempotency: ov.Idempotency,
+			// Bash 统一沙箱灰度注入：与 queryLoop/EDG 的 newToolContext 同源（开关关时恒为 nil）。
+			Sandbox: e.toolSandbox(ctx),
 		}
 		applyInteractor(tctx, ov)
 		// 阶段声明的 hook 在这里**并入**引擎既有的 Runner (见 IsolatedRunOptions.Hooks)。

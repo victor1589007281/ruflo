@@ -128,11 +128,12 @@ func truncateToMaxRunes(s string, maxRunes int) string {
 //
 // 算法解读：
 //
-//	原理：把命令整条交给 sandbox.RunProcessGuarded 在独立进程组里跑, 由它统一施加
-//	      超时、输出上限与整组回收; 本函数只做入参解析、失败分类与回给模型的文案拼装。
-//	关键不变量：失败分类必须**先于** exitCode 判断 —— FailureSetup (logdir/pipe/Start
-//	      失败) 时 ExitCode 保持零值 0, 若先判 exitCode<0 会把它漏进成功路径, 报出
-//	      "Exit code: 0 (no output)" 这种假成功 (见下方注释)。
+//	原理：默认把命令整条交给 sandbox.RunProcessGuarded 在独立进程组里跑, 由它统一施加
+//	      超时、输出上限与整组回收; 当注入 tctx.Sandbox 或开启 Bash 灰度开关时改走统一
+//	      SandboxService; 本函数只做入参解析、失败分类与回给模型的文案拼装。
+//	关键不变量：OutputLimit / Timeout 分支最先判定; 但 FailureProcessFailed 且 ExitCode != 0
+//	      的普通非零退出必须按退出码呈现, 不能被非 nil err 吞成基础设施失败; 其它基础设施
+//	      失败 (FailureSetup 时 ExitCode 可能为 0) 必须先于成功路径拦截。
 //	代价与边界：回给模型的文本按 rune 截断到 30000 字符; 截断只作用于文案, 不影响
 //	      退出码判定, 也不影响 sandbox 侧的完整日志 (LogDir)。
 //	设计权衡：超时同时挂在 ctx 与 ResourceLimits 两处 —— ctx 让本函数及时返回并走
@@ -169,12 +170,35 @@ func (t *BashTool) Call(ctx context.Context, input json.RawMessage, tctx *tool.T
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	result, err := sandbox.RunProcessGuarded(cmdCtx, cwd, []string{"bash", "-c", in.Command}, sandbox.ResourceLimits{
+	limits := sandbox.ResourceLimits{
 		Timeout:         timeout,
 		OutputMaxBytes:  4 * 1024 * 1024,
 		PreviewMaxBytes: 192 * 1024,
 		LogMaxBytes:     16 * 1024 * 1024,
-	})
+	}
+	args := []string{"bash", "-c", in.Command}
+
+	var result *sandbox.CommandResult
+	var err error
+	switch {
+	case tctx != nil && tctx.Sandbox != nil:
+		result, err = tctx.Sandbox.RunSandbox(cmdCtx, sandbox.CommandSpec{
+			Purpose: "process-guarded",
+			Cwd:     cwd,
+			Args:    args,
+			Limits:  limits,
+		})
+	case sandbox.BashViaServiceEnabled():
+		result, err = sandbox.RunThroughService(cmdCtx, sandbox.CommandSpec{
+			Purpose: "process-guarded",
+			Cwd:     cwd,
+			Args:    args,
+			Limits:  limits,
+		}, nil, nil, "")
+	default:
+		// 开关关闭且未注入 ToolSandbox：与历史 RunProcessGuarded 路径一字不差。
+		result, err = sandbox.RunProcessGuarded(cmdCtx, cwd, args, limits)
+	}
 	// exitCode 预置 -1 而不是 0: 用来区分"进程没起来"(result 为 nil / 无退出码) 与"退出了但码非零"。
 	text := ""
 	exitCode := -1
@@ -182,25 +206,33 @@ func (t *BashTool) Call(ctx context.Context, input json.RawMessage, tctx *tool.T
 		text = truncateToMaxRunes(result.CombinedPreview, maxResultSizeChars)
 		exitCode = result.ExitCode
 	}
+	if result != nil && result.FailureKind == sandbox.FailureOutputLimit {
+		return &tool.ToolResult{
+			Content: fmt.Sprintf("Command stopped: %s\nLogs: %s\n%s", result.FailureKind, result.LogDir, text),
+			IsError: true,
+			Receipt: bashReceipt(result),
+		}, nil
+	}
+	if cmdCtx.Err() == context.DeadlineExceeded || (result != nil && result.FailureKind == sandbox.FailureTimeout) {
+		return &tool.ToolResult{
+			Content: fmt.Sprintf("Command timed out after %v\n%s", timeout, text),
+			IsError: true,
+			Receipt: bashReceipt(result),
+		}, nil
+	}
+	// 普通非零退出优先于 err 分支：FailureProcessFailed + ExitCode != 0 是命令自身失败，
+	// 不是沙箱基础设施故障，不能吞成"命令执行失败"。
+	if result != nil && result.FailureKind == sandbox.FailureProcessFailed && result.ExitCode != 0 {
+		return &tool.ToolResult{
+			Content: fmt.Sprintf("Exit code: %d\n\n%s", result.ExitCode, text),
+			IsError: true,
+			Receipt: bashReceipt(result),
+		}, nil
+	}
 	if err != nil {
-		if result != nil && result.FailureKind == sandbox.FailureOutputLimit {
-			return &tool.ToolResult{
-				Content: fmt.Sprintf("Command stopped: %s\nLogs: %s\n%s", result.FailureKind, result.LogDir, text),
-				IsError: true,
-				Receipt: bashReceipt(result),
-			}, nil
-		}
-		if cmdCtx.Err() == context.DeadlineExceeded || (result != nil && result.FailureKind == sandbox.FailureTimeout) {
-			return &tool.ToolResult{
-				Content: fmt.Sprintf("Command timed out after %v\n%s", timeout, text),
-				IsError: true,
-				Receipt: bashReceipt(result),
-			}, nil
-		}
-		// FailureSetup (logdir MkdirAll / pipe / Start 失败) 时 ExitCode 保持零值 0,
+		// FailureSetup (logdir MkdirAll / pipe / Start 失败) 时 ExitCode 可能保持零值 0,
 		// 若先判 exitCode<0 会漏掉它并穿进成功路径 → "Exit code: 0 (no output)"。
-		// 必须在 exitCode<0 之前按 err 优先拦截。
-		if err != nil && exitCode < 0 || (result != nil && result.FailureKind != sandbox.FailureNone && result.FailureKind != sandbox.FailureOutputLimit && result.FailureKind != sandbox.FailureTimeout) {
+		if exitCode < 0 || (result != nil && result.FailureKind != sandbox.FailureNone) {
 			return &tool.ToolResult{
 				Content: fmt.Sprintf("命令执行失败: %v\n%s", err, text),
 				IsError: true,

@@ -18,15 +18,18 @@ import (
 
 // WorkerIncoming POST /api/sessions/{id}/workers/messages 的请求体。
 type WorkerIncoming struct {
-	ID              string    `json:"messageId,omitempty"`
-	Text            string    `json:"text"`
-	WorkerID        string    `json:"workerId,omitempty"`
-	ReplyTo         string    `json:"replyTo,omitempty"`
-	ThreadID        string    `json:"threadId,omitempty"`
-	From            string    `json:"from,omitempty"`
-	RequireWorktree bool      `json:"requireWorktree,omitempty"`
-	ModelAlias      string    `json:"modelAlias,omitempty"`
-	At              time.Time `json:"at,omitempty"`
+	ID              string `json:"messageId,omitempty"`
+	Text            string `json:"text"`
+	WorkerID        string `json:"workerId,omitempty"`
+	ReplyTo         string `json:"replyTo,omitempty"`
+	ThreadID        string `json:"threadId,omitempty"`
+	From            string `json:"from,omitempty"`
+	RequireWorktree bool   `json:"requireWorktree,omitempty"`
+	ModelAlias      string `json:"modelAlias,omitempty"`
+	// Delivery 目标为已有 worker 时的投递偏好:
+	// "" (默认: 在跑 steer / 空闲 new_turn) | "queue" (粘住该 worker 但排进 inbox 独立跑下一轮) | "steer"。
+	Delivery string    `json:"delivery,omitempty"`
+	At       time.Time `json:"at,omitempty"`
 }
 
 // WorkerSubmission 投递回执 (202)。

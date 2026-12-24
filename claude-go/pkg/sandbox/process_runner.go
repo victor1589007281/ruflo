@@ -127,7 +127,11 @@ func runLocalProcess(ctx context.Context, spec CommandSpec, runtimeName string, 
 		return result, err
 	}
 
+	spawnStart := time.Now()
 	if err := cmd.Start(); err != nil {
+		RecordSandboxMetric("sandbox_process_spawn_ms", float64(time.Since(spawnStart).Microseconds())/1000.0, map[string]string{
+			"runtime": runtimeName, "basis": "cmd-start", "outcome": "error",
+		})
 		output := limiter.Result()
 		applyOutput(result, output)
 		result.Duration = time.Since(start)
@@ -135,6 +139,9 @@ func runLocalProcess(ctx context.Context, spec CommandSpec, runtimeName string, 
 		result.Err = err
 		return result, err
 	}
+	RecordSandboxMetric("sandbox_process_spawn_ms", float64(time.Since(spawnStart).Microseconds())/1000.0, map[string]string{
+		"runtime": runtimeName, "basis": "cmd-start", "outcome": "ok",
+	})
 	processStarted = true
 	if hooks != nil && hooks.AfterStart != nil {
 		if err := hooks.AfterStart(cmd); err != nil {
@@ -177,9 +184,15 @@ func runLocalProcess(ctx context.Context, spec CommandSpec, runtimeName string, 
 	// 顺序有依赖: Wait 之后才 close(done) (否则杀进程 goroutine 提前退出而漏杀),
 	// 且必须等两个 io.Copy 都结束才读 limiter.Result() (否则读到未灌完的输出)。
 	waitErr := cmd.Wait()
+	waitReturnedAt := time.Now()
 	close(done)
 	<-copyDone
 	<-copyDone
+	// reap 口径（basis=post-wait-drain）：wait 返回后关闭取消信号、排空 stdout/stderr 管道并完成收尾耗时，
+	// 不含被测命令本身的运行时长，也不把进程业务执行时间误算成回收耗时。
+	RecordSandboxMetric("sandbox_process_reap_ms", float64(time.Since(waitReturnedAt).Microseconds())/1000.0, map[string]string{
+		"runtime": runtimeName, "basis": "post-wait-drain",
+	})
 
 	output := limiter.Result()
 	applyOutput(result, output)

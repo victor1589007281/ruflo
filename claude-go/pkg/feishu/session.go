@@ -661,6 +661,34 @@ type registryOptions struct {
 	includeTeamQuery   bool
 	includeAgent       bool
 	runAgentFn         agent.RunAgentFunc
+	// allowedTools 会话级工具白名单 (Spec.AllowedTools 非 nil 时编译的 map)。
+	// 当其中点名了具体 mcp_<server>_<tool> 直连工具时，非 admin 档位也会把对应
+	// 直连 MCP 工具注册进表并收掉代理工具，避免 MCPToolInvoke 绕过白名单。
+	allowedTools map[string]bool
+}
+
+// hasDirectMCPToolAllow 判断白名单里是否点名了直连 MCP 工具 (mcp_ 前缀，且非裸 mcp_)。
+// MCPToolSearch / MCPToolInvoke 以大写 MCP 开头，不会命中。
+func hasDirectMCPToolAllow(allowed map[string]bool) bool {
+	for name, ok := range allowed {
+		if ok && len(name) > 4 && strings.HasPrefix(name, "mcp_") {
+			return true
+		}
+	}
+	return false
+}
+
+// specAllowedToolsForRegistry 把 (spec, hasSpec) 编译成 registryOptions.allowedTools；
+// 未声明 spec 或 AllowedTools 为 nil (不限) 时返回 nil，保持既有档位行为。
+func specAllowedToolsForRegistry(spec sessionapi.Spec, hasSpec bool) map[string]bool {
+	if !hasSpec {
+		return nil
+	}
+	m, ok := spec.AllowedToolsMap()
+	if !ok {
+		return nil
+	}
+	return m
 }
 
 // todoRosterSource 从注册表里找出 TodoWrite 工具, 包成引擎侧要的清单来源。
@@ -737,6 +765,29 @@ func (sm *SessionManager) newProfileRegistry(profile builtin.ToolProfile, opts r
 			sm.mcpMgr.RefreshToolsForRegistry(reg)
 		} else {
 			registerMCPProxyTools(reg, sm.mcpMgr)
+			if hasDirectMCPToolAllow(opts.allowedTools) {
+				// 白名单显式声明了具体 mcp_ 工具 (如 Super Bot 的 mcp_webapp_*)：
+				// 1) 直连注册 MCP 工具，并在注册表里也只保留白名单内的 mcp_ 工具；
+				// 2) 默认摘掉 MCPToolSearch / MCPToolInvoke 代理工具（除非白名单显式
+				//    点名它们），杜绝经 MCPToolInvoke 旁路调用未授权 MCP 工具。
+				// 引擎侧 exposedAPITools 与 ToolGateHook 同样按 AllowedTools 精确匹配拦截。
+				sm.mcpMgr.RefreshToolsForRegistry(reg)
+				for _, name := range reg.Names() {
+					if len(name) > 4 && strings.HasPrefix(name, "mcp_") && !opts.allowedTools[name] {
+						reg.Remove(name)
+					}
+				}
+				if !opts.allowedTools[mcpToolInvokeName] {
+					reg.Remove(mcpToolInvokeName)
+				}
+				if !opts.allowedTools[mcpToolSearchName] {
+					reg.Remove(mcpToolSearchName)
+				}
+				if opts.allowedTools[mcpToolInvokeName] {
+					// 白名单显式保留了 MCPToolInvoke 时，仍限定它只能代调白名单内的工具。
+					reg.Register(&mcpToolInvoke{mgr: sm.mcpMgr, allow: opts.allowedTools})
+				}
+			}
 		}
 	}
 	if sm.skillReg != nil && sm.skillReg.Count() > 0 {
@@ -915,12 +966,14 @@ func (sm *SessionManager) configureSessionTools(session *Session, profile builti
 	runAgentFn = func(ctx context.Context, agentPrompt string, opts agent.RunOptions) (string, error) {
 		return sm.runNestedAgent(ctx, runAgentFn, agentPrompt, opts)
 	}
+	sp, hasSpec := sm.specFor(session.ChatID)
 	session.Engine.Tools = sm.newProfileRegistry(profile, registryOptions{
 		chatID:             session.ChatID,
 		includeFeishuTools: true,
 		includeTeamQuery:   true,
 		includeAgent:       true,
 		runAgentFn:         runAgentFn,
+		allowedTools:       specAllowedToolsForRegistry(sp, hasSpec),
 	})
 	session.ToolProfile = profile
 }
@@ -1399,9 +1452,18 @@ func (sm *SessionManager) createSessionWithClient(chatID string, cli *api.Client
 		includeTeamQuery:   true,
 		includeAgent:       true,
 		runAgentFn:         runAgentFn,
+		allowedTools:       specAllowedToolsForRegistry(spec, hasSpec),
 	})
 
 	permMode := types.PermissionMode(sm.config.PermissionMode)
+	if hasSpec && spec.PermissionMode != "" {
+		pm := types.PermissionMode(spec.PermissionMode)
+		if types.ValidPermissionMode(pm) {
+			permMode = pm
+		} else {
+			log.Printf("[Session] ⚠️ %s 声明了非法 permissionMode %q, 回落全局权限档 %s", chatID, spec.PermissionMode, permMode)
+		}
+	}
 	permChecker := permissions.NewChecker(permMode)
 
 	// Hook 配置 (从 JSON config 加载)

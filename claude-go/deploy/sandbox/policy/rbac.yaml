@@ -1,0 +1,79 @@
+# 沙箱工作负载最小权限 RBAC：ServiceAccount + Role + RoleBinding。
+# 禁止通配符 "*" 权限与 cluster-admin 绑定。
+# 不授予 secrets 任何权限：API token / 凭据通过环境变量或内存配置注入，不读 Secret。
+# 说明：nodes get/list 是集群级只读权限，默认 Role 不授予集群范围资源；SelfCheck 若发现 nodes RBAC 缺失会输出修复提示，
+#       集群管理员可按需额外绑定系统只读角色（而非在此默认清单中扩大集群权限）。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: claude-go-sandbox
+  namespace: claude-go-sandbox
+  labels:
+    app.kubernetes.io/managed-by: claude-go
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: claude-go-sandbox
+  namespace: claude-go-sandbox
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods/dynamic"]
+    verbs: ["update", "get"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+---
+# SelfSubjectAccessReview 用于客户端/沙箱侧自检 RBAC 能力（只检查自身权限，不能提权）。
+# 通常 K8s 内置 ClusterRole `system:basic-user` 已对认证用户绑定 selfsubjectaccessreviews create；
+# 这里在沙箱 namespace 内显式补齐 Role，保证命名空间内自检可用且不依赖全局绑定。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: claude-go-sandbox-authz
+  namespace: claude-go-sandbox
+rules:
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["selfsubjectaccessreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: claude-go-sandbox
+  namespace: claude-go-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: claude-go-sandbox
+    namespace: claude-go-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: claude-go-sandbox
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: claude-go-sandbox-authz
+  namespace: claude-go-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: claude-go-sandbox
+    namespace: claude-go-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: claude-go-sandbox-authz

@@ -936,6 +936,7 @@ func (e *QueryEngine) newToolContext(ctx context.Context, messages []types.Messa
 		WeakEditGuard:         e.Config.WeakModel.Enabled && e.Config.WeakModel.SchemaRetry,
 		SessionID:             e.sessionFrom(ctx), OwnerID: e.ownerFrom(ctx), PlanFileDir: e.Config.PlanFileDir,
 		Team: e.Config.Team, Role: e.Config.Role, Confirmed: ov.Confirmation, Idempotency: ov.Idempotency,
+		Sandbox: e.toolSandbox(ctx),
 	}
 	applyInteractor(tctx, ov)
 	// 若 ctx 上带有本 run 的 RunOverrides（例如 RunIsolated 子代理派生 ctx），以 ctx 为准，

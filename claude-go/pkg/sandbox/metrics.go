@@ -74,12 +74,21 @@ func recordRunMetrics(spec CommandSpec, result *CommandResult) {
 		status = "failed"
 	}
 	failure := string(result.FailureKind)
+	driverName := firstNonEmpty(result.DriverName, result.Runtime, spec.Runtime, "unknown")
 	labels := map[string]string{
-		"runtime":      firstNonEmpty(result.Runtime, spec.Runtime, "unknown"),
-		"purpose":      firstNonEmpty(spec.Purpose, result.Purpose, "command"),
-		"status":       status,
-		"failure_kind": failure,
-		"exit_code":    strconv.Itoa(result.ExitCode),
+		"runtime":         firstNonEmpty(result.Runtime, spec.Runtime, "unknown"),
+		"purpose":         firstNonEmpty(spec.Purpose, result.Purpose, "command"),
+		"status":          status,
+		"failure_kind":    failure,
+		"exit_code":       strconv.Itoa(result.ExitCode),
+		"driver":          driverName,
+		"acquire_path":    firstNonEmpty(result.AcquirePath, "legacy"),
+		"isolation_class": firstNonEmpty(result.IsolationClass, IsolationClassForRuntime(driverName)),
+		"trust_domain":    firstNonEmpty(result.TrustDomain, spec.TrustDomain, TrustDomainInternal),
+		"network_mode":    NetworkPolicyLabel(CurrentConfig().NetworkDisabled, spec.NetworkMode, spec.NetworkDisabled),
+	}
+	if result.FallbackFrom != "" {
+		labels["fallback_from"] = result.FallbackFrom
 	}
 	c.RecordWithLabels("sandbox", metrics.MSandboxRunCount, 1, labels)
 	c.RecordWithLabels("sandbox", metrics.MSandboxDurationMs, float64(result.Duration.Milliseconds()), labels)

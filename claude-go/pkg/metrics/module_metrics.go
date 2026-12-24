@@ -596,6 +596,32 @@ const (
 	MSandboxPidsLimitCount          = "sandbox_pids_limit_count"          // pids 超限次数
 	MSandboxRuntimeUnavailableCount = "sandbox_runtime_unavailable_count" // runtime 不可用次数
 	MSandboxCleanupFailedCount      = "sandbox_cleanup_failed_count"      // 清理失败次数
+
+	// 统一沙箱契约与分层多后端质量指标 (v2.0)。写入 sandbox.jsonl 供质量面板聚合与横向对比。
+	MSandboxAcquireCount             = "sandbox_acquire_count"                    // 领取事件计数 (labels: runtime, acquire_path, result)
+	MSandboxReleaseAckMs             = "sandbox_release_ack_ms"                   // release_ack 耗时 (fence + 下发停止)
+	MSandboxSlotRecyclableMs         = "sandbox_slot_recyclable_ms"               // 槽位真正可回收耗时 (容器终止+日志归档+卷清理)
+	MSandboxExecOverheadMs           = "sandbox_exec_overhead_ms"                 // 执行通道控制开销 (不含用户进程本身耗时, 仅后端实测上报)
+	MSandboxPoolShells               = "sandbox_pool_shells"                      // 壳池各状态壳数 gauge (labels: runtime, pool, state)
+	MSandboxMicroVMRestoreMs       = "sandbox_microvm_restore_ms"        // microVM 快照恢复耗时 (labels: runtime, mode=restore_local, purpose)
+	MSandboxMicroVMPoolAcquireMs   = "sandbox_microvm_pool_acquire_ms"    // microVM 池领取耗时 (labels: runtime, result=hit|pool_acquire_empty, purpose)
+	MSandboxMicroVMColdBootMs      = "sandbox_microvm_cold_boot_ms"       // microVM 非快照冷启动到 supervisor 就绪耗时 (labels: runtime, purpose)
+	MSandboxRemovedUnarchivedEvicted = "sandbox_removed_evicted_unarchived_count" // removed 状态未归档先被淘汰 (必须恒为 0)
+	MSandboxAtomicSwapCount          = "sandbox_atomic_swap_count"                // 原子替换次数 (热路径应为 0)
+	MSandboxDegradedCount            = "sandbox_degraded_count"                   // 跨驱动降级计数 (labels: runtime, fallback_from, reason)
+	MSandboxSupervisorRttMs          = "sandbox_supervisor_rtt_ms"                // supervisor 心跳 RTT
+	MSandboxShellPutMs               = "sandbox_shell_put_ms"                     // pods/dynamic PUT 往返耗时
+	MSandboxShellContainerReadyMs    = "sandbox_shell_container_ready_ms"         // 动态容器从 PUT 到 Running 耗时
+	MSandboxDynamicVolumeHostMountMs = "sandbox_dynamic_volume_hostmount_ms"      // 动态卷 HostMounted 耗时
+	MSandboxPodReadyMs               = "sandbox_pod_ready_ms"                     // 普通 Pod 创建→Running 耗时
+	MSandboxPodScheduleMs            = "sandbox_pod_schedule_ms"                  // 普通 Pod 创建→调度绑定耗时
+	MSandboxImagePullMs              = "sandbox_image_pull_ms"                    // 镜像拉取耗时 (labels: runtime, cold)
+	MSandboxDockerStageMs            = "sandbox_docker_stage_ms"                  // docker 分阶段耗时 (labels: stage)
+	MSandboxDockerImagePresent       = "sandbox_docker_image_present"             // 运行前镜像是否已在本地 (1/0)
+	MSandboxCgroupPeakMemoryBytes    = "sandbox_cgroup_peak_memory_bytes"         // cgroup memory.peak 峰值内存
+	MSandboxCgroupMigrateMs          = "sandbox_cgroup_migrate_ms"                // cgroup 建组与进程迁入耗时
+	MSandboxProcessSpawnMs           = "sandbox_process_spawn_ms"                 // 进程创建启动耗时
+	MSandboxProcessReapMs            = "sandbox_process_reap_ms"                  // 进程退出与整组回收耗时
 )
 
 // Cron 指标 (从 cron_jobs.json 的历史执行统计)

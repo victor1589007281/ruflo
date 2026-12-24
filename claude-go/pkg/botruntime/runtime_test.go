@@ -441,8 +441,8 @@ func TestT14ConcurrencyDecisionAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if it.Kind != "decision" || it.State != botcontract.ItemStateNeedsYou || it.SessionID != sessID || it.RunID != run1.ID {
-		t.Fatalf("decision item 字段不符: %+v", it)
+	if it.Kind != "decision" || it.State != botcontract.ItemStateTriaging || it.SessionID != sessID || it.RunID != run1.ID {
+		t.Fatalf("decision item 分诊前置字段不符（应先进 triaging）: %+v", it)
 	}
 	if len(it.Options) != 2 || it.Options[0].ID != "opt1" {
 		t.Fatalf("options 自动生成 ID 不符: %+v", it.Options)
@@ -453,6 +453,20 @@ func TestT14ConcurrencyDecisionAndResume(t *testing.T) {
 		t.Fatalf("open question 未找到或不匹配: q=%+v err=%v", oq, qerr)
 	}
 
+	// 分诊中不允许用户答题；由 Super Bot 分诊发布为 needs_you 后才可拍板。
+	if _, _, perr := st.AnswerQuestionForItem(ctx, "u_dec", decisionItemID, "opt1", "先小流量验证", 0, "tester"); perr == nil {
+		t.Fatal("triaging 状态下不应允许直接 AnswerQuestionForItem")
+	}
+	if itemsOpen, _ := st.ListItems(ctx, "u_dec", []string{botcontract.ItemStateNeedsYou}); len(itemsOpen) != 0 {
+		t.Fatal("triaging 分诊卡不应出现在 needs_you 列表中")
+	}
+	it, err = st.TransitionTriagingItem(ctx, "u_dec", decisionItemID, it.Version, botcontract.ItemStateNeedsYou, "Super Bot 分析：倾向灰度发布", nil)
+	if err != nil || it.State != botcontract.ItemStateNeedsYou {
+		t.Fatalf("triage publish 转 needs_you 失败: %+v err=%v", it, err)
+	}
+	if !strings.Contains(it.Body, "Super Bot 分析") {
+		t.Fatalf("发布后 Body 未附 Super Bot 建议: %q", it.Body)
+	}
 	_, answeredItem, aerr := st.AnswerQuestionForItem(ctx, "u_dec", decisionItemID, "opt1", "先小流量验证", it.Version, "tester")
 	if aerr != nil {
 		t.Fatalf("AnswerQuestionForItem: %v", aerr)
@@ -495,7 +509,7 @@ func TestT14ConcurrencyDecisionAndResume(t *testing.T) {
 	for _, it := range allItems {
 		if it.Kind == "review" && it.RunID == resRun.ID {
 			foundReview = true
-			if it.State != botcontract.ItemStateNeedsYou || it.DedupeKey != "review:"+resRun.ID || len(it.Options) != 2 {
+			if it.State != botcontract.ItemStateTriaging || it.DedupeKey != "review:"+resRun.ID || len(it.Options) != 2 {
 				t.Fatalf("review item 字段不符: %+v", it)
 			}
 		}
@@ -826,7 +840,7 @@ func TestRunSuperBotTurnAndBridgeTools(t *testing.T) {
 	})
 	// Spec 检查。
 	sp, gerr := fx.Get(ctx, botcontract.SuperBotSessionID)
-	if gerr != nil || sp.Name != "Super Bot·头狼" || sp.ToolProfile != "chat" || sp.AllowedTools == nil || len(*sp.AllowedTools) != 10 {
+	if gerr != nil || sp.Name != "Super Bot·头狼" || sp.ToolProfile != "chat" || sp.AllowedTools == nil || len(*sp.AllowedTools) != len(superBotAllowedTools) {
 		t.Fatalf("Super Bot Spec 不符: %+v err=%v", sp, gerr)
 	}
 	// 中枢 run 本身应为 completed 而非 waiting_human。

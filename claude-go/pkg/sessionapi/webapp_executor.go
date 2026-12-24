@@ -166,6 +166,7 @@ type webappBindingResp struct {
 	SpecCwd       string `json:"spec_cwd"`
 	Cwd           string `json:"cwd"`
 	RemoteBackend string `json:"remote_backend"`
+	ExecutionTrack string `json:"executionTrack"`
 }
 
 func bindingSpec(id string, b webappBindingResp) Spec {
@@ -174,14 +175,15 @@ func bindingSpec(id string, b webappBindingResp) Spec {
 		backend = "webapp-claude-go-rc"
 	}
 	return Spec{
-		ID:         id,
-		Name:       id,
-		Backend:    backend,
-		Template:   b.Template,
-		OwnerID:    b.OwnerID,
-		ChangeKey:  b.ChangeKey,
-		Cwd:        b.SpecCwd,
-		ModelAlias: b.Model,
+		ID:             id,
+		Name:           id,
+		Backend:        backend,
+		Template:       b.Template,
+		OwnerID:        b.OwnerID,
+		ChangeKey:      b.ChangeKey,
+		Cwd:            b.SpecCwd,
+		ModelAlias:     b.Model,
+		ExecutionTrack: b.ExecutionTrack,
 	}
 }
 
@@ -224,6 +226,12 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 	}
 	if spec.Backend == "webapp-claude-go-rc" {
 		body["remoteBackend"] = "claude-go"
+	}
+	if pm := strings.TrimSpace(spec.PermissionMode); pm != "" {
+		body["permMode"] = pm
+	}
+	if et := strings.TrimSpace(spec.ExecutionTrack); et != "" {
+		body["executionTrack"] = et
 	}
 	var out webappBindingResp
 	err := w.doJSON(ctx, http.MethodPost, "/internal/claude-agent-sessions/ensure", body, &out)
@@ -373,6 +381,14 @@ func (w *WebappExecutor) Inject(ctx context.Context, runID, text string) (bool, 
 	sessionID := w.runSession[runID]
 	w.mu.Unlock()
 	if sessionID == "" {
+		return false, nil
+	}
+	return w.InjectToSession(ctx, sessionID, text)
+}
+
+// InjectToSession 直接向指定 webapp 会话投递补充消息（不依赖本地 runID 占位表）。
+func (w *WebappExecutor) InjectToSession(ctx context.Context, sessionID, text string) (bool, error) {
+	if strings.TrimSpace(sessionID) == "" {
 		return false, nil
 	}
 	var out struct {

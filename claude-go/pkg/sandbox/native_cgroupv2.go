@@ -76,6 +76,13 @@ func (r *NativeCgroupV2Runner) Probe(ctx context.Context) ProbeResult {
 			canPids = false
 		}
 	}
+	// 真实试写 cpu.max 校准 canCPU：cgroupfs 在父层未委派 cpu controller 时返回 EACCES 而非 ENOENT，
+	// ensureSubtreeControl 仅读 subtree_control 开关无法识别父层未下发 cpu 的情况。
+	if canCPU {
+		if err := os.WriteFile(filepath.Join(subTest, "cpu.max"), []byte("100000 100000"), 0o644); err != nil {
+			canCPU = false
+		}
+	}
 	// If neither memory nor pids can be enforced, this runtime offers no isolation
 	// benefit over process-unsafe — fail the probe so a stronger runtime is picked.
 	if !canMem && !canPids {
@@ -185,6 +192,7 @@ func (r *NativeCgroupV2Runner) Run(ctx context.Context, spec CommandSpec) (*Comm
 	ensureSubtreeControl(r.basePath())
 
 	cgPath := filepath.Join(r.basePath(), spec.ID)
+	cgSetupStart := time.Now()
 	if err := os.MkdirAll(cgPath, 0o755); err != nil {
 		result := &CommandResult{ID: spec.ID, Runtime: r.Name(), Purpose: spec.Purpose, Cwd: spec.Cwd, Args: spec.Args, FailureKind: FailureSetup}
 		result.Err = err
@@ -200,14 +208,30 @@ func (r *NativeCgroupV2Runner) Run(ctx context.Context, spec CommandSpec) (*Comm
 		return result, err
 	}
 
+	cgSetupMs := float64(time.Since(cgSetupStart).Microseconds()) / 1000.0
+	var cgMigrateMs float64
 	hooks := &localProcessHooks{
 		AfterStart: func(cmd *exec.Cmd) error {
-			return os.WriteFile(filepath.Join(cgPath, "cgroup.procs"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
+			mStart := time.Now()
+			err := os.WriteFile(filepath.Join(cgPath, "cgroup.procs"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
+			cgMigrateMs = cgSetupMs + float64(time.Since(mStart).Microseconds())/1000.0
+			return err
 		},
 		OnKill: func(cmd *exec.Cmd) {
 			_ = os.WriteFile(filepath.Join(cgPath, "cgroup.kill"), []byte("1"), 0o644)
 		},
 		AfterWait: func(cmd *exec.Cmd, result *CommandResult) {
+			// 建组+写限额+迁入进程 cgroup.procs 总耗时；读不到 memory.peak（旧内核无此文件）时跳过峰值指标，不伪造 0。
+			RecordSandboxMetric("sandbox_cgroup_migrate_ms", cgMigrateMs, map[string]string{
+				"runtime": "native-cgroupv2", "basis": "mkdir-configure-procs",
+			})
+			if peakData, err := os.ReadFile(filepath.Join(cgPath, "memory.peak")); err == nil {
+				if peakBytes, perr := strconv.ParseUint(strings.TrimSpace(string(peakData)), 10, 64); perr == nil {
+					RecordSandboxMetric("sandbox_cgroup_peak_memory_bytes", float64(peakBytes), map[string]string{
+						"runtime": "native-cgroupv2", "basis": "memory.peak",
+					})
+				}
+			}
 			if cgroupEventCount(filepath.Join(cgPath, "memory.events"), "oom_kill") > 0 || cgroupEventCount(filepath.Join(cgPath, "memory.events"), "oom") > 0 {
 				result.FailureKind = FailureOOM
 				result.Err = fmt.Errorf("%s", FailureOOM)
@@ -260,6 +284,11 @@ func configureCgroup(path string, limits ResourceLimits) error {
 		}
 		value := fmt.Sprintf("%d %d", quotaUS, periodUS)
 		if err := os.WriteFile(filepath.Join(path, "cpu.max"), []byte(value), 0o644); err != nil {
+			// 父层未委派 cpu controller 时（如 rootless systemd 仅下发 memory+pids），内核返回 EACCES/ENOENT；
+			// CPU 配额属弹性限流，跳过 cpu.max 保留已生效的 memory.max/pids.max 硬限制，不拖垮整个启动。
+			if os.IsPermission(err) || os.IsNotExist(err) {
+				return nil
+			}
 			return fmt.Errorf("write cpu.max: %w", err)
 		}
 	}

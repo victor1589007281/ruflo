@@ -112,15 +112,24 @@ func NewSessionWorkerRuntimeFactory(sm *SessionManager) sessionworker.RuntimeFac
 func (f *sessionWorkerRuntimeFactory) NewRuntime(ctx context.Context, meta sessionworker.WorkerMeta) (sessionworker.Runtime, error) {
 	chatID := WorkerChatID(meta.SessionID, meta.WorkerID)
 	sp := sessionapi.Spec{ID: chatID}
+	// worker 执行体必须继承父会话身份 (cwd / modelAlias / toolProfile / permissionMode /
+	// 白名单 / 人格), 否则未显式带 worktree/modelAlias 的 worker 会退回全局默认 cwd、
+	// 全局 default 权限档与按消息猜的 chat 工具档 (Bash 直接卡权限确认)。
+	if parent, ok := f.sm.specFor(meta.SessionID); ok {
+		sp = parent
+		sp.ID = chatID
+		if parent.AllowedTools != nil {
+			cp := append([]string(nil), (*parent.AllowedTools)...)
+			sp.AllowedTools = &cp
+		}
+	}
 	if meta.WorktreePath != "" {
 		sp.Cwd = meta.WorktreePath
 	}
 	if meta.ModelAlias != "" {
 		sp.ModelAlias = meta.ModelAlias
 	}
-	if sp.Cwd != "" || sp.ModelAlias != "" {
-		f.sm.workerSpecs.Store(chatID, sp)
-	}
+	f.sm.workerSpecs.Store(chatID, sp)
 	return &sessionWorkerRuntime{sm: f.sm, chatID: chatID, workerID: meta.WorkerID}, nil
 }
 
@@ -287,7 +296,7 @@ func (sm *SessionManager) SubmitWorkerMessage(r *http.Request, sessionID string,
 	res, err := router.Submit(r.Context(), sessionID, sessionworker.IncomingMessage{
 		ID: msg.ID, Text: msg.Text, WorkerID: msg.WorkerID,
 		ReplyTo: msg.ReplyTo, ThreadID: msg.ThreadID, From: msg.From,
-		RequireWorktree: msg.RequireWorktree, ModelAlias: msg.ModelAlias, At: msg.At,
+		RequireWorktree: msg.RequireWorktree, ModelAlias: msg.ModelAlias, Delivery: msg.Delivery, At: msg.At,
 	})
 	if err != nil {
 		return nil, err

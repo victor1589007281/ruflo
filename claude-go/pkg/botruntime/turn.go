@@ -90,7 +90,8 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 			Prompt:        promptText,
 			Model:         r.explicitDispatchModel(req),
 			Cwd:           strings.TrimSpace(req.Cwd),
-			RemoteBackend: "local",
+			RemoteBackend: "",
+			ExecutionTrack: r.colleagueTrack,
 		}, subjectKey, species, role)
 		if err != nil {
 			return nil, botcontract.Subject{}, err
@@ -150,7 +151,7 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 			cand = existingSub.SessionID
 		}
 		sessionID = r.resolveRcBotSessionID(userID, subjectKey, cand)
-		spec = buildRcWorkerSpec(sessionID, req, subjectKey, r.explicitDispatchModel(req), cwd)
+		spec = r.withColleagueTrack(buildRcWorkerSpec(sessionID, req, subjectKey, r.explicitDispatchModel(req), cwd))
 		if err := ensureSessionSpecWith(ctx, r.botWorkerExec, spec); err != nil {
 			return nil, botcontract.Subject{}, err
 		}
@@ -287,11 +288,12 @@ func (r *Runtime) SteerOrSupplement(ctx context.Context, userID, subjectKey, tex
 		return r.enqueueSupplementReceipt(ctx, userID, sessionID, subjectKey, activeRunID, text, "已加入补充队列，将在下一轮生效")
 	}
 
+	bunnySess := r.isBunnyBotSession(sessionID)
 	reservedRunID := ""
 	if sessionID != "" {
 		reservedRunID = exec.ReservedRunID(sessionID)
 	}
-	busy := r.isSessionBusy(sessionID) || reservedRunID != ""
+	busy := r.isSessionBusy(sessionID) || (!bunnySess && reservedRunID != "")
 
 	if busy {
 		// 尝试插话到当前执行轮（仅当确实拿到 ReservedRunID 时）。
@@ -321,6 +323,19 @@ func (r *Runtime) SteerOrSupplement(ctx context.Context, userID, subjectKey, tex
 				}, nil
 			}
 		}
+		if bunnySess {
+			// bunny 同事会话：不依赖单 run 占位注入，直接把补充任务投到该会话当前活跃 bunny worker 队列。
+			if ok, _ := r.injectBunnyNudge(ctx, exec, sessionID, reservedRunID, activeRunID, text); ok {
+				return botcontract.ChatReceipt{
+					ID:          newID("rc"),
+					Action:      "nudge",
+					Disposition: botcontract.DispSteered,
+					Message:     "已投递到该同事当前 bunny worker（排队为独立下一轮执行）",
+					SubjectKey:  subjectKey,
+					RunID:       activeRunID,
+				}, nil
+			}
+		}
 		// Inject 失败或当前无占位可注入：诚实入队补充。
 		msg := "已加入补充队列，将在下一轮生效"
 		if mode == "steer" {
@@ -335,10 +350,10 @@ func (r *Runtime) SteerOrSupplement(ctx context.Context, userID, subjectKey, tex
 	}
 	spec, gerr := exec.Get(ctx, sessionID)
 	if r.isRCSession(sessionID) {
-		if gerr != nil || spec.ID == "" {
-			spec = buildRcWorkerSpec(sessionID, botcontract.DispatchRequest{
+		if gerr != nil || spec.ID == "" || (r.colleagueTrack == "bunny" && spec.ExecutionTrack != "bunny") {
+			spec = r.withColleagueTrack(buildRcWorkerSpec(sessionID, botcontract.DispatchRequest{
 				Species: sub.Species, Name: sub.Name, Role: sub.Role,
-			}, subjectKey, "", r.cfg.Cwd)
+			}, subjectKey, "", r.cfg.Cwd))
 			spec.ID = sessionID
 			if err := ensureSessionSpecWith(ctx, exec, spec); err != nil {
 				return botcontract.ChatReceipt{}, err
@@ -762,6 +777,7 @@ func (r *Runtime) executeWorkerTurnInner(ctx context.Context, p workerTurnParams
 		turnTimeout = r.rcTurnTimeout
 	}
 
+	bunnySess := r.isBunnyBotSession(p.sessionID)
 	okGate, releaseGate := r.acquireGate(ctx, p.sessionID, slotWait)
 	if !okGate {
 		r.failRunFromCurrent(context.Background(), p.userID, p.runID, "等待会话空闲超时（超过排队上限时间）")
@@ -776,11 +792,14 @@ func (r *Runtime) executeWorkerTurnInner(ctx context.Context, p workerTurnParams
 		return
 	}
 
-	if !r.acquireL1(ctx, slotWait) {
-		r.failRunFromCurrent(context.Background(), p.userID, p.runID, "排队等待业务并发槽超时")
-		return
+	// bunny 同事会话的真实并发槽由远端 claude-go slots 池控制，不再占用本地 L1（默认仅 2）。
+	if !bunnySess {
+		if !r.acquireL1(ctx, slotWait) {
+			r.failRunFromCurrent(context.Background(), p.userID, p.runID, "排队等待业务并发槽超时")
+			return
+		}
+		defer r.releaseL1()
 	}
-	defer r.releaseL1()
 
 	r.rememberSession(p.sessionID, p.userID, p.runID, p.subjectKey)
 
@@ -807,16 +826,19 @@ func (r *Runtime) executeWorkerTurnInner(ctx context.Context, p workerTurnParams
 		_, _ = r.st.UpdateRunState(ctx, p.userID, p.runID, cur.State, botcontract.RunStateRunning, "", "")
 	}
 
-	lease, err := r.adm.Request(ctx, admission.Request{Kind: "turn", SessionID: p.sessionID, WorkerID: p.runID})
-	if err != nil {
-		r.failRunFromCurrent(context.Background(), p.userID, p.runID, "admission 槽位申请失败: "+err.Error())
-		return
+	// bunny 同事会话同样不占本地 L2 admission 租约（本地 L2 默认 MaxActive=2，会锁死多任务并发）。
+	if !bunnySess {
+		lease, err := r.adm.Request(ctx, admission.Request{Kind: "turn", SessionID: p.sessionID, WorkerID: p.runID})
+		if err != nil {
+			r.failRunFromCurrent(context.Background(), p.userID, p.runID, "admission 槽位申请失败: "+err.Error())
+			return
+		}
+		r.activeLeases.Add(1)
+		defer func() {
+			lease.Release()
+			r.activeLeases.Add(-1)
+		}()
 	}
-	r.activeLeases.Add(1)
-	defer func() {
-		lease.Release()
-		r.activeLeases.Add(-1)
-	}()
 
 	// lease_until 一次性设置为较宽裕窗口（10min）；对账器回收前还会检查会话是否 busy，
 	// 因此无需周期心跳覆写 runs 行（避免与桥接工具写 ResultCard / waiting_human 竞争）。
@@ -825,8 +847,11 @@ func (r *Runtime) executeWorkerTurnInner(ctx context.Context, p workerTurnParams
 	promptText := r.composePromptWithInputs(ctx, p.userID, p.sessionID, p.prompt)
 
 	col := &turnCollector{userID: p.userID, runID: p.runID, subjectKey: p.subjectKey}
-	r.toolCollectors.Store(p.sessionID, col)
-	defer r.toolCollectors.Delete(p.sessionID)
+	// bunny 并发下同一会话可有多条 turn 并行，不能共用 sessionID 键互相覆盖收集器（ctx 已携带 col）。
+	if !bunnySess {
+		r.toolCollectors.Store(p.sessionID, col)
+		defer r.toolCollectors.Delete(p.sessionID)
+	}
 
 	var turnCtx context.Context
 	var turnCancel context.CancelFunc
@@ -880,6 +905,33 @@ func (r *Runtime) executeWorkerTurnInner(ctx context.Context, p workerTurnParams
 		return
 	}
 	r.finishRun(dbCtx, p.userID, p.runID, curState, botcontract.RunStateCompleted, reply, "")
+}
+
+// injectBunnyNudge 把补充消息经 WebappExecutor.Inject (/inject) 投递到该会话活跃的 bunny worker。
+// runID 反查键在 WebappExecutor 里由 Reserve 登记；并发回合下优先用最新占位 runID，其次 activeRunID。
+func (r *Runtime) injectBunnyNudge(ctx context.Context, exec sessionapi.SessionExecutor, sessionID, reservedRunID, activeRunID, text string) (bool, error) {
+	_ = sessionID
+	targets := make([]string, 0, 2)
+	if reservedRunID != "" {
+		targets = append(targets, reservedRunID)
+	}
+	if activeRunID != "" {
+		targets = append(targets, activeRunID)
+	}
+	for _, rid := range targets {
+		ok, err := exec.Inject(ctx, rid, text)
+		if ok && err == nil {
+			return true, nil
+		}
+	}
+	// 所有已知 runID 都已被 Release 时，用 WebappExecutor 直接按 sessionID 投递（若执行器支持）。
+	type sessionInjector interface {
+		InjectToSession(ctx context.Context, sessionID, text string) (bool, error)
+	}
+	if si, ok := exec.(sessionInjector); ok {
+		return si.InjectToSession(ctx, sessionID, text)
+	}
+	return false, nil
 }
 
 func (r *Runtime) composePromptWithInputs(ctx context.Context, userID, sessionID, basePrompt string) string {

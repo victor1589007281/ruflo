@@ -211,7 +211,7 @@ func (r *Runtime) handleToolRequestDecision(ctx context.Context, sessionID strin
 		SubjectKey:   subjectKey,
 		SessionID:    sessionID,
 		RunID:        runID,
-		State:        botcontract.ItemStateNeedsYou,
+		State:        botcontract.ItemStateTriaging,
 		Irreversible: false,
 		Tier:         tier,
 		Options:      opts,
@@ -259,8 +259,8 @@ func (r *Runtime) handleToolRequestDecision(ctx context.Context, sessionID strin
 		r.ensureRunState(ctx, userID, runID, botcontract.RunStateWaitingHuman)
 	}
 
-	col.addItem(*it)
-	return fmt.Sprintf("已提交人工拍板（item_id=%s）。不要再调用任何其他工具，不要继续执行任务；请只用一句话告诉用户正在等待人工拍板，然后立即结束本轮回复。", it.ID), nil
+	// 分诊前置：不加入本轮聊天卡片（col.addItem），不进 needs_you；由 Super Bot 分诊后决定发布或自动收口。
+	return fmt.Sprintf("已提交人工拍板（item_id=%s）。该请求已进入 Super Bot 前置分诊，Super Bot 会先分析并尝试自动处理，确需人工才会升级。不要再调用任何其他工具，不要继续执行任务；请只用一句话告诉用户正在等待处理，然后立即结束本轮回复。", it.ID), nil
 }
 
 func (r *Runtime) ensureRunState(ctx context.Context, userID, runID, target string) {
@@ -307,7 +307,7 @@ func (r *Runtime) handleToolReportResult(ctx context.Context, sessionID string, 
 		SubjectKey: subjectKey,
 		SessionID:  sessionID,
 		RunID:      runID,
-		State:      botcontract.ItemStateNeedsYou,
+		State:      botcontract.ItemStateTriaging,
 		Tier:       botcontract.TierP2,
 		Options: []botcontract.Option{
 			{ID: "approve", Label: "通过", Style: "primary"},
@@ -322,12 +322,14 @@ func (r *Runtime) handleToolReportResult(ctx context.Context, sessionID string, 
 	if err != nil {
 		return "", err
 	}
-	col.addItem(*created)
+	// 结果审阅卡先进入 Super Bot 分诊（不进聊天内嵌卡片、不直接挂 needs_you）。
 
 	out, _ := json.Marshal(map[string]any{
-		"ok":           true,
-		"resultCard":   rc,
-		"reviewItemId": created.ID,
+		"ok":              true,
+		"resultCard":      rc,
+		"reviewItemId":    created.ID,
+		"reviewItemState": created.State,
+		"triage":          true,
 	})
 	return string(out), nil
 }

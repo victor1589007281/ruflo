@@ -39,21 +39,21 @@ import (
 
 // Worker 状态常量。
 const (
-	StateIdle             = "idle"
-	StateRunning          = "running"
-	StateQueued           = "queued"            // 已拿到消息, 在等槽
-	StateWaitingResource  = "waiting_resource"  // 在建 runtime / worktree
-	StateWaitingUser      = "waiting_user"      // turn 中途等用户补充 (steer 窗口)
-	StateStopped          = "stopped"
+	StateIdle            = "idle"
+	StateRunning         = "running"
+	StateQueued          = "queued"           // 已拿到消息, 在等槽
+	StateWaitingResource = "waiting_resource" // 在建 runtime / worktree
+	StateWaitingUser     = "waiting_user"     // turn 中途等用户补充 (steer 窗口)
+	StateStopped         = "stopped"
 )
 
 // DeliveryMode 投递模式 (SubmissionResult.Mode / route_decided 事件)。
 const (
-	ModeSteer      = "steer"       // 注入正在跑的 turn
-	ModeNextTurn   = "next_turn"   // 进持久 FIFO inbox
-	ModeNewTurn    = "new_turn"    // worker 空闲, 直接开 turn
-	ModeNewWorker  = "new_worker"  // 新起 worker
-	ModeQueued     = "queued"      // worker 存在, 但当前消息只能排队
+	ModeSteer     = "steer"      // 注入正在跑的 turn
+	ModeNextTurn  = "next_turn"  // 进持久 FIFO inbox
+	ModeNewTurn   = "new_turn"   // worker 空闲, 直接开 turn
+	ModeNewWorker = "new_worker" // 新起 worker
+	ModeQueued    = "queued"     // worker 存在, 但当前消息只能排队
 )
 
 // IncomingMessage 一条进入会话的消息。
@@ -74,6 +74,11 @@ type IncomingMessage struct {
 	RequireWorktree bool
 	// ModelAlias 新 worker 的模型覆盖 (可选)。
 	ModelAlias string
+	// Delivery 已命中已有 worker 时的投递偏好 (可选):
+	// "" = 默认 (在跑 steer, 空闲 new_turn); "queue" = 粘住该 worker 但排进 inbox
+	// 作为独立下一轮执行 (有独立的 turn_started / turn_ended / messageId, 不与在跑回合混流);
+	// "steer" = 在跑时优先 steer 注入。
+	Delivery string
 	// At 到达时刻 (空 = now)。
 	At time.Time
 }
@@ -106,36 +111,36 @@ type SessionEvent struct {
 
 // 事件 kind 常量。
 const (
-	EvWorkerSpawned   = "worker_spawned"
-	EvRouteDecided    = "route_decided"
-	EvInboxAppended   = "inbox_appended"
-	EvSteerInjected   = "steer_injected"
-	EvSteerConsumed   = "steer_consumed"
-	EvSteerReclaimed  = "steer_reclaimed"
-	EvTurnStarted     = "turn_started"
-	EvDelta           = "delta"
-	EvThinking        = "thinking"
-	EvToolStart       = "tool_start"
-	EvToolDone        = "tool_done"
-	EvTurnEnded       = "turn_ended"
-	EvWorkerStopped   = "worker_stopped"
-	EvIntegration     = "integration"
-	EvStreamReset     = "stream_reset"
-	EvError           = "error"
+	EvWorkerSpawned  = "worker_spawned"
+	EvRouteDecided   = "route_decided"
+	EvInboxAppended  = "inbox_appended"
+	EvSteerInjected  = "steer_injected"
+	EvSteerConsumed  = "steer_consumed"
+	EvSteerReclaimed = "steer_reclaimed"
+	EvTurnStarted    = "turn_started"
+	EvDelta          = "delta"
+	EvThinking       = "thinking"
+	EvToolStart      = "tool_start"
+	EvToolDone       = "tool_done"
+	EvTurnEnded      = "turn_ended"
+	EvWorkerStopped  = "worker_stopped"
+	EvIntegration    = "integration"
+	EvStreamReset    = "stream_reset"
+	EvError          = "error"
 )
 
 // LedgerEntry 一条消息在账本里的记录 (持久状态机)。
 type LedgerEntry struct {
-	MessageID  string     `json:"messageId"`
-	Text       string     `json:"text,omitempty"`
-	From       string     `json:"from,omitempty"`
-	WorkerID   string     `json:"workerId"`
-	State      string     `json:"state"` // pending | steered | inbox | delivered | running | done | failed | cancelled
-	Mode       string     `json:"mode,omitempty"`
-	EnqueuedAt time.Time  `json:"enqueuedAt"`
-	UpdatedAt  time.Time  `json:"updatedAt"`
-	ReplyTo    string     `json:"replyTo,omitempty"`
-	ThreadID   string     `json:"threadId,omitempty"`
+	MessageID  string    `json:"messageId"`
+	Text       string    `json:"text,omitempty"`
+	From       string    `json:"from,omitempty"`
+	WorkerID   string    `json:"workerId"`
+	State      string    `json:"state"` // pending | steered | inbox | delivered | running | done | failed | cancelled
+	Mode       string    `json:"mode,omitempty"`
+	EnqueuedAt time.Time `json:"enqueuedAt"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+	ReplyTo    string    `json:"replyTo,omitempty"`
+	ThreadID   string    `json:"threadId,omitempty"`
 }
 
 // 消息状态常量。
@@ -152,10 +157,10 @@ const (
 
 // WorktreeView worker 的 worktree 视图 (嵌入 WorkerInfo)。
 type WorktreeView struct {
-	Name     string `json:"name"`
-	Path     string `json:"path"`
-	Branch   string `json:"branch"`
-	State    string `json:"state"`
+	Name       string `json:"name"`
+	Path       string `json:"path"`
+	Branch     string `json:"branch"`
+	State      string `json:"state"`
 	Checkpoint string `json:"checkpoint,omitempty"`
 }
 

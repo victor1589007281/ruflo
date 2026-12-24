@@ -17,6 +17,7 @@ func (r *Runtime) Start(ctx context.Context) {
 			t := time.NewTicker(1 * time.Second)
 			defer t.Stop()
 			lastReconcile := time.Time{}
+			lastTriageSweep := time.Time{}
 
 			// 启动时先跑一次唤醒与对账。
 			r.sweepSnoozedOnce(r.bgCtx)
@@ -32,6 +33,10 @@ func (r *Runtime) Start(ctx context.Context) {
 					if time.Since(lastReconcile) >= 5*time.Second {
 						r.reconcileOrphansOnce(r.bgCtx)
 						lastReconcile = time.Now()
+					}
+					if time.Since(lastTriageSweep) >= 15*time.Second {
+						r.sweepTriagingOnce(r.bgCtx, triageStaleMaxAge)
+						lastTriageSweep = time.Now()
 					}
 				}
 			}

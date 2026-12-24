@@ -62,6 +62,8 @@ func (s *Server) dispatchActionKind(ctx context.Context, userID string, req botc
 		return s.actNudge(ctx, userID, req, fromChat)
 	case "set_focus":
 		return s.actSetFocus(ctx, userID, req)
+	case botcontract.ActionKindTriageItem:
+		return s.actTriageItem(ctx, userID, req)
 	default:
 		return botcontract.ActionResponse{OK: false, Message: "不支持的 action kind: " + req.Kind}
 	}
@@ -106,6 +108,9 @@ func computeActionHash(req botcontract.ActionRequest) string {
 	ids := itemIDsOf(req)
 	sort.Strings(ids)
 	parts := []string{req.Kind, strings.Join(ids, ","), req.OptionID, req.Text}
+	if req.Kind == botcontract.ActionKindTriageItem {
+		parts = append(parts, req.Mode)
+	}
 	if req.Dispatch != nil {
 		b, _ := json.Marshal(req.Dispatch)
 		parts = append(parts, string(b))

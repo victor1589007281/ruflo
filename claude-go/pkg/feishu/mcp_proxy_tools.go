@@ -55,7 +55,7 @@ func (t *mcpToolSearch) InputSchema() json.RawMessage {
 }
 
 // IsReadOnly 恒为 true —— 检索不产生任何副作用。
-func (t *mcpToolSearch) IsReadOnly(_ json.RawMessage) bool        { return true }
+func (t *mcpToolSearch) IsReadOnly(_ json.RawMessage) bool { return true }
 
 // IsConcurrencySafe 恒为 true —— 只读检索可并行。
 func (t *mcpToolSearch) IsConcurrencySafe(_ json.RawMessage) bool { return true }
@@ -112,6 +112,9 @@ func (t *mcpToolSearch) Call(_ context.Context, input json.RawMessage, _ *tool.T
 
 type mcpToolInvoke struct {
 	mgr *dynmcp.Manager
+	// allow 非 nil 时按本地直连工具全名 (mcp_<server>_<tool>) 收窄可代调范围，
+	// 防止显式保留 MCPToolInvoke 的会话借它绕过直连 MCP 白名单。
+	allow map[string]bool
 }
 
 // Name 返回工具名 MCPToolInvoke。
@@ -189,6 +192,9 @@ func (t *mcpToolInvoke) Call(ctx context.Context, input json.RawMessage, _ *tool
 	ref, ok := findMCPToolRef(t.mgr.GetConnections(), in.ToolName)
 	if !ok {
 		return &tool.ToolResult{Content: fmt.Sprintf("MCP tool %q not found or ambiguous. Use MCPToolSearch first.", in.ToolName), IsError: true}, nil
+	}
+	if t.allow != nil && !t.allow[ref.FullName] {
+		return &tool.ToolResult{Content: fmt.Sprintf("工具 %s 不在本会话允许的工具清单内，已被拒绝。请只使用当前可见的工具。", ref.FullName), IsError: true}, nil
 	}
 	result, err := ref.Conn.CallTool(ctx, ref.Info.Name, in.Arguments)
 	if err != nil {

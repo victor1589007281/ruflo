@@ -990,16 +990,30 @@ func (b *Bot) initMCPServers(config *BotConfig) {
 
 	// 从内联 MCPServers 加载
 	for name, entry := range config.MCPServers {
-		sc := mcp.ServerConfig{
-			Name: name, Transport: entry.Transport,
-			Command: entry.Command, Args: entry.Args,
-			URL: entry.URL, Env: entry.Env,
-		}
-		if sc.Transport == "" {
-			sc.Transport = "stdio"
-		}
+		sc := mcpServerConfigFromEntry(name, entry)
 		b.addMCPServerWithTimeout(ctx, sc)
 	}
+}
+
+// mcpServerConfigFromEntry 把配置文件的 MCPServerEntry 转成 mcp.ServerConfig。
+// URL 与 headers 的值在这里做 os.ExpandEnv（支持 ${CLAUDE_AGENT_WEBAPP_TOKEN} 这类
+// Secret 环境变量引用），集中一次展开，避免多层重复 ExpandEnv 破坏含 $ 的密钥值。
+func mcpServerConfigFromEntry(name string, entry MCPServerEntry) mcp.ServerConfig {
+	sc := mcp.ServerConfig{
+		Name: name, Transport: entry.Transport,
+		Command: entry.Command, Args: entry.Args,
+		URL: os.ExpandEnv(entry.URL), Env: entry.Env,
+	}
+	if len(entry.Headers) > 0 {
+		sc.Headers = make(map[string]string, len(entry.Headers))
+		for k, v := range entry.Headers {
+			sc.Headers[k] = os.ExpandEnv(v)
+		}
+	}
+	if sc.Transport == "" {
+		sc.Transport = "stdio"
+	}
+	return sc
 }
 
 // addMCPServerWithTimeout 在 30 秒超时内注册一个 MCP server; 失败只记日志,

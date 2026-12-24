@@ -2982,7 +2982,21 @@ func runLimitedCommandWithNetwork(ctx context.Context, cwd string, args []string
 			LogMaxBytes:     16 * 1024 * 1024,
 		},
 	}
-	result, err := sandbox.DefaultManager().Run(ctx, spec)
+	tvDriver := sandbox.CurrentConfig().TeamVerification.Driver
+	var result *sandbox.CommandResult
+	var err error
+	if sandbox.ServiceEnabled() || (tvDriver != "" && tvDriver != "legacy") {
+		// 灰度开启（统一服务总开关或 TeamVerification.Driver 显式指定新后端）：走统一 SandboxService。
+		// networkDisabled 已在上方映射进 spec.NetworkDisabled，trustDomain 固定 team-trusted。
+		var preferredDrivers []string
+		if tvDriver != "" && tvDriver != "legacy" {
+			preferredDrivers = []string{tvDriver}
+		}
+		result, err = sandbox.RunThroughService(ctx, spec, nil, preferredDrivers, sandbox.TrustDomainTeam)
+	} else {
+		// 开关全关：保持原 DefaultManager().Run 路径，参数一字不差。
+		result, err = sandbox.DefaultManager().Run(ctx, spec)
+	}
 	if result == nil {
 		if err != nil {
 			return []byte(fmt.Sprintf("[runLimitedCommand] sandbox 调度失败 (无 result): %v", err)), err

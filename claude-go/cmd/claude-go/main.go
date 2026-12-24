@@ -642,17 +642,19 @@ func sandboxCmd() *cobra.Command {
 		},
 	})
 
-	var cleanupLogs bool
+	var cleanupLogs, cleanupForce bool
 	cleanupCmd := &cobra.Command{
 		Use:   "cleanup",
-		Short: "清理 claude-go 标记的沙盒残留",
+		Short: "清理 claude-go 标记的沙盒残留（默认 dry-run，仅列出候选；--force 才实际删除）",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx, cancel := context.WithTimeout(cmd.Context(), 20*time.Second)
 			defer cancel()
 			out, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "label=claude-go.sandbox=true").Output()
 			if err == nil {
 				ids := strings.Fields(string(out))
-				if len(ids) > 0 {
+				if len(ids) > 0 && !cleanupForce {
+					fmt.Printf("[dry-run] 候选 docker 沙箱 %d 个（加 --force 实际删除）\n", len(ids))
+				} else if len(ids) > 0 {
 					rmArgs := append([]string{"rm", "-f"}, ids...)
 					if rmOut, rmErr := exec.CommandContext(ctx, "docker", rmArgs...).CombinedOutput(); rmErr != nil {
 						return fmt.Errorf("docker cleanup failed: %w\n%s", rmErr, string(rmOut))
@@ -662,7 +664,9 @@ func sandboxCmd() *cobra.Command {
 					fmt.Println("Removed docker sandboxes: 0")
 				}
 			}
-			if cleanupLogs {
+			if cleanupLogs && !cleanupForce {
+				fmt.Println("[dry-run] 未删除 .claude-go/sandboxes 日志目录（加 --force 生效）")
+			} else if cleanupLogs {
 				cwd, _ := os.Getwd()
 				root := basedir.ResolveDefault(stateDir, cwd)
 				logDir := filepath.Join(root, "sandboxes")
@@ -674,9 +678,11 @@ func sandboxCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cleanupCmd.Flags().BoolVar(&cleanupLogs, "logs", false, "同时删除 .claude-go/sandboxes 日志目录")
+	cleanupCmd.Flags().BoolVar(&cleanupLogs, "logs", false, "同时删除 .claude-go/sandboxes 日志目录（--force 时生效）")
+	cleanupCmd.Flags().BoolVar(&cleanupForce, "force", false, "实际执行删除（默认仅 dry-run）")
 	cmd.AddCommand(cleanupCmd)
 
+	addSandboxV2Subcommands(cmd, &stateDir)
 	return cmd
 }
 
@@ -2190,12 +2196,15 @@ JSON 配置文件示例:
 								return def
 							}
 							rt, err := botruntime.New(st, exec, botruntime.Config{
-								MaxConcurrentRuns: envInt("BOT_MAX_CONCURRENT_RUNS", 2),
-								MaxTurnSlots:      envInt("BOT_MAX_TURN_SLOTS", 2),
-								ModelAlias:        modelAlias,
-								Cwd:               workerCwd,
-								WorkerExecutor:    workerExec,
-								RcSlotWaitTimeout: envDur("BOT_RC_SLOT_WAIT_TIMEOUT", 30*time.Minute),
+								MaxConcurrentRuns:            envInt("BOT_MAX_CONCURRENT_RUNS", 2),
+								MaxTurnSlots:                 envInt("BOT_MAX_TURN_SLOTS", 2),
+								ModelAlias:                   modelAlias,
+								Cwd:                          workerCwd,
+								WorkerExecutor:               workerExec,
+								PermissionMode:               os.Getenv("BOT_PERMISSION_MODE"),
+								ColleagueExecutionTrack:      os.Getenv("BOT_COLLEAGUE_EXECUTION_TRACK"),
+								BunnyMaxConcurrentPerSession: envInt("BOT_BUNNY_MAX_INFLIGHT_PER_SESSION", 6),
+								RcSlotWaitTimeout:            envDur("BOT_RC_SLOT_WAIT_TIMEOUT", 30*time.Minute),
 								// 默认 0 = 不限制同事 RC 回合时长；需要兜底时配置如 BOT_RC_TURN_TIMEOUT=2h
 								RcTurnTimeout: envDur("BOT_RC_TURN_TIMEOUT", 0),
 							})
@@ -4246,6 +4255,7 @@ func applyRuntimeSandboxConfig(jsonCfg *feishu.JSONConfig, cwd string) {
 	}
 	cfg.StateDir = basedir.ResolveDefault(stateDirInput, cwd)
 	sandbox.Configure(cfg)
+	maybeInitDefaultSandboxService()
 }
 
 // cliSkillCreator 为 headless run 团队路径构造技能自创建器 (design/03 §1.2 开环2)。

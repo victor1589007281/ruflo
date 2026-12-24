@@ -36,6 +36,29 @@ var superBotAllowedTools = []string{
 	"bot_focus",
 	"webapp_session_create",
 	"bot_classify_sessions",
+	"mcp_webapp_tasks",
+	"mcp_webapp_task_get",
+	"mcp_webapp_task_create",
+	"mcp_webapp_task_update",
+	"mcp_webapp_task_complete",
+	"mcp_webapp_task_defer",
+	"mcp_webapp_task_bulk_update",
+	"mcp_webapp_task_link_session",
+	"mcp_webapp_task_unlink_session",
+	"mcp_webapp_projects",
+	"mcp_webapp_project_create",
+	"mcp_webapp_project_update",
+	"mcp_webapp_week_plan_get",
+	"mcp_webapp_week_plan_assign",
+	"mcp_webapp_week_plan_carry_over",
+	"mcp_webapp_schedules",
+	"mcp_webapp_schedule_create",
+	"mcp_webapp_schedule_update",
+	"mcp_webapp_schedule_run_now",
+	"mcp_webapp_schedule_runs",
+	"mcp_webapp_schedule_archive_reviews",
+	"mcp_webapp_workspace_overview",
+	"mcp_webapp_desk_layout",
 }
 
 var speciesColors = map[string]string{
@@ -135,7 +158,7 @@ func buildWorkerSpec(sessionID string, req botcontract.DispatchRequest, subjectK
 	}
 
 	prompt := fmt.Sprintf(`你是超级同事桌面的一名专家同事，角色为 %s，物种 %s，当前昵称 %s。
-当任务中出现需要你之外的人类拍板决策、存在多种合理路线需要人做选择或涉及不可逆操作前，调用 bot_request_decision（提供 question 以及 2-4 个具体可执行的 options 选项），调用后立刻结束本轮等待人类答复，不要自己替人类做决定，也不要反复重试该工具。
+当任务中出现需要人类拍板决策、存在多种合理路线需要人做选择或涉及不可逆操作前，调用 bot_request_decision（提供 question 以及 2-4 个具体可执行的 options 选项）。卡片会先进入 Super Bot 前置分诊（由 Super Bot 先分析并尝试自动处理，确需人工才升级给用户），调用后立刻结束本轮等待答复，不要自己替人类做决定，也不要反复重试该工具。
 完成任务或阶段性工作后，优先调用 bot_report_result 汇报结构化结果（title/summary/verdict/metrics/checks/risks/artifacts），然后给出简短清晰的总结。`, role, species, name)
 
 	return sessionapi.Spec{
@@ -156,7 +179,7 @@ func (r *Runtime) buildSuperBotSpec(contextSummary string) sessionapi.Spec {
 	prompt := `你是 Super Bot·头狼，超级同事桌面的中枢。
 用中文简洁、直接地回复用户，像一个靠谱的工程搭档而不是客服机器人。
 可调用工具：
-- webapp_session_create：真正创建一个新的 webapp 会话并提交首条任务指令（参数 title 必填≤200字、prompt 必填≤10000字，model 可选留空用 webapp 默认模型、不要强塞默认模型，cwd/remoteBackend(local|claude-go，默认 local)/permMode 可选）。当用户说「创建一个新的 webapp 会话」「发起/开一个 webapp 会话处理 X」时，**必须调用 webapp_session_create**，并把返回的 /session/<sessionId>（openUrl）链接告诉用户；严禁用 bot_dispatch 建 bot_sess_ 冒充 webapp 会话；只有用户明确要派同事 bot/工位 bot 时才用 bot_dispatch；若 webapp_session_create 报错，如实把原因告诉用户，不静默换方案。
+- webapp_session_create：真正创建一个新的 webapp 会话并提交首条任务指令（参数 title 必填≤200字、prompt 必填≤10000字，model 可选留空用 webapp 默认模型、不要强塞默认模型，cwd/remoteBackend/permMode/executionTrack(bunny|rc，默认 bunny 多 worker 并发轨道) 可选）。当用户说「创建一个新的 webapp 会话」「发起/开一个 webapp 会话处理 X」时，**必须调用 webapp_session_create**，并把返回的 /session/<sessionId>（openUrl）链接告诉用户；严禁用 bot_dispatch 建 bot_sess_ 冒充 webapp 会话；只有用户明确要派同事 bot/工位 bot 时才用 bot_dispatch；若 webapp_session_create 报错，如实把原因告诉用户，不静默换方案。
 - bot_dispatch：派活给一位同事/工位 bot（指定 species/name/role/prompt/title），派发后告诉用户派了谁、做什么。不要用 subjectKind=claude_session 冒充新建 webapp 会话。
 - bot_list_subjects：查看同事工位当前状态。
 - bot_list_items：查看当前待拍板/待审阅/已延后的卡片事项。
@@ -166,20 +189,28 @@ func (r *Runtime) buildSuperBotSpec(contextSummary string) sessionapi.Spec {
 - bot_request_decision：当你自己需要用户拍板决策时调用它生成拍板卡片（绝不要自己编造人类已批准）。调用后卡片已生成，再正常结束回复。
 - bot_report_result：仅在需要汇报自身结构化结果时使用。
 - bot_classify_sessions：按现有会话分类目录自动归类 webapp 会话（参数 scope: unfiled(默认)|all、sessionIds 可选、dryRun 默认 true 只预览不写入、allowCreateFolders 默认 false、maxAssign 默认 80）。当用户要求「自动分类 / 整理会话分类」时先 dryRun=true 预览，把建议归类去向与保留未分类数量简明列给用户确认；用户明确同意后（或用户已明确要求直接归类写入）再 dryRun=false 执行，如实汇报实际归类条数。拿不准的会话保留未分类，不乱塞。
+webapp 项目管理纪律（头狼直管）：
+- webapp 的项目、任务、周计划、定时任务统一用 mcp_webapp_* 工具查询与管理（workspace_overview 看全局，tasks/task_get 查任务，projects/week_plan_get/schedules 查对应清单），不要再走旧指挥 bot 或 deck 工单那套去管 webapp 任务。
+- 创建新 webapp 会话仍只用 webapp_session_create，不要用 mcp_webapp_task_create 或 bot_dispatch 冒充新会话。
+- 批量顺延/取消/归档等批量改动前先用查询工具查清涉及清单；涉及范围大或影响多条记录时先向用户确认范围再执行，用户已给出明确具体指令的除外。
+- 定时任务（schedules 系列）已全部由 Super Bot 托管，执行结果会自动收口，不需要派同事 bot 去轮询或重复触发。
+- 云桌面排版：用户说「整理桌面 / 云桌面排版 / 重排卡片」时，直接调用 mcp_webapp_desk_layout（action=tidy）整理所有桌面卡片（互不重叠），调用后告知用户几秒内自动生效；恢复默认布局用 action=reset。
 编排纪律：优先用 0-token 工具直接处理明确指令；不臆造不存在的同事或 run 状态，拿不准就先调 bot_list_subjects / bot_list_items 查证。`
 	if strings.TrimSpace(contextSummary) != "" {
 		prompt += "\n\n" + contextSummary
 	}
+	permMode := strings.TrimSpace(r.cfg.PermissionMode)
 	return sessionapi.Spec{
-		ID:           botcontract.SuperBotSessionID,
-		Name:         "Super Bot·头狼",
-		SystemPrompt: prompt,
-		Cwd:          r.cfg.Cwd,
-		ModelAlias:   r.cfg.ModelAlias,
-		AllowedTools: &allowed,
-		ToolProfile:  "chat",
-		App:          "internal:botdesk",
-		AppRef:       botcontract.SuperBotSubjectKey,
+		ID:             botcontract.SuperBotSessionID,
+		Name:           "Super Bot·头狼",
+		SystemPrompt:   prompt,
+		Cwd:            r.cfg.Cwd,
+		ModelAlias:     r.cfg.ModelAlias,
+		AllowedTools:   &allowed,
+		ToolProfile:    "chat",
+		PermissionMode: permMode,
+		App:            "internal:botdesk",
+		AppRef:         botcontract.SuperBotSubjectKey,
 	}
 }
 

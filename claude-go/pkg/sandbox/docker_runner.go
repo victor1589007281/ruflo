@@ -111,7 +111,11 @@ func (r *DockerRunner) Run(ctx context.Context, spec CommandSpec) (*CommandResul
 		result.Err = err
 		return result, err
 	}
+	runStageStart := time.Now()
 	if err := cmd.Start(); err != nil {
+		RecordSandboxMetric("sandbox_docker_stage_ms", float64(time.Since(runStageStart).Microseconds())/1000.0, map[string]string{
+			"runtime": "docker", "stage": "run",
+		})
 		output := limiter.Result()
 		applyOutput(result, output)
 		result.Duration = time.Since(start)
@@ -144,12 +148,43 @@ func (r *DockerRunner) Run(ctx context.Context, spec CommandSpec) (*CommandResul
 	<-copyDone
 	<-copyDone
 
+	// stage=run 口径：docker run 命令从 Start 到容器退出且输出排空（含冷拉镜像时间），
+	// 不含下方 inspect 与 rm 两次 CLI 往返，便于与 stage=inspect/stage=rm 对照。
+	runStageMs := float64(time.Since(runStageStart).Microseconds()) / 1000.0
+	RecordSandboxMetric("sandbox_docker_stage_ms", runStageMs, map[string]string{
+		"runtime": "docker", "stage": "run",
+	})
+
+	inspectStart := time.Now()
 	oomKilled, inspectedExit := dockerInspectState(name)
+	RecordSandboxMetric("sandbox_docker_stage_ms", float64(time.Since(inspectStart).Microseconds())/1000.0, map[string]string{
+		"runtime": "docker", "stage": "inspect",
+	})
 	if !spec.KeepSandboxOnFailure || waitErr == nil {
-		_ = exec.Command("docker", "rm", "-f", name).Run()
+		rmStart := time.Now()
+		rmErr := exec.Command("docker", "rm", "-f", name).Run()
+		RecordSandboxMetric("sandbox_docker_stage_ms", float64(time.Since(rmStart).Microseconds())/1000.0, map[string]string{
+			"runtime": "docker", "stage": "rm",
+		})
+		if rmErr != nil {
+			RecordSandboxMetric("sandbox_cleanup_failed_count", 1, map[string]string{
+				"runtime": "docker", "driver": "legacy:docker", "outcome": "error", "reason": "docker_rm",
+			})
+		}
 	}
 
 	output := limiter.Result()
+	// 不额外起 docker image inspect 进程（避免增加每次运行固定开销）：docker CLI 冷拉镜像时会打印
+	// "Unable to find image ... locally"，据此如实标注本地是否原本已有镜像（basis=run-output）。
+	imgPresent := 1.0
+	cold := "false"
+	if strings.Contains(output.Combined, "Unable to find image") {
+		imgPresent = 0
+		cold = "true"
+	}
+	RecordSandboxMetric("sandbox_docker_image_present", imgPresent, map[string]string{
+		"runtime": "docker", "basis": "run-output", "cold": cold,
+	})
 	applyOutput(result, output)
 	result.Duration = time.Since(start)
 	result.ExitCode = exitCode(waitErr)
