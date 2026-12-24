@@ -148,6 +148,62 @@ func (r *Runtime) ListRoles(ctx context.Context, userID string) ([]botcontract.R
 	return out, nil
 }
 
+// UpdateRoleConfig 更新 bot_role_meta（不触发任何模型回合），返回更新后的 RoleDTO。
+func (r *Runtime) UpdateRoleConfig(ctx context.Context, userID, subjectKey string, patch botcontract.RoleConfigPatch) (*botcontract.RoleDTO, error) {
+	subjectKey = strings.TrimSpace(subjectKey)
+	if subjectKey == "" {
+		return nil, fmt.Errorf("subjectKey 不能为空")
+	}
+	uid := r.resolveScheduleUserID(ctx, userID, subjectKey)
+	m := roleMetaRow{UserID: uid, SubjectKey: subjectKey, LegacySessionIDs: []string{}, LegacySubjectKeys: []string{}}
+	if cur, err := r.loadRoleMeta(ctx, uid, subjectKey); err == nil && cur != nil {
+		m = *cur
+	}
+	m.UserID = uid
+	m.SubjectKey = subjectKey
+	if patch.PermMode != nil {
+		pm := strings.TrimSpace(*patch.PermMode)
+		switch pm {
+		case "", "default", "dontAsk", "bypass", "acceptEdits", "plan":
+			m.PermMode = pm
+		default:
+			return nil, fmt.Errorf("非法 permMode %q（仅支持 default/dontAsk/bypass/acceptEdits/plan 或空串）", pm)
+		}
+	}
+	if patch.MaxTurns != nil {
+		if *patch.MaxTurns < 0 {
+			return nil, fmt.Errorf("maxTurns 必须 >= 0")
+		}
+		m.MaxTurns = *patch.MaxTurns
+	}
+	if patch.MaxTokens != nil {
+		if *patch.MaxTokens < 0 {
+			return nil, fmt.Errorf("maxTokens 必须 >= 0")
+		}
+		m.MaxTokens = *patch.MaxTokens
+	}
+	if patch.TimeoutSec != nil {
+		if *patch.TimeoutSec <= 0 || *patch.TimeoutSec > 86400 {
+			return nil, fmt.Errorf("timeoutSec 必须在 1..86400 之间")
+		}
+		m.TimeoutSec = *patch.TimeoutSec
+	}
+	if patch.ModelAlias != nil {
+		m.ModelAlias = strings.TrimSpace(*patch.ModelAlias)
+	}
+	m.UpdatedAt = nowStr()
+	if err := r.upsertRoleMeta(ctx, m); err != nil {
+		return nil, err
+	}
+
+	if sub, ok, err := r.findSubject(ctx, uid, subjectKey); err == nil && ok {
+		dto := roleDTOFrom(sub, &m)
+		return &dto, nil
+	}
+	dto := roleDTOFrom(botcontract.Subject{Key: subjectKey, Kind: botcontract.KindBot, Name: subjectKey, SessionID: m.SessionID}, &m)
+	return &dto, nil
+}
+
 func roleDTOFrom(sub botcontract.Subject, m *roleMetaRow) botcontract.RoleDTO {
 	execType := normalizeExecutorTypeForRole(m)
 	timeoutSec := 1800

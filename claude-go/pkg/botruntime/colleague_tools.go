@@ -118,13 +118,18 @@ func (r *Runtime) askColleague(ctx context.Context, userID, subjectKey, message 
 	waitCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
+	subjectKind, boundSessionID, roleName, roleDesc := scheduledDispatchSubjectMeta(r, ctx, userID, subjectKey, ScheduledTaskInput{}, "")
 	run, _, err := r.Dispatch(waitCtx, userID, botcontract.DispatchRequest{
-		SubjectKey: subjectKey,
-		Title:      truncateRunes(message, 20),
-		Prompt:     message,
-		MaxTurns:   maxTurns,
-		MaxTokens:  maxTokens,
-		TimeoutSec: timeoutSec,
+		SubjectKey:  subjectKey,
+		SubjectKind: subjectKind,
+		SessionID:   boundSessionID,
+		Name:        roleName,
+		Role:        roleDesc,
+		Title:       truncateRunes(message, 20),
+		Prompt:      message,
+		MaxTurns:    maxTurns,
+		MaxTokens:   maxTokens,
+		TimeoutSec:  timeoutSec,
 	})
 	if err != nil || run == nil {
 		msg := "dispatch failed"

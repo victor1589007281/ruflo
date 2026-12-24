@@ -152,6 +152,7 @@ type SessionConfig struct {
 	AgentInterop     bool   `json:"agentInterop"`
 	MaxTurns         int    `json:"maxTurns,omitempty"`  // 单轮最大模型轮数，<=0 不限
 	MaxTokens        int    `json:"maxTokens,omitempty"` // run 级累计 token 预算，<=0 不限（兼容 maxRunTokens 输入别名）
+	AutoPlan         *bool  `json:"autoPlan,omitempty"`  // 显式 false 时禁止复杂度自判断自动进入只读规划；nil 保持上游默认
 }
 
 // UnmarshalJSON 兼容 maxRunTokens / snake_case 预算别名输入，保持零值语义向后兼容。
@@ -162,9 +163,9 @@ func (c *SessionConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	var aux struct {
-		MaxTurnsSnake    *int `json:"max_turns"`
-		MaxTokensSnake   *int `json:"max_tokens"`
-		MaxRunTokens     *int `json:"maxRunTokens"`
+		MaxTurnsSnake     *int `json:"max_turns"`
+		MaxTokensSnake    *int `json:"max_tokens"`
+		MaxRunTokens      *int `json:"maxRunTokens"`
 		MaxRunTokensSnake *int `json:"max_run_tokens"`
 	}
 	if err := json.Unmarshal(data, &aux); err == nil {
@@ -363,6 +364,7 @@ type ConfigPatch struct {
 	ClearAllowRules  bool    `json:"clearAllowRules,omitempty"`
 	MaxTurns         *int    `json:"maxTurns,omitempty"`  // <=0 表示清除上限恢复不限
 	MaxTokens        *int    `json:"maxTokens,omitempty"` // run 级累计 token 预算；<=0 恢复不限（兼容 maxRunTokens 输入别名）
+	AutoPlan         *bool   `json:"autoPlan,omitempty"`  // 显式 false 禁止自动进入只读规划，true 恢复
 }
 
 // UnmarshalJSON 兼容 maxRunTokens / snake_case 预算别名输入，显式 0 同样生效（用于清除上限）。
@@ -403,10 +405,12 @@ type ConfigResult struct {
 }
 
 type TurnRunResult struct {
-	Reply    string `json:"reply"`
-	NumTurns int    `json:"numTurns"`
-	Status   string `json:"status"` // completed|failed|cancelled|interrupted
-	ErrText  string `json:"error,omitempty"`
+	Reply        string `json:"reply"`
+	NumTurns     int    `json:"numTurns"`
+	Status       string `json:"status"` // completed|failed|cancelled|interrupted
+	ErrText      string `json:"error,omitempty"`
+	InputTokens  int    `json:"inputTokens,omitempty"`
+	OutputTokens int    `json:"outputTokens,omitempty"`
 }
 
 // 内部桥 DTO（独立 loopback listener 上使用）。

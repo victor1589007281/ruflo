@@ -180,6 +180,9 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 		ov.PermModeOverride = &pm
 	}
 	runCtx = engine.WithRunOverrides(runCtx, ov)
+	if cfg.AutoPlan != nil && !*cfg.AutoPlan {
+		runCtx = engine.WithAutoPlanDisabled(runCtx)
+	}
 
 	// run 级累计 token 预算：在底层引擎上挂一个独立的 RunBudgetGate（本轮结束后还原），
 	// 引擎在轮次边界耗尽时以 budget_exhausted 终态停止，绝不伪造 completed。
@@ -247,8 +250,15 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 		}
 	}
 
-	reply, _, err := r.streamer.ReserveAndRunStream(runCtx, r.deps.SessionID, blocks, promptText, emitFn)
+	reply, runID, err := r.streamer.ReserveAndRunStream(runCtx, r.deps.SessionID, blocks, promptText, emitFn)
 	numTurns := nativeNumTurns(r.streamer, r.deps.SessionID)
+	// 用本轮 runID（= 轨迹桶 TraceID）从轨迹底座累加真实 token 用量；采不到时保持 0（omitempty 不下发假非零值）。
+	var usageIn, usageOut int
+	if runID != "" && r.deps.Host != nil {
+		if u, terr := r.deps.Host.Tokens(runID); terr == nil && u != nil {
+			usageIn, usageOut = u.In, u.Out
+		}
+	}
 
 	if errors.Is(err, feishu.ErrSessionBusy) {
 		return TurnRunResult{}, feishu.ErrSessionBusy
@@ -259,10 +269,12 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 			errText = "turn deadline exceeded"
 		}
 		return TurnRunResult{
-			Reply:    reply,
-			NumTurns: numTurns,
-			Status:   "cancelled",
-			ErrText:  errText,
+			Reply:        reply,
+			NumTurns:     numTurns,
+			Status:       "cancelled",
+			ErrText:      errText,
+			InputTokens:  usageIn,
+			OutputTokens: usageOut,
 		}, nil
 	}
 	budgetExceeded := budgetProbe != nil && budgetProbe.Exhausted()
@@ -279,10 +291,12 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 			spent = budgetProbe.Spent()
 		}
 		return TurnRunResult{
-			Reply:    reply,
-			NumTurns: numTurns,
-			Status:   "failed",
-			ErrText:  fmt.Sprintf("max_tokens_exhausted: run token budget exceeded (limit=%d, spent=%d)", limit, spent),
+			Reply:        reply,
+			NumTurns:     numTurns,
+			Status:       "failed",
+			ErrText:      fmt.Sprintf("max_tokens_exhausted: run token budget exceeded (limit=%d, spent=%d)", limit, spent),
+			InputTokens:  usageIn,
+			OutputTokens: usageOut,
 		}, nil
 	}
 	if err != nil {
@@ -291,10 +305,12 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 			errText = fmt.Sprintf("max_turns_exhausted: reached maxTurns=%d (%s)", cfg.MaxTurns, errText)
 		}
 		return TurnRunResult{
-			Reply:    reply,
-			NumTurns: numTurns,
-			Status:   "failed",
-			ErrText:  errText,
+			Reply:        reply,
+			NumTurns:     numTurns,
+			Status:       "failed",
+			ErrText:      errText,
+			InputTokens:  usageIn,
+			OutputTokens: usageOut,
 		}, nil
 	}
 	// 对齐 webapp remoteControl 伪 result 过滤纪律：completed 回合 result 文本必须非空。
@@ -302,9 +318,11 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 		reply = "(无回复内容)"
 	}
 	return TurnRunResult{
-		Reply:    reply,
-		NumTurns: numTurns,
-		Status:   "completed",
+		Reply:        reply,
+		NumTurns:     numTurns,
+		Status:       "completed",
+		InputTokens:  usageIn,
+		OutputTokens: usageOut,
 	}, nil
 }
 
@@ -357,6 +375,18 @@ func (r *NativeRunner) SetPermissionMode(mode string) error {
 	defer r.mu.Unlock()
 	r.cfg.PermMode = mode
 	return nil
+}
+
+// SetAutoPlan 热更新执行器的自动规划开关（nil = 跟随默认，false = 禁止自动进入只读规划）。
+func (r *NativeRunner) SetAutoPlan(autoPlan *bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if autoPlan == nil {
+		r.cfg.AutoPlan = nil
+		return
+	}
+	v := *autoPlan
+	r.cfg.AutoPlan = &v
 }
 
 // SetBudgetLimits 热更新执行器的 maxTurns / maxTokens 上限（<=0 表示不限）。

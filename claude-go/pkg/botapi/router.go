@@ -25,6 +25,7 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("GET /api/bot/chat/turns/{turnId}", s.handleChatTurn)
 	mux.HandleFunc("GET /api/bot/runs/{runId}/report", s.handleRunReport)
 	mux.HandleFunc("GET /api/bot/roles", s.handleListRoles)
+	mux.HandleFunc("PATCH /api/bot/roles/{subjectKey}", s.handlePatchRoleConfig)
 	mux.HandleFunc("POST /api/bot/roles/migration-preview", s.handleRoleMigrationPreview)
 	mux.HandleFunc("POST /api/bot/roles/migrate", s.handleRoleMigrate)
 

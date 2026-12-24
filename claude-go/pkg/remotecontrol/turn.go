@@ -1164,6 +1164,10 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 		}
 		doneFields["error"] = errText
 	}
+	if res.InputTokens > 0 || res.OutputTokens > 0 {
+		doneFields["inputTokens"] = res.InputTokens
+		doneFields["outputTokens"] = res.OutputTokens
+	}
 	t.publish(MsgTurnDone, doneFields)
 
 	if needInterrupted {

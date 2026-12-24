@@ -12,6 +12,7 @@ package engine
 import (
 	"context"
 
+	"github.com/anthropic/claude-go/pkg/engine/internal_hook"
 	"github.com/anthropic/claude-go/pkg/tool"
 	"github.com/anthropic/claude-go/pkg/types"
 )
@@ -92,6 +93,17 @@ func (o RunOverrides) IsZero() bool {
 
 // runOverridesKey 是未导出的 ctx 键类型：只有本包能写，别的包无法伪造。
 type runOverridesKey struct{}
+
+// WithAutoPlanDisabled 在本 run 的 ctx 上标记禁用 AutoModeHook 自动进入只读规划。
+// 供无法直接 import pkg/engine/internal_hook 的外层包（如 pkg/remotecontrol）调用。
+func WithAutoPlanDisabled(ctx context.Context) context.Context {
+	return internal_hook.WithAutoPlanDisabled(ctx)
+}
+
+// AutoPlanDisabledFromContext 报告该 ctx 是否被 WithAutoPlanDisabled 标记为禁用自动规划。
+func AutoPlanDisabledFromContext(ctx context.Context) bool {
+	return internal_hook.AutoPlanDisabled(ctx)
+}
 
 // WithRunOverrides 把本轮覆盖写进 ctx。零值等价于不设置。
 func WithRunOverrides(ctx context.Context, o RunOverrides) context.Context {

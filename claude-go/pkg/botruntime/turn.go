@@ -63,6 +63,17 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 	}
 
 	subjectKey := strings.TrimSpace(req.SubjectKey)
+	// 未显式给 Name/Role 的复用派发（如 bot_ask_colleague 只传 subjectKey）：沿用已有角色名，
+	// 绝不用 buildRoleWorkerSpec 的 species-后缀默认名覆盖卡片昵称和会话 title。
+	if strings.TrimSpace(req.Name) == "" && existingSub != nil && strings.TrimSpace(existingSub.Name) != "" {
+		req.Name = strings.TrimSpace(existingSub.Name)
+	}
+	if strings.TrimSpace(req.Role) == "" && existingSub != nil {
+		if r0 := strings.TrimSpace(existingSub.Role); r0 != "" && r0 != "webapp 会话" {
+			role = r0
+		}
+	}
+	req.Role = role
 	if subjectKey == "" && existingSub != nil {
 		subjectKey = existingSub.Key
 	}

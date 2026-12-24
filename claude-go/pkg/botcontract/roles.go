@@ -1,6 +1,15 @@
 package botcontract
 
 // RoleDTO 是 GET /api/bot/roles 返回的角色条目（严格 camelCase）。
+// RoleConfigPatch 角色持久执行配置的局部更新（只改非 nil 字段；PermMode 传空串恢复默认）。
+type RoleConfigPatch struct {
+	PermMode   *string `json:"permMode"`
+	MaxTurns   *int    `json:"maxTurns"`
+	MaxTokens  *int    `json:"maxTokens"`
+	TimeoutSec *int    `json:"timeoutSec"`
+	ModelAlias *string `json:"modelAlias"`
+}
+
 type RoleDTO struct {
 	SubjectKey        string   `json:"subjectKey"`
 	Name              string   `json:"name"`

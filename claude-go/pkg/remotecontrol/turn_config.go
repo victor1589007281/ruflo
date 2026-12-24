@@ -118,6 +118,14 @@ func turnApplyPatch(base SessionConfig, patch ConfigPatch) (SessionConfig, bool)
 			changed = true
 		}
 	}
+	if patch.AutoPlan != nil {
+		v := *patch.AutoPlan
+		if out.AutoPlan == nil || *out.AutoPlan != v {
+			cp := v
+			out.AutoPlan = &cp
+			changed = true
+		}
+	}
 	if patch.ClearAllowRules {
 		changed = true
 	}
@@ -280,6 +288,9 @@ func (t *TurnController) applyRuntimeConfig(ctx context.Context, cfg SessionConf
 		_ = r.SetPermissionMode(cfg.PermMode)
 		if b, ok := r.(interface{ SetBudgetLimits(int, int) }); ok {
 			b.SetBudgetLimits(cfg.MaxTurns, cfg.MaxTokens)
+		}
+		if a, ok := r.(interface{ SetAutoPlan(*bool) }); ok {
+			a.SetAutoPlan(cfg.AutoPlan)
 		}
 	}
 	t.syncAllowRules()

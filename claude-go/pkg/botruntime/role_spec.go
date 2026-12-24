@@ -30,7 +30,10 @@ func roleMetaFreshPolicy(m *roleMetaRow, isOneShot bool) bool {
 	return m != nil && strings.TrimSpace(m.SessionPolicy) == "fresh_session"
 }
 
-// resolveRolePermMode 无人值守固定角色默认 dontAsk，避免没有交互审批桥时卡在权限确认。
+// resolveRolePermMode 解析角色权限档：显式 reqPerm > 角色配置 cfgPerm > bypass。
+// 注意默认不能是 dontAsk：dontAsk 会直接自动拒绝 Bash/Edit 等需审批工具，且该值一旦持久化到
+// bot_role_meta 与 webapp sessions.perm_mode 就会自锁，导致定时/同事角色连只读 shell 命令都跑不了。
+// bypass 与 claude-go pod 默认 permissionMode=bypass 及 webapp BOT_RC 默认一致，且同样永不卡在交互审批。
 func resolveRolePermMode(reqPerm string, webappClaude bool, cfgPerm string) string {
 	if p := strings.TrimSpace(reqPerm); p != "" {
 		return p
@@ -39,7 +42,7 @@ func resolveRolePermMode(reqPerm string, webappClaude bool, cfgPerm string) stri
 		return p
 	}
 	_ = webappClaude
-	return "dontAsk"
+	return "bypass"
 }
 
 func mergeRoleAllowedTools(in []string) *[]string {

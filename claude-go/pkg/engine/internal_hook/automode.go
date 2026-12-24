@@ -39,6 +39,30 @@ import (
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
+// autoPlanDisabledKey 是 ctx 级“本回合禁止自动进入规划模式”标记（定义在 internal_hook 内，
+// 由 engine.WithAutoPlanDisabled 公开包装导出，避免 internal_hook 反向 import engine 造成环）。
+type autoPlanDisabledKey struct{}
+
+// WithAutoPlanDisabled 返回一个跳过 AutoModeHook 自动规划的 ctx。
+// 只拦截“复杂度自判断自动置 plan flag”的路径，模型显式调用 EnterPlanMode 不受影响。
+func WithAutoPlanDisabled(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithValue(ctx, autoPlanDisabledKey{}, true)
+}
+
+// AutoPlanDisabled 返回该 ctx 是否标记了禁用自动规划（供外层包校验/透传检查）。
+func AutoPlanDisabled(ctx context.Context) bool { return autoPlanDisabledFromContext(ctx) }
+
+func autoPlanDisabledFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(autoPlanDisabledKey{}).(bool)
+	return v
+}
+
 // AutoModeHintFormat 注入给模型的规划引导。%s1=判定原因, %s2=计划文件提示(可为空), %s3=advisor 建议小节(可为空)。
 // 注意措辞: 规划期**不是**绝对只读 —— 计划文件目录 (PlanFileDir) 内允许 Write/Edit,
 // 模型可在此起草/更新计划草稿 (对齐 Claude 客户端 plans 目录语义)。
@@ -122,6 +146,17 @@ func (h *AutoModeHook) Execute(ctx *HookContext) (*HookResult, error) {
 
 	lastUserText := lastNonMetaUserText(ctx.Messages)
 	if lastUserText == "" || lastUserText == "." { // "." = 空 user 输入占位符
+		return nil, nil
+	}
+
+	// 本 run 显式禁用自动规划（如无人值守角色执行回合）：直接按普通任务执行，绝不自动锁只读。
+	if autoPlanDisabledFromContext(ctx.Ctx) {
+		if h.autoPlanActive {
+			h.autoPlanActive = false
+			if h.SetPlanMode != nil {
+				h.SetPlanMode(false)
+			}
+		}
 		return nil, nil
 	}
 

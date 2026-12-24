@@ -88,7 +88,7 @@ func httpRawMessageNonNull(raw json.RawMessage) json.RawMessage {
 func httpPatchEmpty(p ConfigPatch) bool {
 	return p.Model == nil && p.PermMode == nil && p.RunnerMode == nil && p.Executor == nil &&
 		p.SubagentApproval == nil && p.AgentInterop == nil && p.Cwd == nil && !p.ClearAllowRules &&
-		p.MaxTurns == nil && p.MaxTokens == nil
+		p.MaxTurns == nil && p.MaxTokens == nil && p.AutoPlan == nil
 }
 
 // HandleRC 实现 sessionapi.RCHost。

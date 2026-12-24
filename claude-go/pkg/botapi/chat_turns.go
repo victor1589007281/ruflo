@@ -3,6 +3,7 @@ package botapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -407,6 +408,33 @@ func (s *Server) handleListRoles(w http.ResponseWriter, r *http.Request) {
 		roles = []botcontract.RoleDTO{}
 	}
 	writeJSONStatus(w, http.StatusOK, map[string]any{"ok": true, "roles": roles})
+}
+
+func (s *Server) handlePatchRoleConfig(w http.ResponseWriter, r *http.Request) {
+	uid := userIDFromCtx(r.Context())
+	subjectKey := strings.TrimSpace(r.PathValue("subjectKey"))
+	if subjectKey == "" {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "subjectKey 不能为空"})
+		return
+	}
+	updater, ok := s.rt.(interface {
+		UpdateRoleConfig(context.Context, string, string, botcontract.RoleConfigPatch) (*botcontract.RoleDTO, error)
+	})
+	if !ok || s.rt == nil {
+		writeJSONStatus(w, http.StatusOK, map[string]any{"ok": false, "error": "当前运行时不支持更新角色配置"})
+		return
+	}
+	var patch botcontract.RoleConfigPatch
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效 JSON body"})
+		return
+	}
+	dto, err := updater.UpdateRoleConfig(r.Context(), uid, subjectKey, patch)
+	if err != nil {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSONStatus(w, http.StatusOK, map[string]any{"ok": true, "role": dto})
 }
 
 func (s *Server) handleRoleMigrationPreview(w http.ResponseWriter, r *http.Request) {
