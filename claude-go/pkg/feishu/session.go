@@ -480,9 +480,13 @@ func (sm *SessionManager) clientForAlias(alias string) *api.Client {
 	if rc.CallTimeoutSec > 0 {
 		cli.CallTimeout = time.Duration(rc.CallTimeoutSec) * time.Second
 	}
-	if rc.FirstTokenTimeoutSec > 0 {
+	if rc.FirstTokenTimeoutSec != 0 {
 		cli.FirstTokenTimeout = time.Duration(rc.FirstTokenTimeoutSec) * time.Second
 	}
+	if rc.RetryBudgetSec != 0 {
+		cli.RetryBudget = time.Duration(rc.RetryBudgetSec) * time.Second
+	}
+	cli.AutoFallbackEnabled = rc.AutoFallbackEnabled
 	return cli
 }
 
@@ -1550,6 +1554,11 @@ func (sm *SessionManager) createSessionWithClient(chatID string, cli *api.Client
 		// CLAUDE_GO_MEMORY_INDEX_MODE; 在这里写成 boolPtr(false) 会把兜底打死。
 		// 运行期翻转走 SessionManager.SetMemoryIndexMode, 不经这个字段。
 		MemoryIndexMode: sm.config.MemoryIndexMode,
+		// P1-5 近限收口: 默认开启 (剩余 <=2 轮或 <=90s 时收口成文), 显式 engine.nearLimitWrapUpEnabled=false 关闭。
+		DisableNearLimitWrapUp: sm.config.DisableNearLimitWrapUp,
+		NearLimitWrapUpTurns:   sm.config.NearLimitWrapUpTurns,
+		NearLimitWrapUpWallSec: sm.config.NearLimitWrapUpWallSec,
+		AutoFallbackEnabled:    sm.config.AutoFallbackEnabled && sm.defaultResolved.AutoFallbackEnabled,
 	}
 	// 方案三: 弱模型 harness 增强装配 (与 CLI 同规则——env 显式 > provider=="ollama" 自动)。
 	// kimi 等云端 provider 恒为关, 生产零变化; ollama 别名会话自动获得 L2/L3/L4/L6b/L8 护栏。
@@ -1939,6 +1948,9 @@ func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.R
 		Role:             firstNonEmpty(opts.SubagentType, runMeta.Role),
 		Team:             runMeta.Team, // 13.7-P1 池个性化身份 (嵌套子代理继承团队名)
 		EDG:              sm.config.EDG,
+		DisableNearLimitWrapUp: sm.config.DisableNearLimitWrapUp,
+		NearLimitWrapUpTurns:   sm.config.NearLimitWrapUpTurns,
+		NearLimitWrapUpWallSec: sm.config.NearLimitWrapUpWallSec,
 	}
 	// P2 声明三连: 模型 / 回合上限 / 权限档。三者都**只在资产真的声明了**的时候
 	// 才覆盖, 且权限档只能往严里走 (见下)。
@@ -2739,6 +2751,9 @@ func (r *sessionAgentRunner) Execute(ctx context.Context, userPrompt string) (st
 		// 拿到 (team, role, asset) 三元组记 trial。
 		Team: r.runMeta.Team,
 		EDG:  r.sm.config.EDG,
+		DisableNearLimitWrapUp: r.sm.config.DisableNearLimitWrapUp,
+		NearLimitWrapUpTurns:   r.sm.config.NearLimitWrapUpTurns,
+		NearLimitWrapUpWallSec: r.sm.config.NearLimitWrapUpWallSec,
 	}
 	// 方案三: 弱模型 harness 增强装配 (与 CLI 同规则——env 显式 > provider=="ollama" 自动)。
 	// kimi 等云端 provider 恒为关, 生产零变化; ollama 别名会话自动获得 L2/L3/L4/L6b/L8 护栏。

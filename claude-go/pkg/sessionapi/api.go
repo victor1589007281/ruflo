@@ -106,7 +106,7 @@ type Spec struct {
 
 	// 以下字段为角色执行配置扩展，仅透传给外部执行器（如 WebappExecutor），不参与 SpecHash：
 	Executor      string `json:"executor,omitempty"`      // native | claude-cli（webapp remote_config.executor）
-	MaxTurns      int    `json:"maxTurns,omitempty"`      // 单轮最大模型轮数，<=0 不限
+	MaxTurns      int    `json:"maxTurns,omitempty"`      // 单轮最大模型轮数，<=0 未单独指定（claude-go 侧默认兜底 40 轮）
 	MaxTokens     int    `json:"maxTokens,omitempty"`     // run 级累计 token 预算，<=0 不限
 	AgentName     string `json:"agentName,omitempty"`     // 指定 agent / 人设名
 	RoleKey       string `json:"roleKey,omitempty"`       // 固定角色 key（通常等于 subjectKey），供复用 session 查找

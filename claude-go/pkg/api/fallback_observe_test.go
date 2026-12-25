@@ -81,14 +81,15 @@ func (u *fallbackUpstream) seenModels() []string {
 // "重试耗尽 → 回退"这条真实分支。
 func newFallbackTestClient(srv *httptest.Server) *Client {
 	return &Client{
-		BaseURL:        srv.URL,
-		APIKey:         "k",
-		Model:          fbPrimary,
-		FallbackModels: []string{fbBackup},
-		RetryCount:     1,
-		RetryBase:      time.Millisecond,
-		RetryMax:       time.Millisecond,
-		Client:         &http.Client{Timeout: 5 * time.Second},
+		BaseURL:             srv.URL,
+		APIKey:              "k",
+		Model:               fbPrimary,
+		FallbackModels:      []string{fbBackup},
+		AutoFallbackEnabled: true, // P1-5: 本 fixture 专门验证回退路径, 显式开启
+		RetryCount:          1,
+		RetryBase:           time.Millisecond,
+		RetryMax:            time.Millisecond,
+		Client:              &http.Client{Timeout: 5 * time.Second},
 	}
 }
 

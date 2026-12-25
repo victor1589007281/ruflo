@@ -130,6 +130,10 @@ func (r *ConfigResolver) Resolve(planName, role string) ResolvedConfig {
 
 	// 5. 解析 fallbackAliases -> 实际模型名列表 + 自动计算 fallback 端点
 	resolved.FallbackModels, resolved.FallbackBaseURL, resolved.FallbackAPIKey = r.resolveFallbacks(fallbackAliases, resolved.Provider)
+	// P1-5: 模型级未开启时回落到全局 autoFallbackEnabled; 默认 false (即使 FallbackModels 非空也不自动切)。
+	if !resolved.AutoFallbackEnabled {
+		resolved.AutoFallbackEnabled = r.global.AutoFallbackEnabled
+	}
 
 	// 6. promptCacheMode 继承全局默认 (若模型未指定)
 	if resolved.PromptCacheMode == "" {
@@ -225,6 +229,9 @@ func (r *ConfigResolver) resolveAlias(alias string) ResolvedConfig {
 	cfg.RetryBaseSec = entry.Params.RetryBaseSec
 	cfg.RetryMaxSec = entry.Params.RetryMaxSec
 	cfg.RetryStatuses = entry.Params.RetryStatuses
+	cfg.RetryBudgetSec = entry.Params.RetryBudgetSec
+	// AutoFallbackEnabled: 全局或模型级任一显式 true 即开启 (与 Resolve 路径同一 OR 语义); 默认两者均 false → 不切模型。
+	cfg.AutoFallbackEnabled = entry.Params.AutoFallbackEnabled || r.global.AutoFallbackEnabled
 
 	return ApplyGatewayOverride(cfg)
 }

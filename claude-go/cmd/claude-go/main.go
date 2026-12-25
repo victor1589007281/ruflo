@@ -2181,7 +2181,7 @@ JSON 配置文件示例:
 							if workerCwd == "" {
 								workerCwd = stateDir
 							}
-							// 同事 bot 默认改走 webapp Remote Control 会话（claude-cli 无 MaxTurns 限制）；
+							// 同事 bot 默认改走 webapp Remote Control 会话（claude-cli，轮数上限按 MaxTurns / 默认预算执行）；
 							// BOT_COLLEAGUE_EXECUTOR=local 可回退本地执行器。头狼仍使用上面的本地 exec。
 							var workerExec sessionapi.SessionExecutor
 							colleagueMode := strings.ToLower(strings.TrimSpace(os.Getenv("BOT_COLLEAGUE_EXECUTOR")))
@@ -3194,9 +3194,9 @@ func llmGatewayCmd() *cobra.Command {
 						if mc.UpstreamBaseURL != "" {
 							base = mc.UpstreamBaseURL
 						}
-						key := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%v\x00%s\x00%s", pname, mc.Proxy,
+						key := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%v\x00%s\x00%s\x00%d\x00%d", pname, mc.Proxy,
 							mc.RetryCount, mc.RetryBaseSec, mc.RetryMaxSec, mc.RetryStatuses,
-							mc.GatewayProtocol, base)
+							mc.GatewayProtocol, base, mc.FirstTokenTimeoutSec, mc.RetryBudgetSec)
 						var found *llmgw.Route
 						for i := range groups {
 							if groups[i].key == key {
@@ -3210,6 +3210,7 @@ func llmGatewayCmd() *cobra.Command {
 								Protocol:   mc.GatewayProtocol,
 								RetryCount: mc.RetryCount, RetryBaseSec: mc.RetryBaseSec,
 								RetryMaxSec: mc.RetryMaxSec, RetryStatuses: mc.RetryStatuses,
+								FirstTokenTimeoutSec: mc.FirstTokenTimeoutSec, RetryBudgetSec: mc.RetryBudgetSec,
 							}
 							// 环境变量覆盖 key (K8s Secret 注入形态): <PROVIDER>_API_KEY
 							if env := os.Getenv(strings.ToUpper(pname) + "_API_KEY"); env != "" {
@@ -4200,7 +4201,7 @@ func buildAdvisorClient(jsonCfg *feishu.JSONConfig, projectSettings *settings.Se
 	if advResolved.CallTimeoutSec > 0 {
 		client.CallTimeout = time.Duration(advResolved.CallTimeoutSec) * time.Second
 	}
-	if advResolved.FirstTokenTimeoutSec > 0 {
+	if advResolved.FirstTokenTimeoutSec != 0 {
 		client.FirstTokenTimeout = time.Duration(advResolved.FirstTokenTimeoutSec) * time.Second
 	}
 	if flagDebug {
@@ -4232,7 +4233,7 @@ func buildPlanClient(jsonCfg *feishu.JSONConfig, alias string) (*api.Client, boo
 	if planResolved.CallTimeoutSec > 0 {
 		client.CallTimeout = time.Duration(planResolved.CallTimeoutSec) * time.Second
 	}
-	if planResolved.FirstTokenTimeoutSec > 0 {
+	if planResolved.FirstTokenTimeoutSec != 0 {
 		client.FirstTokenTimeout = time.Duration(planResolved.FirstTokenTimeoutSec) * time.Second
 	}
 	if flagDebug {
@@ -4532,6 +4533,11 @@ func buildEngine() (*engine.QueryEngine, error) {
 		// 直连 provider 发裸名 (厂商端点不认前缀)。见 OutboundModelName。
 		apiClient.Model = resolvedModel.OutboundModelName()
 		apiClient.FallbackModels = resolvedModel.FallbackModels
+		// P1-5 默认不自动切换模型: 仅当 autoFallbackEnabled 显式开启时才允许回退。
+		apiClient.AutoFallbackEnabled = resolvedModel.AutoFallbackEnabled
+		if resolvedModel.RetryBudgetSec != 0 {
+			apiClient.RetryBudget = time.Duration(resolvedModel.RetryBudgetSec) * time.Second
+		}
 		apiClient.FallbackBaseURL = resolvedModel.FallbackBaseURL
 		apiClient.FallbackAPIKey = resolvedModel.FallbackAPIKey
 		apiClient.PromptCacheMode = resolvedModel.PromptCacheMode
@@ -4542,7 +4548,7 @@ func buildEngine() (*engine.QueryEngine, error) {
 		// 模型级出站代理: 只有配置了 proxy 的模型 (如 muse-spark 走东京 tinyproxy) 走代理。
 		apiClient.SetProxy(resolvedModel.Proxy)
 		// 模型级超时覆盖 (本地 Ollama 解码慢, 配置中可调大)
-		if resolvedModel.FirstTokenTimeoutSec > 0 {
+		if resolvedModel.FirstTokenTimeoutSec != 0 {
 			apiClient.FirstTokenTimeout = time.Duration(resolvedModel.FirstTokenTimeoutSec) * time.Second
 		}
 		if resolvedModel.CallTimeoutSec > 0 {
@@ -4839,7 +4845,10 @@ func buildEngine() (*engine.QueryEngine, error) {
 	}
 	// 方案三 L8: 引擎级 FallbackModel (确定性失败信号升级的目标档位)。
 	// 与客户端 FallbackModels 同源; 此前引擎字段从未被装配 (L8 是第一个消费方)。
-	if cfg.FallbackModel == "" && hasResolvedModel && len(resolvedModel.FallbackModels) > 0 {
+	if hasResolvedModel {
+		cfg.AutoFallbackEnabled = resolvedModel.AutoFallbackEnabled
+	}
+	if cfg.FallbackModel == "" && hasResolvedModel && resolvedModel.AutoFallbackEnabled && len(resolvedModel.FallbackModels) > 0 {
 		cfg.FallbackModel = resolvedModel.FallbackModels[0]
 	}
 	// llm/hybrid 复杂度判定: 用主 apiClient 的 SimpleComplete + 分类器 system prompt。

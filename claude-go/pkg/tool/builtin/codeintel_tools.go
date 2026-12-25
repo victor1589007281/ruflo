@@ -256,8 +256,9 @@ func (t *CodeIntelQueryTool) CheckPermissions(_ json.RawMessage, _ *tool.ToolCon
 func (t *CodeIntelQueryTool) Description() string {
 	return `Query the code intelligence graph via GitNexus or Graphify CLI.
 Query types:
-- navigate / find_refs / cross_shard / impact → GitNexus structural queries
-- path / explain / communities / god_nodes / surprises → Graphify semantic queries
+- navigate / find_refs / cross_shard / impact → GitNexus structural queries (find_refs also returns textMatches from native source text search; impact takes target = a symbol name such as buildEngine, never silently returns 0-impact risk=UNKNOWN success)
+- god_nodes → real degree ranking (degree/inDegree/outDegree/file) from graphify-out/graph.json, filterable by shard/language
+- path / explain / communities / surprises → Graphify queries
 - query (generic) → routed to both engines`
 }
 
@@ -267,12 +268,14 @@ func (t *CodeIntelQueryTool) InputSchema() json.RawMessage {
 		"type": "object",
 		"properties": {
 			"repo_path": {"type": "string", "description": "Absolute path to the indexed repository."},
-			"query_type": {"type": "string", "enum": ["navigate", "impact", "find_refs", "communities", "god_nodes", "path", "surprises", "cross_shard", "query", "explain", "semantic"], "description": "Query type. semantic: natural-language symbol search; symbol carries the query text; hits are candidates, not evidence."},
-			"shard": {"type": "string"},
-			"symbol": {"type": "string"},
-			"file_path": {"type": "string"},
-			"depth": {"type": "integer"},
+			"query_type": {"type": "string", "enum": ["navigate", "impact", "find_refs", "communities", "god_nodes", "path", "surprises", "cross_shard", "query", "explain", "semantic"], "description": "Query type. impact: blast radius of a symbol (use target=symbol name). find_refs: graph incoming/outgoing plus source textMatches. god_nodes: highest-degree nodes from graphify-out/graph.json. semantic: natural-language symbol search; symbol carries the query text; hits are candidates, not evidence."},
+			"target": {"type": "string", "description": "For query_type=impact: target symbol name to analyze (e.g. buildEngine). Recommended parameter; do NOT pass only a file path. Priority: target > file_path. Legacy file_path is accepted as an alias."},
+			"shard": {"type": "string", "description": "Shard / scope filter. For god_nodes: source-file path prefix or directory or a language keyword (go, ts, py); filters before taking top_n."},
+			"symbol": {"type": "string", "description": "Symbol name for navigate / find_refs / cross_shard / query / explain. For impact, prefer target."},
+			"file_path": {"type": "string", "description": "Optional disambiguation file path for navigate/find_refs (picks the same-named symbol in that file; NOT a file outline). For impact, legacy alias of target."},
+			"depth": {"type": "integer", "description": "Traversal depth: impact passes --depth <n> to gitnexus impact when depth > 0 (CLI default 3 when omitted)."},
 			"top_n": {"type": "integer"},
+			"language": {"type": "string", "description": "Optional language filter for god_nodes (go, ts, js, py, rs)."},
 			"target_shard": {"type": "string"},
 			"target_symbol": {"type": "string"}
 		},
@@ -298,9 +301,11 @@ func (t *CodeIntelQueryTool) Call(ctx context.Context, input json.RawMessage, _ 
 		QueryType    string `json:"query_type"`
 		Shard        string `json:"shard,omitempty"`
 		Symbol       string `json:"symbol,omitempty"`
+		Target       string `json:"target,omitempty"`
 		FilePath     string `json:"file_path,omitempty"`
 		Depth        int    `json:"depth,omitempty"`
 		TopN         int    `json:"top_n,omitempty"`
+		Language     string `json:"language,omitempty"`
 		TargetShard  string `json:"target_shard,omitempty"`
 		TargetSymbol string `json:"target_symbol,omitempty"`
 	}
@@ -309,7 +314,7 @@ func (t *CodeIntelQueryTool) Call(ctx context.Context, input json.RawMessage, _ 
 	}
 	// 空目标不是"没找到"：find_refs 会退化成全仓 `rg -w ''`（agentDB 实测 21100 行），
 	// navigate/explain 会走 native_fallback 给无关定义。在分派前直接报参数错。
-	if err := codeintel.ValidateQueryTarget(in.QueryType, in.Symbol, in.FilePath, in.TargetSymbol); err != nil {
+	if err := codeintel.ValidateQueryTargetExt(in.QueryType, in.Symbol, in.FilePath, in.TargetSymbol, in.Target); err != nil {
 		return &tool.ToolResult{Content: fmt.Sprintf("query error: %v", err), IsError: true}, nil
 	}
 	// 本进程缺 gitnexus 时转发到远端（见 remote_client.go 的注释）：参数由结构体
@@ -332,13 +337,13 @@ func (t *CodeIntelQueryTool) Call(ctx context.Context, input json.RawMessage, _ 
 	case "navigate":
 		qr, err = engine.Navigate("main", codeintel.NavigateQuery{Symbol: in.Symbol, FilePath: in.FilePath, Depth: in.Depth, Shard: in.Shard})
 	case "impact":
-		qr, err = engine.Impact("main", codeintel.ImpactQuery{FilePath: in.FilePath, Depth: in.Depth})
+		qr, err = engine.Impact("main", codeintel.ImpactQuery{Target: in.Target, FilePath: in.FilePath, Depth: in.Depth})
 	case "find_refs":
 		qr, err = engine.FindRefs("main", codeintel.NavigateQuery{Symbol: in.Symbol, FilePath: in.FilePath, Shard: in.Shard})
 	case "communities":
 		qr, err = engine.Communities("main", codeintel.CommunityQuery{Shard: in.Shard, TopN: in.TopN})
 	case "god_nodes":
-		qr, err = engine.GodNodes("main", in.Shard, in.TopN)
+		qr, err = engine.GodNodesWithScope("main", in.Shard, in.Language, in.TopN)
 	case "path":
 		qr, err = engine.Path("main", in.Symbol, in.TargetSymbol)
 	case "surprises":
@@ -383,8 +388,14 @@ func (t *CodeIntelQueryTool) Call(ctx context.Context, input json.RawMessage, _ 
 	if err != nil {
 		return &tool.ToolResult{Content: fmt.Sprintf("query error: %v", err), IsError: true}, nil
 	}
-	out, _ := json.MarshalIndent(qr.Results, "", "  ")
-	return &tool.ToolResult{Content: string(out)}, nil
+	out := codeintel.MarshalQueryResultsForTool(qr)
+	isErr := false
+	if m, ok := qr.Results.(map[string]interface{}); ok {
+		if found, hasFound := m["found"].(bool); hasFound && !found {
+			isErr = true
+		}
+	}
+	return &tool.ToolResult{Content: out, IsError: isErr}, nil
 }
 
 // ============================================================================
@@ -399,8 +410,21 @@ func NewCodeIntelBranchTool() *CodeIntelBranchTool { return &CodeIntelBranchTool
 // Name 返回工具名 "code_intel_branch"。
 func (t *CodeIntelBranchTool) Name() string { return "code_intel_branch" }
 
-// IsReadOnly switch / reindex 会改变仓库或索引状态, 故非只读。
-func (t *CodeIntelBranchTool) IsReadOnly(_ json.RawMessage) bool { return false }
+// IsReadOnly 只有 status / detect_changes 是只读查询；switch（语义上代表切分支意图）与 reindex 视为非只读。
+func (t *CodeIntelBranchTool) IsReadOnly(input json.RawMessage) bool {
+	var in struct {
+		Action string `json:"action"`
+	}
+	if err := json.Unmarshal(input, &in); err != nil {
+		return false
+	}
+	switch in.Action {
+	case "status", "detect_changes":
+		return true
+	default:
+		return false
+	}
+}
 
 // IsConcurrencySafe 含切分支与重建索引等写动作, 并发不安全。
 func (t *CodeIntelBranchTool) IsConcurrencySafe(_ json.RawMessage) bool { return false }
@@ -412,9 +436,9 @@ func (t *CodeIntelBranchTool) CheckPermissions(_ json.RawMessage, _ *tool.ToolCo
 
 // Description 返回给模型看的英文说明, 并点明两个引擎默认不做分支隔离索引。
 func (t *CodeIntelBranchTool) Description() string {
-	return `Branch management for code intelligence.
+	return `Branch management for code intelligence: switch, detect_changes, status, reindex.
 GitNexus and Graphify do not maintain per-branch isolated indexes by default.
-This tool provides: switch (git checkout), detect-changes, and status.`
+status and detect_changes are read-only. switch does NOT execute git checkout — it only returns the suggested git_checkout command string and a note that indexes are not branch-isolated. reindex rebuilds indexes (write action).`
 }
 
 // InputSchema 声明入参: repo_path + action 必填, branch_name 仅 switch 用。
@@ -423,8 +447,8 @@ func (t *CodeIntelBranchTool) InputSchema() json.RawMessage {
 		"type": "object",
 		"properties": {
 			"repo_path": {"type": "string", "description": "Absolute path to the indexed repository."},
-			"action": {"type": "string", "enum": ["switch", "detect_changes", "status", "reindex"]},
-			"branch_name": {"type": "string"}
+			"action": {"type": "string", "enum": ["switch", "detect_changes", "status", "reindex"], "description": "Action to perform: status/detect_changes are read-only queries; switch only returns a suggested git checkout command and does NOT checkout or modify the working tree; reindex rebuilds indexes."},
+			"branch_name": {"type": "string", "description": "Branch name used by action=switch (required only for switch)."}
 		},
 		"required": ["repo_path", "action"]
 	}`)

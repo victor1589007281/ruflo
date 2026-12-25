@@ -118,12 +118,21 @@ type ModelConfig struct {
 	// 透传路径默认含 400 (用户要求); 翻译路径的 api.Client 历史默认不含 400,
 	// 因此"让 400 也重试"需要在这里显式列出来。
 	RetryStatuses []int `json:"retryStatuses,omitempty"`
+
+	// RetryBudgetSec 单次逻辑 LLM 请求的共享重试墙钟预算 (P1-5, 秒)。
+	// 0 = 自动 max(120s, 剩余预算×0.15); >0 = 显式预算秒数; <0 = 关闭共享预算。
+	RetryBudgetSec int `json:"retryBudgetSec,omitempty"`
+	// AutoFallbackEnabled 是否允许失败后自动切换到备用模型 (P1-5)。
+	// 默认 false: 即便配置了 fallbackAliases 也不自动切模型。
+	AutoFallbackEnabled bool `json:"autoFallbackEnabled,omitempty"`
 }
 
 // GlobalConfig 全局默认配置。
 type GlobalConfig struct {
 	DefaultModelAlias      string   `json:"defaultModelAlias"`
 	DefaultFallbackAliases []string `json:"defaultFallbackAliases"`
+	// AutoFallbackEnabled 全局是否允许失败自动切换模型 (默认 false, P1-5 拍板: 模型不改)。
+	AutoFallbackEnabled    bool     `json:"autoFallbackEnabled,omitempty"`
 	DefaultPromptCacheMode string   `json:"defaultPromptCacheMode"`
 	// DefaultMaxTurns / DefaultMaxTokens 全局兜底上限 (0=不限)。
 	// 当模型/plan/role 未显式指定时生效; 需要更多回合/输出的场景可在 model 级单独调大覆盖。
@@ -249,6 +258,9 @@ type ResolvedConfig struct {
 	RetryBaseSec  int
 	RetryMaxSec   int
 	RetryStatuses []int
+	RetryBudgetSec int
+	// AutoFallbackEnabled 显式开启后才允许 api.Client 使用 FallbackModels 自动切换模型 (默认 false)。
+	AutoFallbackEnabled bool
 
 	// ViaGateway 表示 BaseURL 已被 ApplyGatewayOverride 改指 LLM 网关
 	// (即进程设了 CLAUDE_GO_LLM_GATEWAY)。它决定 OutboundModelName 发别名还是裸名。
@@ -490,6 +502,12 @@ func mergeModelConfig(base, override ModelConfig) ModelConfig {
 	}
 	if len(override.RetryStatuses) > 0 {
 		out.RetryStatuses = append([]int(nil), override.RetryStatuses...)
+	}
+	if override.RetryBudgetSec != 0 {
+		out.RetryBudgetSec = override.RetryBudgetSec
+	}
+	if override.AutoFallbackEnabled {
+		out.AutoFallbackEnabled = true
 	}
 	return out
 }

@@ -68,12 +68,13 @@ type nativeStreamer interface {
 type NativeRunner struct {
 	deps RunnerDeps
 
-	mu       sync.Mutex
-	cfg      SessionConfig
-	cancel   context.CancelFunc
-	started  bool
-	disposed bool
-	streamer nativeStreamer
+	mu           sync.Mutex
+	cfg          SessionConfig
+	cancel       context.CancelCauseFunc
+	cancelReason string // 本地 Interrupt / Dispose(kill=true) 触发取消时记录的原因码（r.mu 保护）
+	started      bool
+	disposed     bool
+	streamer     nativeStreamer
 }
 
 var _ Runner = (*NativeRunner)(nil)
@@ -139,16 +140,21 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 		r.mu.Unlock()
 		return TurnRunResult{}, errors.New("remotecontrol: native SessionManager is nil")
 	}
-	runCtx, cancel := context.WithCancel(ctx)
-	r.cancel = cancel
+	// 用 WithCancelCause 保留取消原因链：本地 Interrupt 传 nativeRunCancelCause，
+	// 父 ctx 超时/取消则由 context.Cause(runCtx) 透传 context.DeadlineExceeded / context.Canceled。
+	// runCtx 自身不另起墙钟定时器，回合墙钟超时由父 ctx 的 deadline（如调度 timeoutSec）传导。
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	r.cancel = cancelRun
+	r.cancelReason = ""
 	r.mu.Unlock()
 
 	defer func() {
-		cancel()
+		cancelRun(context.Canceled)
 		r.mu.Lock()
 		if r.cancel != nil {
 			r.cancel = nil
 		}
+		r.cancelReason = ""
 		r.mu.Unlock()
 	}()
 
@@ -263,18 +269,21 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	if errors.Is(err, feishu.ErrSessionBusy) {
 		return TurnRunResult{}, feishu.ErrSessionBusy
 	}
-	if runCtx.Err() != nil || errors.Is(err, context.Canceled) {
-		errText := "interrupted by user"
-		if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
-			errText = "turn deadline exceeded"
-		}
+	r.mu.Lock()
+	localReason := r.cancelReason
+	r.mu.Unlock()
+	if st, errText, reason, timedOut, handled := classifyNativeTurnEnd(ctx, runCtx, localReason, err); handled {
+		// 超时返回 Status="failed" + turn_timeout: 前缀错误（非用户取消），
+		// 本地用户取消保持 Status="cancelled" + "interrupted by user"，父 ctx 取消标 parent_cancel。
 		return TurnRunResult{
 			Reply:        reply,
 			NumTurns:     numTurns,
-			Status:       "cancelled",
+			Status:       st,
 			ErrText:      errText,
 			InputTokens:  usageIn,
 			OutputTokens: usageOut,
+			CancelReason: reason,
+			TimedOut:     timedOut,
 		}, nil
 	}
 	budgetExceeded := budgetProbe != nil && budgetProbe.Exhausted()
@@ -351,9 +360,12 @@ func (r *NativeRunner) emit(msgType string, fields map[string]any) {
 func (r *NativeRunner) Interrupt(ctx context.Context, mode string) error {
 	r.mu.Lock()
 	cancel := r.cancel
+	if cancel != nil {
+		r.cancelReason = CancelReasonUserInterrupt
+	}
 	r.mu.Unlock()
 	if cancel != nil {
-		cancel()
+		cancel(errNativeUserInterruptCause)
 	}
 	return nil
 }
@@ -427,9 +439,12 @@ func (r *NativeRunner) Dispose(ctx context.Context, kill bool) error {
 	r.mu.Lock()
 	r.disposed = true
 	cancel := r.cancel
+	if kill && cancel != nil {
+		r.cancelReason = CancelReasonRunnerDispose
+	}
 	r.mu.Unlock()
 	if kill && cancel != nil {
-		cancel()
+		cancel(errNativeDisposeCause)
 	}
 	return nil
 }

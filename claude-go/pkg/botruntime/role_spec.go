@@ -127,6 +127,8 @@ func buildRoleWorkerSpec(sessionID string, req botcontract.DispatchRequest, subj
 2. 最终结论、关键证据、改动文件与验证结果请清楚写在**最终文本回复**（完整 Markdown）里——桌面会把最终回复清洗后作为报告展示。
 3. 若需要人类拍板或补充信息，直接在回复里写明问题与候选方案并结束本轮等待答复。`, role, name)
 	}
+	// P1-5 如实写明运行预算, 不再宣称没有轮数上限。
+	prompt += "\n运行预算约束：" + roleBudgetConstraintText(req.MaxTurns, req.TimeoutSec) + "请在该预算内合理规划检索与工具调用，临近上限时优先输出完整报告。"
 
 	return sessionapi.Spec{
 		ID:             sessionID,
@@ -148,6 +150,21 @@ func buildRoleWorkerSpec(sessionID string, req botcontract.DispatchRequest, subj
 		RoleKey:        roleKey,
 		SessionPolicy:  sessionPolicy,
 	}
+}
+
+// roleBudgetConstraintText 按实际生效预算生成运行预算说明 (P1-5 提示词纠偏)。
+// maxTurns > 0 时写明真实轮数上限; maxTurns <= 0 时如实说明按默认预算 (默认上限 40 轮) 执行。
+func roleBudgetConstraintText(maxTurns, timeoutSec int) string {
+	var s string
+	if maxTurns > 0 {
+		s = fmt.Sprintf("单次运行模型迭代上限为 %d 轮", maxTurns)
+	} else {
+		s = "单次运行未单独指定轮数上限，按执行器默认模型迭代预算执行（默认上限 40 轮）"
+	}
+	if timeoutSec > 0 {
+		s += fmt.Sprintf("，单次运行超时时间为 %d 秒", timeoutSec)
+	}
+	return s + "。"
 }
 
 func mergeRoleMetaFromDispatch(m *roleMetaRow, req botcontract.DispatchRequest, spec sessionapi.Spec, sessionID, execType string, freshSession bool) {

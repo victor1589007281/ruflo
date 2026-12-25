@@ -286,6 +286,36 @@ type textEntry struct {
 	ts   time.Time
 }
 
+// applyBotPromptDebug 把 PromptDebug 配置幂等地双向同步到 aiClient：
+//   - config.PromptDebug=true：开启并写入 Dir/MaxFiles/MaxBytes/SampleRate/Redact（Dir 为空回落 <stateRoot>/prompt-debug）；
+//   - config.PromptDebug=false：显式把 PromptDebugEnabled 清回 false（修复旧逻辑只开不关、复用/重建 aiClient 后
+//     改 false 仍残留内存 true 继续落盘的问题）。PromptDebugEnabled=false 时 pkg/api 的 newPromptDebugCapture
+//     直接返回 nil，所有 capture 方法 nil-safe 短路，不会写任何文件。
+//
+// stateRoot 传 layout.Root（为空时兜底用 "prompt-debug" 相对目录，与 api 层一致）。
+func applyBotPromptDebug(aiClient *api.Client, config BotConfig, stateRoot string) {
+	if aiClient == nil {
+		return
+	}
+	wasEnabled := aiClient.PromptDebugEnabled
+	aiClient.PromptDebugEnabled = config.PromptDebug
+	if config.PromptDebug {
+		aiClient.PromptDebugDir = config.PromptDebugDir
+		aiClient.PromptDebugMaxFiles = config.PromptDebugMaxFiles
+		aiClient.PromptDebugMaxBytes = config.PromptDebugMaxBytes
+		aiClient.PromptDebugSampleRate = config.PromptDebugSampleRate
+		aiClient.PromptDebugRedact = config.PromptDebugRedact
+		if aiClient.PromptDebugDir == "" {
+			aiClient.PromptDebugDir = filepath.Join(stateRoot, "prompt-debug")
+		}
+		if !wasEnabled {
+			log.Printf("[Bot] PromptDebug 已开启: %s", aiClient.PromptDebugDir)
+		}
+	} else if wasEnabled {
+		log.Printf("[Bot] PromptDebug 已关闭")
+	}
+}
+
 // NewBot 创建飞书机器人。
 // 参数:
 //   - config: 机器人配置 (AppID, AppSecret, AI API 配置等)
@@ -356,7 +386,17 @@ func NewBot(config *BotConfig) (*Bot, error) {
 	aiClient.Tag = "feishu"
 	if len(defaultResolved.FallbackModels) > 0 {
 		aiClient.FallbackModels = defaultResolved.FallbackModels
-		log.Printf("[Bot] 已配置 %d 个备用模型: %v", len(defaultResolved.FallbackModels), defaultResolved.FallbackModels)
+		log.Printf("[Bot] 已配置 %d 个备用模型: %v (autoFallbackEnabled=%v)", len(defaultResolved.FallbackModels), defaultResolved.FallbackModels, defaultResolved.AutoFallbackEnabled)
+	}
+	aiClient.AutoFallbackEnabled = defaultResolved.AutoFallbackEnabled
+	if defaultResolved.RetryBudgetSec != 0 {
+		aiClient.RetryBudget = time.Duration(defaultResolved.RetryBudgetSec) * time.Second
+	}
+	if defaultResolved.FirstTokenTimeoutSec != 0 {
+		aiClient.FirstTokenTimeout = time.Duration(defaultResolved.FirstTokenTimeoutSec) * time.Second
+	}
+	if defaultResolved.CallTimeoutSec > 0 {
+		aiClient.CallTimeout = time.Duration(defaultResolved.CallTimeoutSec) * time.Second
 	}
 	if defaultResolved.FallbackBaseURL != "" {
 		aiClient.FallbackBaseURL = defaultResolved.FallbackBaseURL
@@ -377,18 +417,7 @@ func NewBot(config *BotConfig) (*Bot, error) {
 	if err := layout.EnsureAll(); err != nil {
 		return nil, fmt.Errorf("创建数据目录失败: %w", err)
 	}
-	if config.PromptDebug {
-		aiClient.PromptDebugEnabled = true
-		aiClient.PromptDebugDir = config.PromptDebugDir
-		aiClient.PromptDebugMaxFiles = config.PromptDebugMaxFiles
-		aiClient.PromptDebugMaxBytes = config.PromptDebugMaxBytes
-		aiClient.PromptDebugSampleRate = config.PromptDebugSampleRate
-		aiClient.PromptDebugRedact = config.PromptDebugRedact
-		if aiClient.PromptDebugDir == "" {
-			aiClient.PromptDebugDir = filepath.Join(layout.Root, "prompt-debug")
-		}
-		log.Printf("[Bot] PromptDebug 已开启: %s", aiClient.PromptDebugDir)
-	}
+	applyBotPromptDebug(aiClient, *config, layout.Root)
 
 	// 初始化统一日志系统
 	_ = logging.Init(&logging.LogConfig{
@@ -577,8 +606,11 @@ func NewBot(config *BotConfig) (*Bot, error) {
 			if advResolved.CallTimeoutSec > 0 {
 				advisorClient.CallTimeout = time.Duration(advResolved.CallTimeoutSec) * time.Second
 			}
-			if advResolved.FirstTokenTimeoutSec > 0 {
+			if advResolved.FirstTokenTimeoutSec != 0 {
 				advisorClient.FirstTokenTimeout = time.Duration(advResolved.FirstTokenTimeoutSec) * time.Second
+			}
+			if advResolved.RetryBudgetSec != 0 {
+				advisorClient.RetryBudget = time.Duration(advResolved.RetryBudgetSec) * time.Second
 			}
 			// advisor 与主模型共享同一 provider 时复用限流 guard, 避免双客户端各自满额打爆 RPM
 			if advResolved.Provider == defaultResolved.Provider {
@@ -608,8 +640,11 @@ func NewBot(config *BotConfig) (*Bot, error) {
 			if planResolved.CallTimeoutSec > 0 {
 				planClient.CallTimeout = time.Duration(planResolved.CallTimeoutSec) * time.Second
 			}
-			if planResolved.FirstTokenTimeoutSec > 0 {
+			if planResolved.FirstTokenTimeoutSec != 0 {
 				planClient.FirstTokenTimeout = time.Duration(planResolved.FirstTokenTimeoutSec) * time.Second
+			}
+			if planResolved.RetryBudgetSec != 0 {
+				planClient.RetryBudget = time.Duration(planResolved.RetryBudgetSec) * time.Second
 			}
 			// plan 与主模型共享同一 provider 时复用限流 guard, 避免双客户端各自满额打爆 RPM
 			if planResolved.Provider == defaultResolved.Provider {
@@ -1186,6 +1221,22 @@ func (b *Bot) ApplyEngineSwitches(path string) error {
 	}
 	if jc.Engine == nil {
 		return nil // 未配置 = 不动 (不是"关"; 关要显式写 false)
+	}
+	// PromptDebug 热同步：engine 段显式携带 promptDebug 或任一 promptDebug* 字段时，以 JSON 配置为准
+	// 双向同步到 b.apiClient（支持运行期把 engine.promptDebug 从 true 改 false 立即停写）。
+	// 用 DefaultBotConfig + ApplyToBot 构造独立快照而不改写共享 b.config，避免与运行期读 b.config 并发竞争。
+	// 注意 b.reloadConfig（bot 自带 Watcher）只管 MCP/skills；本钩子挂在 serve / worker 已接入的
+	// ApplyEngineSwitches（hotreload.WatchConfig 每次 config.json 变更都会调）上，不另起轮询线程。
+	if jc.Engine.PromptDebug != nil || jc.Engine.PromptDebugDir != "" ||
+		jc.Engine.PromptDebugMaxFiles > 0 || jc.Engine.PromptDebugMaxBytes > 0 ||
+		jc.Engine.PromptDebugSampleRate > 0 || jc.Engine.PromptDebugRedact != nil {
+		bc := DefaultBotConfig()
+		jc.ApplyToBot(bc)
+		rootDir := ""
+		if b.layout != nil {
+			rootDir = b.layout.Root
+		}
+		applyBotPromptDebug(b.apiClient, *bc, rootDir)
 	}
 	if jc.Engine.MemoryIndexMode != nil {
 		on := *jc.Engine.MemoryIndexMode
@@ -3809,8 +3860,11 @@ func (b *Bot) handleAdvisorCommand(ctx context.Context, messageID, text string) 
 		if resolved.CallTimeoutSec > 0 {
 			client.CallTimeout = time.Duration(resolved.CallTimeoutSec) * time.Second
 		}
-		if resolved.FirstTokenTimeoutSec > 0 {
+		if resolved.FirstTokenTimeoutSec != 0 {
 			client.FirstTokenTimeout = time.Duration(resolved.FirstTokenTimeoutSec) * time.Second
+		}
+		if resolved.RetryBudgetSec != 0 {
+			client.RetryBudget = time.Duration(resolved.RetryBudgetSec) * time.Second
 		}
 		b.sessions.SetAdvisorClient(client)
 		note := ""
@@ -4290,21 +4344,24 @@ func buildModelConfigJSON(cfg *BotConfig) modelconfig.ConfigJSON {
 		models := make(map[string]modelconfig.ModelConfig, len(p.Models))
 		for alias, mc := range p.Models {
 			models[alias] = modelconfig.ModelConfig{
-				AliasOf:         mc.AliasOf,
-				MaxTokens:       mc.MaxTokens,
-				MaxTurns:        mc.MaxTurns,
-				PromptCacheMode: mc.PromptCacheMode,
-				ContextWindow:   mc.ContextWindow,
-				Vision:          mc.Vision,
-				PDF:             mc.PDF,
-				Video:           mc.Video,
-				Protocol:        mc.Protocol,
-				GatewayProtocol: mc.GatewayProtocol,
-				UpstreamBaseURL: mc.UpstreamBaseURL,
-				// 与 Protocol 同源: 这里漏一个字段, 配置热重载后这条链路上的回传开关
-				// 就永远停在零值 —— 而零值恰好是"不回传", 于是开关看起来"没生效"而不是报错。
-				ReasoningPlayback: mc.ReasoningPlayback,
-				Proxy:             mc.Proxy,
+				AliasOf:              mc.AliasOf,
+				MaxTokens:            mc.MaxTokens,
+				MaxTurns:             mc.MaxTurns,
+				PromptCacheMode:      mc.PromptCacheMode,
+				ContextWindow:        mc.ContextWindow,
+				Vision:               mc.Vision,
+				PDF:                  mc.PDF,
+				Video:                mc.Video,
+				Protocol:             mc.Protocol,
+				GatewayProtocol:      mc.GatewayProtocol,
+				UpstreamBaseURL:      mc.UpstreamBaseURL,
+				ReasoningPlayback:    mc.ReasoningPlayback,
+				Proxy:                mc.Proxy,
+				FirstTokenTimeoutSec: mc.FirstTokenTimeoutSec,
+				CallTimeoutSec:       mc.CallTimeoutSec,
+				DeadlineRetryBaseSec: mc.DeadlineRetryBaseSec,
+				RetryBudgetSec:       mc.RetryBudgetSec,
+				AutoFallbackEnabled:  mc.AutoFallbackEnabled,
 			}
 		}
 		out.Providers[name] = modelconfig.ProviderConfig{
@@ -4318,6 +4375,7 @@ func buildModelConfigJSON(cfg *BotConfig) modelconfig.ConfigJSON {
 	out.AI.GlobalConfig = modelconfig.GlobalConfig{
 		DefaultModelAlias:      cfg.ModelAlias,
 		DefaultFallbackAliases: cfg.FallbackAliases,
+		AutoFallbackEnabled:    cfg.AutoFallbackEnabled,
 		DefaultPromptCacheMode: cfg.PromptCacheMode,
 	}
 	out.AI.Plans = make(map[string]modelconfig.PlanConfig, len(cfg.Plans))

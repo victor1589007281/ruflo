@@ -65,6 +65,17 @@ type promptDebugFile struct {
 
 // newPromptDebugCapture 为一次 LLM 调用开一个观测记录; 未启用时返回 nil (后续方法全部 nil-safe)。
 //
+// 开关铁律: PromptDebugEnabled=false 时这里恒返回 nil, 无论 PromptDebugSampleRate 是多少
+// (包括 0 或负数这种"全量采样"取值), 后续 finish 因 d==nil 直接返回, 绝不会写任何文件。
+//
+// PromptDebugSampleRate 采样率语义 (注意边界, 避免误以为配 0 是「0% 采样」):
+//   - rate <= 0 或 rate >= 1: **全量采样 (100%)**, 所有正常成功请求也落盘。
+//     其中 0 沿用 Go 配置零值惯例表示「未指定/全量」; 负数同样按 <=0 落入全量分支 (不启用抽样),
+//     绝不是「0% 采样」。若想 0% 抽样, 配置极小正数 (如 0.00001, 此时 threshold 算得 0 → 正常请求全不抽,
+//     仅失败请求强制落盘)。配置 1.0 也是全量。
+//   - 0 < rate < 1: 按确定性均匀抽样, 只有 seq%10000 < int64(rate*10000) 的正常请求落盘;
+//     失败请求 (errMsg != "" / Status=="error" / HTTP>=400) 无论是否命中采样都强制落盘。
+//
 // 采样用全局自增序号 seq 对 10000 取模判定, 而不是随机数: 序号单调递增,
 // 所以采样比例在任意长度的窗口内都是**确定性均匀**的, 便于复现"第 N 次调用是否落盘"。
 func (c *Client) newPromptDebugCapture(request string, stream bool) *promptDebugCapture {
@@ -78,6 +89,7 @@ func (c *Client) newPromptDebugCapture(request string, stream bool) *promptDebug
 	now := time.Now()
 	seq := promptDebugSeq.Add(1)
 	// 采样判定: 即使未命中采样也创建 capture, 以便失败请求在 finish() 时强制落盘 (永不漏掉失败样本)。
+	// SampleRate <= 0 或 >= 1 时保持 sampled=true (全量, 默认零值语义), 仅 (0,1) 区间才按比例抽样。
 	sampled := true
 	if c.PromptDebugSampleRate > 0 && c.PromptDebugSampleRate < 1 {
 		threshold := int64(c.PromptDebugSampleRate * 10000)
@@ -153,6 +165,11 @@ func (d *promptDebugCapture) setResponse(status int, body []byte) {
 //		观测通道**绝不能**因为磁盘问题让主调用链失败。
 func (d *promptDebugCapture) finish(client *Client, rec LLMCallRecord, errMsg string) {
 	if d == nil {
+		return
+	}
+	// 双保险: 请求进行中若 PromptDebugEnabled 被运行期热同步切为 false, 后续落盘立即停写
+	// (新建 capture 在 newPromptDebugCapture 已被闸门拦为 nil; 这里兜住已在内存中的 capture)。
+	if client != nil && !client.PromptDebugEnabled {
 		return
 	}
 	d.mu.Lock()

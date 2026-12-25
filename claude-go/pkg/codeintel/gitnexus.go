@@ -6,6 +6,7 @@ package codeintel
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -165,20 +166,35 @@ func (g *GitNexus) ContextWithFile(name, filePath string) (*QueryResult, error) 
 	return wrapResult("gitnexus_context", filterJSONOutput(combined), start), nil
 }
 
-// Impact 执行 gitnexus impact <target>。
+// Impact 执行 gitnexus impact <target>（使用 CLI 默认深度）。
 func (g *GitNexus) Impact(target string) (*QueryResult, error) {
+	return g.ImpactWithDepth(target, 0)
+}
+
+// ImpactWithDepth 执行 gitnexus impact <target>，depth > 0 时传 --depth <n>（CLI 默认 3）。
+func (g *GitNexus) ImpactWithDepth(target string, depth int) (*QueryResult, error) {
 	paths, err := g.ensurePaths()
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	stdout, stderr, err := runTool(g.RepoPath, paths.NodePath, paths.GitNexusPath, "impact", target, "--repo", g.RepoPath)
+	argv := buildGitNexusImpactArgs(paths.GitNexusPath, g.RepoPath, target, depth)
+	stdout, stderr, err := runTool(g.RepoPath, paths.NodePath, argv...)
 	combined := append(stderr, '\n')
 	combined = append(combined, stdout...)
 	if err != nil {
 		return wrapError("gitnexus_impact", combined, execError("gitnexus", err, stderr), start), nil
 	}
 	return wrapResult("gitnexus_impact", filterJSONOutput(combined), start), nil
+}
+
+// buildGitNexusImpactArgs 构造 gitnexus impact 的完整 argv（node 后的参数从 CLI 入口开始）。
+func buildGitNexusImpactArgs(gitNexusPath, repoPath, target string, depth int) []string {
+	argv := []string{gitNexusPath, "impact", target, "--repo", repoPath}
+	if depth > 0 {
+		argv = append(argv, "--depth", strconv.Itoa(depth))
+	}
+	return argv
 }
 
 // DetectChanges 执行 gitnexus detect-changes。
@@ -276,7 +292,8 @@ func (g *GitNexus) Navigate(branchName string, q NavigateQuery) (*QueryResult, e
 	return g.ContextWithFile(q.Symbol, q.FilePath)
 }
 
-// FindRefs 符号引用（alias to Context）。
+// FindRefs 图谱引用上下文（gitnexus context，含 incoming/outgoing 调用边）。
+// 完整的 find_refs 工具契约（图谱上下文 + textMatches 源码文本引用）在 Engine.FindRefs 组合。
 func (g *GitNexus) FindRefs(branchName string, q NavigateQuery) (*QueryResult, error) {
 	return g.ContextWithFile(q.Symbol, q.FilePath)
 }
@@ -286,7 +303,11 @@ func (g *GitNexus) CrossShard(branchName string, q CrossShardQuery) (*QueryResul
 	return g.Query(q.Symbol)
 }
 
-// ImpactQuery 影响分析（包装 Impact）。
+// ImpactQuery 影响分析（包装 ImpactWithDepth；target 优先于 file_path，接通 depth）。
 func (g *GitNexus) ImpactQuery(branchName string, q ImpactQuery) (*QueryResult, error) {
-	return g.Impact(q.FilePath)
+	target := strings.TrimSpace(q.Target)
+	if target == "" {
+		target = strings.TrimSpace(q.FilePath)
+	}
+	return g.ImpactWithDepth(target, q.Depth)
 }

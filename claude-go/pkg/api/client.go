@@ -252,10 +252,15 @@ type Client struct {
 	// (见 RetryPolicyFromConfig / DefaultGatewayRetryPolicy)。
 	RetryStatuses []int
 
-	// 首token超时分离 (模型级可配置, 0 = 使用全局默认值)
-	FirstTokenTimeout time.Duration // 首token等待时间, 默认 180s
+	// 首token超时分离 (模型级可配置; 0 = 使用全局默认 60s, <0 = 显式关闭首字节超时)
+	FirstTokenTimeout time.Duration // 首token等待时间, 默认 60s (P1-5 收紧, 原 180s)
 	CallTimeout       time.Duration // 整体调用超时, 默认 600s
 	DeadlineRetryBase time.Duration // deadline exceeded 退避基数, 默认 10s
+
+	// RetryBudget 单次逻辑 LLM 请求的「首字节等待 + 重试退避」共享墙钟预算 (P1-5)。
+	// 0 = 自动按 max(120s, 剩余预算×0.15) 计算; >0 = 显式指定; <0 = 关闭共享预算。
+	// 拿到首字节后共享预算立即失效, 不影响健康长流的正常输出。
+	RetryBudget time.Duration
 
 	// ExtraHeaders 附加到每次出站 HTTP 请求的自定义头 (与默认头重名时覆盖默认值)。
 	// 用途: anthropic-gateway 等协议网关按入站会话注入 x-opencode-session /
@@ -290,7 +295,13 @@ type Client struct {
 
 	// FallbackModels 备用模型列表: 主模型不可用时按序尝试。
 	// 触发条件: 模型不支持 (400 invalid model) / 超载 (529) / 配额耗尽 (402/403)。
+	// 仅在 AutoFallbackEnabled 显式为 true 时才会被用来切换模型。
 	FallbackModels []string
+
+	// AutoFallbackEnabled 是否允许自动切换到 FallbackModels 中的备用模型。
+	// 默认 false (P1-5 用户拍板: 模型不改, 即便配置了 fallback 列表也默认不切,
+	// 必须用户在配置里显式打开 autoFallbackEnabled 才生效)。
+	AutoFallbackEnabled bool
 
 	// FallbackBaseURL / FallbackAPIKey 备用模型独立端点配置。
 	// 若为空则继承主模型的 BaseURL / APIKey。
@@ -391,9 +402,16 @@ func (c *Client) WithModel(model string) *Client {
 		RetryBase:             c.RetryBase,
 		RetryMax:              c.RetryMax,
 		RetryStatuses:         c.RetryStatuses,
+		FirstTokenTimeout:     c.FirstTokenTimeout,
+		CallTimeout:           c.CallTimeout,
+		DeadlineRetryBase:     c.DeadlineRetryBase,
+		RetryBudget:           c.RetryBudget,
 		OnLLMEvent:            c.OnLLMEvent,
 		OnLLMMetrics:          c.OnLLMMetrics,
 		FallbackModels:        c.FallbackModels,
+		AutoFallbackEnabled:   c.AutoFallbackEnabled,
+		FallbackBaseURL:       c.FallbackBaseURL,
+		FallbackAPIKey:        c.FallbackAPIKey,
 		PromptCacheMode:       c.PromptCacheMode,
 		PromptDebugEnabled:    c.PromptDebugEnabled,
 		PromptDebugDir:        c.PromptDebugDir,
@@ -441,8 +459,13 @@ func (c *Client) ConfiguredCloneFull(baseURL, apiKey, model string, fallbackMode
 		RetryBase:             c.RetryBase,
 		RetryMax:              c.RetryMax,
 		RetryStatuses:         c.RetryStatuses,
+		FirstTokenTimeout:     c.FirstTokenTimeout,
+		CallTimeout:           c.CallTimeout,
+		DeadlineRetryBase:     c.DeadlineRetryBase,
+		RetryBudget:           c.RetryBudget,
 		OnLLMEvent:            c.OnLLMEvent,
 		OnLLMMetrics:          c.OnLLMMetrics,
+		AutoFallbackEnabled:   c.AutoFallbackEnabled,
 		PromptCacheMode:       c.PromptCacheMode,
 		PromptDebugEnabled:    c.PromptDebugEnabled,
 		PromptDebugDir:        c.PromptDebugDir,
@@ -510,7 +533,7 @@ func NewClient(baseURL, apiKey, model string) *Client {
 		RetryBase:         3 * time.Second,
 		RetryMax:          60 * time.Second,
 		cbThreshold:       5,
-		FirstTokenTimeout: 180 * time.Second,
+		FirstTokenTimeout: DefaultFirstTokenTimeout,
 		CallTimeout:       600 * time.Second,
 		DeadlineRetryBase: 10 * time.Second,
 	}
@@ -1810,18 +1833,80 @@ func (c *Client) StreamMessage(
 		var reqSentAt time.Time
 		ttftSet := false
 		streamHTTP := c.streamingHTTPClient()
+
+		// P1-5 共享重试预算: 同一次逻辑请求的所有尝试与退避共享累计墙钟预算,
+		// 拿到首个 200 正文行后预算失效 (见 budget_timeout.go)。
+		retryBudget, retryBudgetEnabled := c.effectiveRetryBudget(ctx)
+		sharedDeadline := sharedRetryDeadlineTime(ctx, retryBudget, retryBudgetEnabled)
+		firstTokenBudget := c.effectiveFirstTokenTimeout()
+		var lastStreamErr error
+		var scanSource io.Reader // 非 nil 时接回预读的首行, 保证 SSE 字节零丢失
+		var activeAttemptCancel context.CancelFunc
+		defer func() {
+			if activeAttemptCancel != nil {
+				activeAttemptCancel()
+			}
+		}()
+		// handleBackoff 统一处理可重试错误的退避: 父 ctx 取消或共享预算耗尽时投递错误并返回 done=true。
+		handleBackoff := func(delay time.Duration, cause error) (done bool) {
+			werr := c.waitRetryBackoff(ctx, sharedDeadline, delay)
+			if werr == nil {
+				return false
+			}
+			if ctx.Err() != nil {
+				streamErrMsg = ctx.Err().Error()
+				errCh <- ctx.Err()
+			} else {
+				budgetErr := wrapSharedBudgetErr(cause)
+				if isFirstTokenTimeout(cause) {
+					budgetErr = fmt.Errorf("%w: %w", ErrFirstTokenTimeout, budgetErr)
+				}
+				streamErrMsg = budgetErr.Error()
+				streamRec.ErrorKind = "timeout"
+				errCh <- budgetErr
+			}
+			return true
+		}
 	streamRetryLoop:
 		for attempt := 0; attempt <= maxRetry; attempt++ {
 			if ctx.Err() != nil {
 				errCh <- ctx.Err()
 				return
 			}
+			if sharedBudgetExpired(sharedDeadline) {
+				budgetErr := wrapSharedBudgetErr(lastStreamErr)
+				streamErrMsg = budgetErr.Error()
+				streamRec.ErrorKind = "timeout"
+				errCh <- budgetErr
+				return
+			}
 			if debug != nil {
 				debug.addAttempt(attempt+1, effectiveBaseURL+c.endpointPath(), req.Model, body)
 			}
 
-			httpReq, err := http.NewRequestWithContext(ctx, "POST", effectiveBaseURL+c.endpointPath(), bytes.NewReader(body))
+			// attemptCtx 派生自父 ctx: 首字节超时只取消当前 attempt, 不污染父 ctx。
+			attemptCtx, cancelAttempt := context.WithCancel(ctx)
+			activeAttemptCancel = cancelAttempt
+			fbBudget := clampFirstByteBudget(firstTokenBudget, sharedDeadline)
+			var fbTimedOut atomic.Bool
+			var fbTimer *time.Timer
+			if fbBudget > 0 {
+				b := fbBudget
+				fbTimer = time.AfterFunc(b, func() {
+					fbTimedOut.Store(true)
+					cancelAttempt()
+				})
+			}
+			stopFBTimer := func() {
+				if fbTimer != nil {
+					fbTimer.Stop()
+				}
+			}
+
+			httpReq, err := http.NewRequestWithContext(attemptCtx, "POST", effectiveBaseURL+c.endpointPath(), bytes.NewReader(body))
 			if err != nil {
+				stopFBTimer()
+				cancelAttempt()
 				errCh <- fmt.Errorf("创建请求失败: %w", err)
 				return
 			}
@@ -1839,19 +1924,50 @@ func (c *Client) StreamMessage(
 			reqSentAt = time.Now()
 			resp, err = streamHTTP.Do(httpReq)
 			if err != nil {
+				timedOut := fbTimedOut.Load()
+				stopFBTimer()
+				cancelAttempt()
+				if ctx.Err() != nil {
+					streamErrMsg = ctx.Err().Error()
+					errCh <- ctx.Err()
+					return
+				}
+				lastStreamErr = err
+				if timedOut || sharedBudgetExpired(sharedDeadline) {
+					cause := err
+					if timedOut {
+						cause = fmt.Errorf("%w: 等待上游响应头超过 %s", ErrFirstTokenTimeout, fbBudget.Round(time.Millisecond))
+						streamRec.ErrorKind = "timeout"
+						lastStreamErr = cause
+					}
+					if attempt < maxRetry && !sharedBudgetExpired(sharedDeadline) {
+						delay := c.retryDelay(attempt, 0, nil)
+						c.TotalRetries.Add(1)
+						streamRetries++
+						c.fireEvent("retry", fmt.Sprintf("Stream 首字节超时(尝试 %d/%d), %.2fs 后重试", attempt+1, maxRetry+1, delay.Seconds()))
+						if handleBackoff(delay, cause) {
+							return
+						}
+						continue
+					}
+					opened, _ := c.recordFailure(cause.Error())
+					streamRec.CircuitOpened = opened
+					if sharedBudgetExpired(sharedDeadline) {
+						cause = wrapSharedBudgetErr(cause)
+					}
+					streamErrMsg = cause.Error()
+					errCh <- cause
+					return
+				}
 				if attempt < maxRetry {
 					delay := c.retryDelay(attempt, 0, err)
 					c.TotalRetries.Add(1)
 					streamRetries++
 					c.fireEvent("retry", fmt.Sprintf("Stream 网络错误(尝试 %d/%d), %.0fs 后重试", attempt+1, maxRetry+1, delay.Seconds()))
-					select {
-					case <-time.After(delay):
-						continue
-					case <-ctx.Done():
-						streamErrMsg = ctx.Err().Error()
-						errCh <- ctx.Err()
+					if handleBackoff(delay, err) {
 						return
 					}
+					continue
 				}
 				opened, _ := c.recordFailure(err.Error())
 				streamRec.CircuitOpened = opened
@@ -1862,15 +1978,74 @@ func (c *Client) StreamMessage(
 			streamRec.HTTPStatus = resp.StatusCode
 
 			if resp.StatusCode == 200 {
+				// 首行预读同时守护「响应头很快返回但正文迟迟不吐字」的挂死场景。
+				if firstTokenBudget > 0 || !sharedDeadline.IsZero() {
+					bodyBudget := fbBudget
+					if firstTokenBudget > 0 {
+						bodyBudget = firstTokenBudget - time.Since(reqSentAt)
+						if !sharedDeadline.IsZero() && time.Until(sharedDeadline) < bodyBudget {
+							bodyBudget = time.Until(sharedDeadline)
+						}
+					}
+					if bodyBudget <= 0 {
+						bodyBudget = 1
+					}
+					br := bufio.NewReaderSize(resp.Body, 64*1024)
+					firstLine, rerr := readFirstLineBudget(br, bodyBudget, func() {
+						cancelAttempt()
+						_ = resp.Body.Close()
+					})
+					if ctx.Err() != nil {
+						stopFBTimer()
+						cancelAttempt()
+						streamErrMsg = ctx.Err().Error()
+						errCh <- ctx.Err()
+						return
+					}
+					if len(firstLine) == 0 {
+						stopFBTimer()
+						cancelAttempt()
+						_ = resp.Body.Close()
+						cause := fmt.Errorf("%w: 上游 200 响应未在首字节预算内发出正文首字节 (%s)", ErrFirstTokenTimeout, firstTokenBudget.Round(time.Millisecond))
+						if rerr != nil && !isFirstTokenTimeout(rerr) {
+							cause = fmt.Errorf("%w: 上游 200 空流提前结束 (%v)", ErrFirstTokenTimeout, rerr)
+						}
+						lastStreamErr = cause
+						streamRec.ErrorKind = "timeout"
+						if attempt < maxRetry && !sharedBudgetExpired(sharedDeadline) {
+							delay := c.retryDelay(attempt, 0, nil)
+							c.TotalRetries.Add(1)
+							streamRetries++
+							c.fireEvent("retry", fmt.Sprintf("Stream 正文首字节超时(尝试 %d/%d), %.2fs 后重试", attempt+1, maxRetry+1, delay.Seconds()))
+							if handleBackoff(delay, cause) {
+								return
+							}
+							continue
+						}
+						opened, _ := c.recordFailure(cause.Error())
+						streamRec.CircuitOpened = opened
+						streamErrMsg = cause.Error()
+						errCh <- cause
+						return
+					}
+					scanSource = io.MultiReader(strings.NewReader(firstLine), br)
+					// 首字节已拿到, 共享重试预算立即失效, 后续长流只受首字节/父 ctx 约束。
+					sharedDeadline = time.Time{}
+					stopFBTimer()
+				} else {
+					stopFBTimer()
+				}
 				c.recordSuccess()
 				if c.Guard != nil {
 					c.Guard.OnSuccess()
 				}
 				break
 			}
+			stopFBTimer()
 
 			respBody, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
+			cancelAttempt()
 			if debug != nil {
 				debug.setResponse(resp.StatusCode, respBody)
 			}
@@ -1987,18 +2162,15 @@ func (c *Client) StreamMessage(
 					statusHint = "过载"
 				}
 				c.fireEvent("retry", fmt.Sprintf("Stream %s(尝试 %d/%d), %.0fs 后重试", statusHint, attempt+1, maxRetry+1, delay.Seconds()))
-				select {
-				case <-time.After(delay):
-					continue
-				case <-ctx.Done():
-					streamErrMsg = ctx.Err().Error()
-					errCh <- ctx.Err()
+				lastStreamErr = fmt.Errorf("API %d: %s", resp.StatusCode, string(respBody))
+				if handleBackoff(delay, lastStreamErr) {
 					return
 				}
+				continue
 			}
 
-			// Stream 全部重试失败 — 尝试 FallbackModels
-			if len(c.FallbackModels) > 0 && isFallbackEligible(resp.StatusCode, fmt.Errorf("%s", string(respBody))) {
+			// Stream 全部重试失败 — 仅当显式开启 AutoFallbackEnabled 时才尝试 FallbackModels
+			if c.AutoFallbackEnabled && len(c.FallbackModels) > 0 && isFallbackEligible(resp.StatusCode, fmt.Errorf("%s", string(respBody))) {
 				for _, fbModel := range c.FallbackModels {
 					if fbModel == "" || fbModel == req.Model {
 						continue
@@ -2053,7 +2225,12 @@ func (c *Client) StreamMessage(
 		// 解析 SSE 流
 		// SSE 格式: "event: <type>\ndata: <json>\n\n" 或 "data:<json>\n"
 		// DashScope 格式使用 "data:" (无空格) 前缀
-		scanner := bufio.NewScanner(resp.Body)
+		// scanSource 非 nil 时包含首字节预读回放的 line + bufio.Reader 剩余缓冲。
+		scanBody := io.Reader(resp.Body)
+		if scanSource != nil {
+			scanBody = scanSource
+		}
+		scanner := bufio.NewScanner(scanBody)
 		scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
 
 		// 收尾判据的两个记分牌 (2026-10-28)。
@@ -2491,16 +2668,53 @@ func (c *Client) sendMessageDirect(
 	retries := 0
 	effectiveBaseURL := c.BaseURL
 	effectiveAPIKey := c.APIKey
+	// P1-5 共享重试预算: 非流式请求没有「首字节与完整响应分离」的边界,
+	// 这里共享预算约束的是整次非流式调用的累计重试墙钟 (不给非流式套首字节头超时)。
+	retryBudget, retryBudgetEnabled := c.effectiveRetryBudget(ctx)
+	sharedDeadline := sharedRetryDeadlineTime(ctx, retryBudget, retryBudgetEnabled)
+	waitBackoff := func(delay time.Duration, cause error) error {
+		werr := c.waitRetryBackoff(ctx, sharedDeadline, delay)
+		if werr == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return wrapSharedBudgetErr(cause)
+	}
 	for attempt := 0; attempt <= maxRetry; attempt++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if sharedBudgetExpired(sharedDeadline) {
+			budgetErr := wrapSharedBudgetErr(lastErr)
+			rec := LLMCallRecord{
+				Status:       "error",
+				Request:      "messages",
+				DurationSec:  time.Since(startTS).Seconds(),
+				HTTPStatus:   lastStatus,
+				Retries:      retries,
+				ErrorKind:    "timeout",
+				ErrorMessage: truncateErr(budgetErr.Error(), 256),
+			}
+			debugErr = rec.ErrorMessage
+			emit(rec)
+			return nil, budgetErr
 		}
 		if debug != nil {
 			debug.addAttempt(attempt+1, effectiveBaseURL+c.endpointPath(), req.Model, body)
 		}
 
-		httpReq, err := http.NewRequestWithContext(ctx, "POST", effectiveBaseURL+c.endpointPath(), bytes.NewReader(body))
+		attemptCtx := ctx
+		var cancelAttempt context.CancelFunc
+		if !sharedDeadline.IsZero() {
+			attemptCtx, cancelAttempt = context.WithDeadline(ctx, sharedDeadline)
+		}
+		httpReq, err := http.NewRequestWithContext(attemptCtx, "POST", effectiveBaseURL+c.endpointPath(), bytes.NewReader(body))
 		if err != nil {
+			if cancelAttempt != nil {
+				cancelAttempt()
+			}
 			return nil, fmt.Errorf("创建请求失败: %w", err)
 		}
 
@@ -2515,18 +2729,35 @@ func (c *Client) sendMessageDirect(
 		c.applyExtraHeaders(httpReq)  // 调用方注入的会话头等 (覆盖默认头)
 
 		resp, err := c.Client.Do(httpReq)
+		if cancelAttempt != nil {
+			cancelAttempt()
+		}
 		if err != nil {
 			lastErr = fmt.Errorf("API 请求失败: %w", err)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if sharedBudgetExpired(sharedDeadline) {
+				budgetErr := wrapSharedBudgetErr(lastErr)
+				emit(LLMCallRecord{
+					Status:       "error",
+					Request:      "messages",
+					DurationSec:  time.Since(startTS).Seconds(),
+					HTTPStatus:   0,
+					Retries:      retries,
+					ErrorKind:    "timeout",
+					ErrorMessage: truncateErr(budgetErr.Error(), 256),
+				})
+				return nil, budgetErr
+			}
 			if attempt < maxRetry {
 				delay := c.retryDelay(attempt, 0, err)
 				c.TotalRetries.Add(1)
 				retries++
 				log.Printf("[api] SendMessage 网络错误(尝试 %d/%d): %v, %.1fs 后重试", attempt+1, maxRetry+1, err, delay.Seconds())
 				c.fireEvent("retry", fmt.Sprintf("网络错误(尝试 %d/%d): %v, %.0fs 后重试", attempt+1, maxRetry+1, err, delay.Seconds()))
-				select {
-				case <-time.After(delay):
-				case <-ctx.Done():
-					return nil, ctx.Err()
+				if werr := waitBackoff(delay, lastErr); werr != nil {
+					return nil, werr
 				}
 				continue
 			}
@@ -2735,17 +2966,15 @@ func (c *Client) sendMessageDirect(
 			}
 			log.Printf("[api] SendMessage %s(尝试 %d/%d): %.0fs 后重试%s", statusHint, attempt+1, maxRetry+1, delay.Seconds(), guardStats)
 			c.fireEvent("retry", fmt.Sprintf("LLM %s(尝试 %d/%d), %.0fs 后重试%s", statusHint, attempt+1, maxRetry+1, delay.Seconds(), guardStats))
-			select {
-			case <-time.After(delay):
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			if werr := waitBackoff(delay, lastErr); werr != nil {
+				return nil, werr
 			}
 			continue
 		}
 	}
 
-	// 主模型全部重试失败 — 尝试 FallbackModels
-	if len(c.FallbackModels) > 0 && isFallbackEligible(lastStatus, lastErr) {
+	// 主模型全部重试失败 — 仅当显式开启 AutoFallbackEnabled 时才尝试 FallbackModels
+	if c.AutoFallbackEnabled && len(c.FallbackModels) > 0 && isFallbackEligible(lastStatus, lastErr) {
 		// 若配置了独立的 fallback 端点, 计算一次
 		fbBaseURL := c.BaseURL
 		fbAPIKey := c.APIKey
@@ -2891,7 +3120,7 @@ func isFallbackEligible(httpStatus int, err error) bool {
 // effectiveModel 返回当前应使用的模型名 (考虑智能切换状态)。
 // 如果备用模型冷却期已过, 自动恢复主模型。
 func (c *Client) effectiveModel() string {
-	if len(c.FallbackModels) == 0 {
+	if !c.AutoFallbackEnabled || len(c.FallbackModels) == 0 {
 		return c.Model
 	}
 	c.fbMu.Lock()
@@ -2920,7 +3149,7 @@ func (c *Client) effectiveModel() string {
 // on429OrFallback 处理 429 限流, 达到阈值时切换备用模型。
 // 返回切换后的模型名 (空字符串=不切换, 继续等待)。
 func (c *Client) on429OrFallback() string {
-	if len(c.FallbackModels) == 0 {
+	if !c.AutoFallbackEnabled || len(c.FallbackModels) == 0 {
 		return ""
 	}
 	c.fbMu.Lock()

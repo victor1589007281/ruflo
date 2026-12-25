@@ -1,7 +1,9 @@
 // native.go — Native 原生兜底引擎（v3.1 恢复）。
 //
 // 职责: 当 GitNexus 返回 ambiguous/not_found 或 Graphify 无结果时，
-//       降级到实时文本搜索（ripgrep + 文件读取）。
+//
+//	降级到实时文本搜索（ripgrep + 文件读取）。
+//
 // 特性:
 //   - 不依赖预建索引，零存储开销
 //   - 支持精确单词匹配、定义位置发现、代码片段提取
@@ -21,6 +23,9 @@ import (
 )
 
 var ripgrepPath string // 缓存发现的 rg 路径
+
+// nativeFallbackWarning 所有 Native 文本兜底统一附带的提示（isFallback=true）。
+const nativeFallbackWarning = "文本正则/整词搜索结果，不是代码图谱的调用关系：同名函数、注释或字符串字面量可能误匹配，请结合文件上下文核实（可用 navigate 查图谱调用边）。"
 
 // NativeEngine 原生兜底引擎。
 type NativeEngine struct {
@@ -105,10 +110,12 @@ func (e *NativeEngine) FindReferences(symbol string, maxResults int) (*QueryResu
 	}
 	matches := e.rgSearchWord(symbol, maxResults)
 	result := map[string]interface{}{
-		"symbol":      symbol,
-		"references":  matches,
-		"count":       len(matches),
-		"engine":      "native_references",
+		"symbol":     symbol,
+		"references": matches,
+		"count":      len(matches),
+		"engine":     "native_references",
+		"isFallback": true,
+		"warning":    nativeFallbackWarning,
 	}
 	return &QueryResult{
 		QueryType: "native_references",
@@ -211,6 +218,8 @@ func (e *NativeEngine) FallbackSearch(symbol string) (*QueryResult, error) {
 		"references":  safeMapResult(refs),
 		"snippet":     snippet,
 		"engine":      "native_fallback",
+		"isFallback":  true,
+		"warning":     nativeFallbackWarning,
 		"note":        "GitNexus/Graphify returned ambiguous/not_found; native fallback activated",
 	}
 	return &QueryResult{
@@ -245,10 +254,10 @@ func (e *NativeEngine) rgSearch(pattern string, maxResults int) []map[string]int
 	if rg == "" {
 		return e.grepSearch(pattern, maxResults)
 	}
-	cmd := exec.Command(rg, "-n", "--max-count", fmt.Sprintf("%d", maxResults), "-P", pattern, e.RepoPath)
+	cmd := exec.Command(rg, buildRgArgs(pattern, e.RepoPath, maxResults, false)...)
 	// 执行错误被忽略: rg 不支持 PCRE2 或路径不存在时这里会失败, 结果退化成空列表而不是报错。
 	out, _ := cmd.Output()
-	return parseRgLines(string(out))
+	return filterExcludedMatches(parseRgLines(string(out)))
 }
 
 // rgSearchWord 用 rg -w 做整词匹配 (找引用), 无 rg 时降级到 grep -w。
@@ -257,9 +266,80 @@ func (e *NativeEngine) rgSearchWord(symbol string, maxResults int) []map[string]
 	if rg == "" {
 		return e.grepSearchWord(symbol, maxResults)
 	}
-	cmd := exec.Command(rg, "-n", "-w", "--max-count", fmt.Sprintf("%d", maxResults), symbol, e.RepoPath)
+	cmd := exec.Command(rg, buildRgArgs(symbol, e.RepoPath, maxResults, true)...)
 	out, _ := cmd.Output()
-	return parseRgLines(string(out))
+	return filterExcludedMatches(parseRgLines(string(out)))
+}
+
+// rgExcludeGlobs 构建产物/依赖目录排除 glob（直接作为 exec 参数传递，无 shell 转义）。
+var rgExcludeGlobs = []string{
+	"!dist/**",
+	"!build/**",
+	"!node_modules/**",
+	"!**/public/assets/**",
+	"!**/assets/*.js",
+}
+
+// buildRgArgs 构造 ripgrep 参数列表（排除构建产物与超大压缩 bundle）。
+func buildRgArgs(pattern, repoPath string, maxResults int, word bool) []string {
+	args := []string{"-n", "--max-count", strconv.Itoa(maxResults)}
+	if word {
+		args = append(args, "-w")
+	}
+	for _, g := range rgExcludeGlobs {
+		args = append(args, "--glob", g)
+	}
+	args = append(args, "--max-filesize", "512K")
+	if !word {
+		args = append(args, "-P")
+	}
+	return append(args, pattern, repoPath)
+}
+
+// buildGrepArgs 构造 grep -r 参数列表（grep 的 exclude-dir 只支持目录名，不支持路径 glob）。
+func buildGrepArgs(pattern, repoPath string, maxResults int, word bool) []string {
+	args := []string{"-r", "-n"}
+	if word {
+		args = append(args, "-w")
+	} else {
+		args = append(args, "-E")
+	}
+	args = append(args, "--max-count="+strconv.Itoa(maxResults))
+	for _, dir := range []string{"dist", "node_modules", "build", ".git"} {
+		args = append(args, "--exclude-dir="+dir)
+	}
+	return append(args, pattern, repoPath)
+}
+
+// isBuildArtifactPath 兜底过滤构建产物路径（防止 rg 缺失走 grep 或 glob 未覆盖时混入 bundle）。
+func isBuildArtifactPath(path string) bool {
+	p := strings.ReplaceAll(path, "\\", "/")
+	segments := strings.Split(p, "/")
+	for i := 0; i < len(segments)-1; i++ {
+		switch segments[i] {
+		case "dist", "build", "node_modules", ".git":
+			return true
+		case "assets":
+			if i > 0 && segments[i-1] == "public" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func filterExcludedMatches(in []map[string]interface{}) []map[string]interface{} {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]map[string]interface{}, 0, len(in))
+	for _, m := range in {
+		f, _ := m["file"].(string)
+		if !isBuildArtifactPath(f) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // parseRgLines 把 rg 的 `文件:行号:内容` 输出解析成结果列表。
@@ -369,16 +449,16 @@ func findRipgrep() string {
 
 // grep fallback（无 rg 时使用）
 func (e *NativeEngine) grepSearch(pattern string, maxResults int) []map[string]interface{} {
-	cmd := exec.Command("grep", "-r", "-n", "-E", "--max-count="+fmt.Sprintf("%d", maxResults), pattern, e.RepoPath)
+	cmd := exec.Command("grep", buildGrepArgs(pattern, e.RepoPath, maxResults, false)...)
 	out, _ := cmd.Output()
-	return parseGrepLines(string(out), e.RepoPath)
+	return filterExcludedMatches(parseGrepLines(string(out), e.RepoPath))
 }
 
 // grepSearchWord 用 grep -w 做整词匹配 (rgSearchWord 的降级路径)。
 func (e *NativeEngine) grepSearchWord(symbol string, maxResults int) []map[string]interface{} {
-	cmd := exec.Command("grep", "-r", "-n", "-w", "--max-count="+fmt.Sprintf("%d", maxResults), symbol, e.RepoPath)
+	cmd := exec.Command("grep", buildGrepArgs(symbol, e.RepoPath, maxResults, true)...)
 	out, _ := cmd.Output()
-	return parseGrepLines(string(out), e.RepoPath)
+	return filterExcludedMatches(parseGrepLines(string(out), e.RepoPath))
 }
 
 // parseGrepLines 解析 grep 输出, 并把相对路径拼成基于 repoPath 的路径。
