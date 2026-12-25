@@ -89,6 +89,7 @@ func cloneSpec(s Spec) Spec {
 		copy(cp, *s.AllowedTools)
 		s.AllowedTools = &cp
 	}
+	s.Budget = cloneBudgetContract(s.Budget)
 	return s
 }
 
