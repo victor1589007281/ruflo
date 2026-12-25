@@ -18,6 +18,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/agentbind"
 	"github.com/anthropic/claude-go/pkg/api"
 	"github.com/anthropic/claude-go/pkg/asset"
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/compact"
 	"github.com/anthropic/claude-go/pkg/complexity"
 	"github.com/anthropic/claude-go/pkg/dreaming"
@@ -36,6 +37,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/sessionworker"
 	"github.com/anthropic/claude-go/pkg/skills"
 	"github.com/anthropic/claude-go/pkg/statestore"
+	"github.com/anthropic/claude-go/pkg/termreason"
 	"github.com/anthropic/claude-go/pkg/tool"
 	"github.com/anthropic/claude-go/pkg/tool/builtin"
 	"github.com/anthropic/claude-go/pkg/types"
@@ -383,6 +385,49 @@ func clampTurns(n int) int {
 		return teamStageMaxTurnsFloor
 	}
 	return n
+}
+
+// cancelReasonV1Enabled 运行时读取 CANCEL_REASON_V1（默认 false，§3.6.2）。
+func cancelReasonV1Enabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("CANCEL_REASON_V1")))
+	return v == "true" || v == "1"
+}
+
+// explicitMaxTurnsFromContext 提取回合级显式轮数预算覆盖（§3.2.5）。
+// 返回 (value, true) 时 value 可为 0（显式 unlimited），调用方不得再经 clampTurns 折成 40。
+func explicitMaxTurnsFromContext(ctx context.Context) (int, bool) {
+	ov, ok := engine.RunOverridesFromContext(ctx)
+	if !ok {
+		return 0, false
+	}
+	if ov.MaxTurnsOverride != nil {
+		v := *ov.MaxTurnsOverride
+		if v < 0 {
+			v = 0
+		}
+		return v, true
+	}
+	if budget.Enabled() && ov.Budget != nil {
+		switch ov.Budget.MaxTurns.Mode {
+		case budget.ModeBounded:
+			if ov.Budget.MaxTurns.Value != nil && *ov.Budget.MaxTurns.Value > 0 {
+				return *ov.Budget.MaxTurns.Value, true
+			}
+		case budget.ModeUnlimited:
+			return 0, true
+		}
+	}
+	return 0, false
+}
+
+// maxTurnsForStageRun 计算团队 stage 最终写入 engine.Config.MaxTurns 的值：
+// 显式预算覆盖（含 unlimited=0）优先于 stage/model 默认与 clampTurns 的 40 下限；
+// 无显式覆盖时保持 legacy clampTurns(resolveStageMaxTurns(...)) 完全不变。
+func maxTurnsForStageRun(ctx context.Context, stageResolvedTurns int) int {
+	if v, ok := explicitMaxTurnsFromContext(ctx); ok {
+		return v
+	}
+	return clampTurns(stageResolvedTurns)
 }
 
 // resolveStageMaxTurns 走完整条链路: 判档 → 取上限 → 定优先级 (H4-3)。
@@ -1933,10 +1978,11 @@ func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.R
 	})
 	nestedReg := sm.newProfileRegistry(nestedProfile, registryOptions{})
 
+	nestedMaxTurns := maxTurnsForStageRun(ctx, maxTurns)
 	cfg := &engine.Config{
 		Model:            model,
 		MaxTokens:        maxTokens,
-		MaxTurns:         clampTurns(maxTurns),
+		MaxTurns:         nestedMaxTurns,
 		ContextWindow:    contextWindow,
 		Cwd:              sm.config.Cwd,
 		PermissionMode:   permMode,
@@ -2628,6 +2674,7 @@ func (r *sessionAgentRunner) Execute(ctx context.Context, userPrompt string) (st
 	// (或写得比 maxTurns 还小) 时, maxTurns 一个字节都不动 —— 于是"没开分层"与
 	// "改造前"逐字相同, 这次改动不会在没人配置的情况下改掉任何一个任务的止损线。
 	maxTurns = r.resolveStageMaxTurns(mcfg.MaxTurns, maxTurns)
+	engineMaxTurns := maxTurnsForStageRun(ctx, maxTurns)
 
 	// 工具画像: **显式声明优先于角色名推断**, 决策收敛到 ConstraintSet 单一真源
 	// (design/01 §4.6)。
@@ -2737,7 +2784,7 @@ func (r *sessionAgentRunner) Execute(ctx context.Context, userPrompt string) (st
 		Model:            modelOverride,
 		ExecutionModel:   r.sm.config.ExecutionModel,
 		MaxTokens:        maxTokens,
-		MaxTurns:         clampTurns(maxTurns),
+		MaxTurns:         engineMaxTurns,
 		ContextWindow:    contextWindow,
 		Cwd:              r.sm.config.Cwd,
 		PermissionMode:   permMode,
@@ -2932,18 +2979,136 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-// resolveStreamRunError 收敛一次流式回合的终态错误：
-// max_turns → max_turns_exhausted；cancelled → context.Canceled；非 completed 异常终态 / StreamEventError / ctx 取消 → 非 nil error。
+// resolveStreamRunError 收敛一次流式回合的终态错误（§3.3.3 G13）：
+//   - term.CancelReason 非空时返回携带该原因码的 *termreason.ReasonError（max_turns 使用 term.MaxTurnsLimit 真实生效值）；
+//   - 外层 ctx 超时优先于上游首字节/重试预算错误，归因 turn_timeout（wall_timeout），并保留底层 cause 链；
+//   - 上游首字节超时（ErrFirstTokenTimeout 或 upstream_first_byte_timeout 文本）先于共享重试预算耗尽
+//     （ErrRetryBudgetExhausted）判定，分别包装为 FirstByteTimeout / UpstreamError 的 *termreason.ReasonError，
+//     同时保留 errors.Is 原哨兵与文本 grep 能力；
+//   - 兼容旧测试：普通 cancelled 仍返回 context.Canceled，其余非 completed 终态/streamErr 仍返回非 nil 文本错误。
 func resolveStreamRunError(ctxErr error, term types.Terminal, maxTurnsCfg int, streamErr error) error {
-	if term.Reason == "max_turns" {
-		if maxTurnsCfg > 0 {
-			return fmt.Errorf("max_turns_exhausted: 已达到最大轮数上限(%d)，任务未完成", maxTurnsCfg)
+	limit := term.MaxTurnsLimit
+	if limit <= 0 {
+		limit = maxTurnsCfg
+	}
+	errList := []error{ctxErr, streamErr, term.Error}
+	firstErr := func(extra ...error) error {
+		for _, e := range append(append([]error{}, extra...), errList...) {
+			if e != nil {
+				return e
+			}
 		}
-		return fmt.Errorf("max_turns_exhausted: 已达到最大轮数上限，任务未完成")
+		return nil
+	}
+	// 在错误链中查找 budget.TimeoutCause（turn_timeout / wall_timeout 的结构化 cause）。
+	var tc *budget.TimeoutCause
+	for _, e := range errList {
+		if e != nil {
+			if t, ok := causeAsTimeout(e); ok {
+				tc = t
+				break
+			}
+		}
+	}
+	ctxDeadline := ctxErr != nil && errors.Is(ctxErr, context.DeadlineExceeded)
+	if ctxDeadline || tc != nil || term.CancelReason == string(termreason.TurnTimeout) || term.CancelReason == string(termreason.WallTimeout) {
+		code := termreason.TurnTimeout
+		var src string
+		if tc != nil {
+			if tc.Kind == budget.TimeoutKindWall || tc.Kind == string(termreason.WallTimeout) {
+				code = termreason.WallTimeout
+			}
+			src = tc.Source
+		}
+		if term.CancelReason == string(termreason.WallTimeout) {
+			code = termreason.WallTimeout
+		}
+		if term.CancelReason == string(termreason.TurnTimeout) {
+			code = termreason.TurnTimeout
+		}
+		if src == "" {
+			src = termreason.DefaultSource(code)
+		}
+		var msg string
+		switch {
+		case tc != nil && code == termreason.WallTimeout:
+			msg = budget.FormatBudgetError(nil, tc)
+		case tc != nil:
+			msg = tc.Error()
+		default:
+			msg = (&termreason.Cause{Code: code, Source: src, Detail: "context deadline exceeded"}).Error()
+		}
+		// cause 用 errors.Join 保留 TimeoutCause 与原始 ctxErr（errors.Is DeadlineExceeded 双保险）。
+		joined := errors.Join(append([]error{ctxErr}, errList...)...)
+		return termreason.NewReasonError(code, src, msg, firstErr(joined))
+	}
+
+	// 错误链已携带显式 *termreason.ReasonError / *termreason.Cause（例如 session_rc 上游收口）：
+	// 直接透传/包装，保留原 Unwrap 链。
+	for _, e := range []error{streamErr, term.Error, ctxErr} {
+		if e == nil {
+			continue
+		}
+		var re *termreason.ReasonError
+		if errors.As(e, &re) && re != nil && re.Code != "" {
+			msg := re.Error()
+			if term.Reason != "" && term.Reason != "aborted" && term.Reason != "aborted_streaming" && !strings.Contains(msg, "reason=") {
+				msg = msg + " (reason=" + term.Reason + ")"
+			}
+			if re.Msg != "" && term.Reason == "" {
+				return re
+			}
+			return termreason.NewReasonError(re.Code, re.Source, msg, e)
+		}
+		var rc *termreason.Cause
+		if errors.As(e, &rc) && rc != nil && rc.Code != "" {
+			src := rc.Source
+			if src == "" {
+				src = termreason.DefaultSource(rc.Code)
+			}
+			return termreason.NewReasonError(rc.Code, src, rc.Error(), e)
+		}
+	}
+
+	if term.CancelReason != "" && termreason.IsValidCode(term.CancelReason) {
+		code := termreason.Code(term.CancelReason)
+		return buildCodeReasonError(code, "", limit, term.Reason, firstErr())
+	}
+
+	if ctxErr != nil {
+		// 非 deadline 的 ctx 结束（通常为 context.Canceled）且无自定义 cause：parent_cancel（§3.3.2）。
+		return buildCodeReasonError(termreason.ParentCancel, "", limit, term.Reason, firstErr())
 	}
 	if term.Reason == "cancelled" || errors.Is(term.Error, context.Canceled) {
 		return context.Canceled
 	}
+	if term.Reason == "max_turns" {
+		return buildCodeReasonError(termreason.MaxTurns, "", limit, term.Reason, firstErr())
+	}
+
+	// 上游哨兵分类：先首字节超时，再共享重试预算耗尽（RISK-13 / §3.3.2-5）。
+	for _, e := range []error{streamErr, term.Error} {
+		if e == nil {
+			continue
+		}
+		if errors.Is(e, api.ErrFirstTokenTimeout) || strings.Contains(e.Error(), api.ErrFirstTokenTimeout.Error()) {
+			msg := "first_byte_timeout"
+			if s := strings.TrimSpace(e.Error()); s != "" {
+				msg += ": " + s
+			}
+			return termreason.NewReasonError(termreason.FirstByteTimeout, termreason.DefaultSource(termreason.FirstByteTimeout), msg, e)
+		}
+	}
+	for _, e := range []error{streamErr, term.Error} {
+		if e == nil {
+			continue
+		}
+		if errors.Is(e, api.ErrRetryBudgetExhausted) || strings.Contains(e.Error(), api.ErrRetryBudgetExhausted.Error()) {
+			msg := "upstream_error:llm_retry_budget_exhausted: " + strings.TrimSpace(e.Error())
+			return termreason.NewReasonError(termreason.UpstreamError, termreason.DefaultSource(termreason.UpstreamError), msg, e)
+		}
+	}
+
 	if term.Reason != "" && term.Reason != "completed" {
 		msg := term.Reason
 		if term.Error != nil {
@@ -2959,3 +3124,48 @@ func resolveStreamRunError(ctxErr error, term types.Terminal, maxTurnsCfg int, s
 	}
 	return nil
 }
+
+func causeAsTimeout(e error) (*budget.TimeoutCause, bool) {
+	var tc *budget.TimeoutCause
+	if errors.As(e, &tc) && tc != nil {
+		return tc, true
+	}
+	return nil, false
+}
+
+func buildCodeReasonError(code termreason.Code, source string, maxTurnsLimit int, terminalReason string, cause error) *termreason.ReasonError {
+	if source == "" {
+		source = termreason.DefaultSource(code)
+	}
+	var msg string
+	switch code {
+	case termreason.MaxTurns:
+		if maxTurnsLimit > 0 {
+			msg = fmt.Sprintf("max_turns_exhausted:%d(limit=%d): 已达到最大轮数上限(%d)，任务未完成", maxTurnsLimit, maxTurnsLimit, maxTurnsLimit)
+		} else {
+			msg = "max_turns_exhausted: 已达到最大轮数上限，任务未完成"
+		}
+	case termreason.MaxTokens:
+		msg = "max_tokens_exhausted"
+		if cause != nil && cause != context.Canceled {
+			msg += ": " + cause.Error()
+		}
+	case termreason.TurnTimeout, termreason.WallTimeout:
+		detail := "context deadline exceeded"
+		if cause != nil && cause != context.Canceled && cause != context.DeadlineExceeded {
+			detail = cause.Error()
+		}
+		msg = (&termreason.Cause{Code: code, Source: source, Detail: detail}).Error()
+	default:
+		msg = (&termreason.Cause{Code: code, Source: source}).Error()
+	}
+	// 保留 t.Reason 兼容段（§3.3.3），供仍按 reason 文本排障的工具与日志检索使用。
+	if terminalReason != "" && code != termreason.MaxTurns {
+		msg += " (reason=" + terminalReason + ")"
+	}
+	if cause == nil && (code == termreason.UserCancel || code == termreason.ShutdownDrain || code == termreason.ParentCancel) {
+		cause = context.Canceled
+	}
+	return termreason.NewReasonError(code, source, msg, cause)
+}
+

@@ -7,7 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/engine/internal_hook"
+	"github.com/anthropic/claude-go/pkg/termreason"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -127,6 +129,32 @@ func (sm *SessionManager) ReserveAndRunStream(ctx context.Context, id string, bl
 		if runErr == nil {
 			runErr = ctxErr
 		}
+		// 保留 context.Cause(runCtx)（TimeoutCause / termreason.Cause / ReasonError）与部分回复，
+		// 同时通过 errors.Is 链保持 ctxErr 可判（§3.3.3 G13）。裸 cancel 且无自定义 cause 时，
+		// 保持 legacy 返回裸 ctxErr 让上层 classifyNativeTurnEnd 走原有分支（flag off 行为不变）。
+		rawCause := context.Cause(runCtx)
+		if typedCtxEndCause(rawCause) {
+			code := termreason.FromContext(runCtx)
+			if code == "" {
+				if errors.Is(ctxErr, context.DeadlineExceeded) {
+					code = termreason.TurnTimeout
+				} else {
+					code = termreason.ParentCancel
+				}
+			}
+			src := termreason.SourceOf(runCtx, runCtx, code)
+			msg := rawCause.Error()
+			var tc *budget.TimeoutCause
+			if errors.As(rawCause, &tc) && tc != nil {
+				if code == termreason.WallTimeout {
+					msg = budget.FormatBudgetError(nil, tc)
+				} else {
+					msg = tc.Error()
+				}
+			}
+			joined := errors.Join(rawCause, ctxErr, runErr)
+			return reply, runID, termreason.NewReasonError(code, src, msg, joined)
+		}
 		return reply, runID, ctxErr
 	}
 	// 流正常排空不等于业务成功：max_turns 耗尽 / run 预算耗尽 / 异常终态只写在
@@ -140,6 +168,24 @@ func (sm *SessionManager) ReserveAndRunStream(ctx context.Context, id string, bl
 		return reply, runID, termErr
 	}
 	return reply, runID, runErr
+}
+
+// typedCtxEndCause 判断 context.Cause 是否为携带业务归因的自定义 cause
+// （区别于裸 context.Canceled 或 context.DeadlineExceeded）。
+func typedCtxEndCause(cause error) bool {
+	if cause == nil || cause == context.Canceled || cause == context.DeadlineExceeded {
+		return false
+	}
+	var tc *budget.TimeoutCause
+	if errors.As(cause, &tc) && tc != nil {
+		return true
+	}
+	var rc *termreason.Cause
+	if errors.As(cause, &rc) && rc != nil {
+		return true
+	}
+	var re *termreason.ReasonError
+	return errors.As(cause, &re) && re != nil
 }
 
 // LastRunTurnCount 返回指定会话最近一次引擎 run 推进到的模型轮数（供 native RC 如实填 numTurns）。
