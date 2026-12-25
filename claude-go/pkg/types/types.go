@@ -461,6 +461,10 @@ type TaskBudget struct {
 type Terminal struct {
 	Reason string `json:"reason"`
 	Error  error  `json:"-"`
+	// CancelReason 结构化终止/取消原因码（§3.3.3，10 码之一）；正常 completed 为空。
+	CancelReason string `json:"cancelReason,omitempty"`
+	// MaxTurnsLimit Reason == "max_turns" 时本次循环实际生效的轮数上限（§3.3.3），避免上层误读 Config.MaxTurns。
+	MaxTurnsLimit int `json:"maxTurnsLimit,omitempty"`
 }
 
 // Continue 表示 queryLoop 继续迭代的原因
