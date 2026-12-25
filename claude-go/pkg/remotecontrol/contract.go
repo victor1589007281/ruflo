@@ -411,6 +411,12 @@ type TurnRunResult struct {
 	ErrText      string `json:"error,omitempty"`
 	InputTokens  int    `json:"inputTokens,omitempty"`
 	OutputTokens int    `json:"outputTokens,omitempty"`
+	// CancelReason 是向后兼容新增的非 completed 终态原因码（omitempty，旧消费者忽略即可）：
+	//   timeout | user_interrupt | parent_cancel | runner_disposed | cancelled
+	// 用于区分「超时 / 用户主动停止 / 父上下文取消」，不新增 Status 枚举值。
+	CancelReason string `json:"cancelReason,omitempty"`
+	// TimedOut 仅在回合因 context.DeadlineExceeded 超时结束时为 true（omitempty）。
+	TimedOut bool `json:"timedOut,omitempty"`
 }
 
 // 内部桥 DTO（独立 loopback listener 上使用）。
