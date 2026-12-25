@@ -22,17 +22,20 @@ package codeintel
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,9 +51,188 @@ const (
 	semanticDefaultTopN   = 8
 	semanticMaxTopN       = 25
 	ngramVectorDims       = 1024
-	semanticEmbedBatch    = 32
 	semanticEmbedTimeout  = 60 * time.Second
 )
+
+// 语义构建与限速环境变量（每次调用动态读取，默认值严格对齐线上保护 memd 的预算）。
+const (
+	semanticEmbedBatchEnv        = "CODEINTEL_SEMANTIC_EMBED_BATCH"        // 默认 16
+	semanticBatchIntervalMsEnv   = "CODEINTEL_SEMANTIC_BATCH_INTERVAL_MS"  // 默认 120ms，0 关闭
+	semanticSyncMaxPendingEnv    = "CODEINTEL_SEMANTIC_SYNC_MAX_PENDING"   // 默认 64，超过走后台
+	semanticBgTimeoutSecEnv      = "CODEINTEL_SEMANTIC_BG_TIMEOUT_SEC"     // 默认 1800s
+	semanticCheckpointBatchesEnv = "CODEINTEL_SEMANTIC_CHECKPOINT_BATCHES" // 默认每 8 批 checkpoint
+	semanticBgRetrySecEnv        = "CODEINTEL_SEMANTIC_BG_RETRY_SEC"       // 默认失败后 30s 退避重试
+	semanticCacheDirEnv          = "CODEINTEL_SEMANTIC_CACHE_DIR"
+)
+
+func semanticEnvInt(key string, def int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func semanticEmbedBatchSize() int {
+	n := semanticEnvInt(semanticEmbedBatchEnv, 16)
+	if n <= 0 {
+		return 16
+	}
+	return n
+}
+
+func semanticBatchInterval() time.Duration {
+	ms := semanticEnvInt(semanticBatchIntervalMsEnv, 120)
+	if ms <= 0 {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func semanticSyncMaxPending() int {
+	n := semanticEnvInt(semanticSyncMaxPendingEnv, 64)
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+func semanticBgTimeout() time.Duration {
+	sec := semanticEnvInt(semanticBgTimeoutSecEnv, 1800)
+	if sec <= 0 {
+		sec = 1800
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func semanticCheckpointBatches() int {
+	n := semanticEnvInt(semanticCheckpointBatchesEnv, 8)
+	if n <= 0 {
+		n = 8
+	}
+	return n
+}
+
+func semanticBgRetryBackoff() time.Duration {
+	sec := semanticEnvInt(semanticBgRetrySecEnv, 30)
+	if sec < 0 {
+		sec = 0
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// sleepWithContext 可被取消/超时打断的 sleep；d<=0 时立即检查 ctx 后返回。
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// embedBatchContext 优先使用支持 ctx 的 EmbedContext，让后台超时能打断在途 Ollama 请求。
+func embedBatchContext(ctx context.Context, p EmbeddingProvider, texts []string) ([][]float32, error) {
+	if ec, ok := p.(interface {
+		EmbedContext(context.Context, []string) ([][]float32, error)
+	}); ok {
+		return ec.EmbedContext(ctx, texts)
+	}
+	return p.Embed(texts)
+}
+
+// ============================================================================
+// 后台构建 singleflight 状态（进程级按 repo 去重，跨 NewEngine 实例共享）
+// ============================================================================
+
+type semanticBgState struct {
+	mu        sync.Mutex
+	running   bool
+	cancel    context.CancelFunc
+	lastError string
+	nextRetry time.Time
+}
+
+var semanticBgRegistry = struct {
+	sync.Mutex
+	m map[string]*semanticBgState
+}{m: make(map[string]*semanticBgState)}
+
+func getSemanticBgState(repo string) *semanticBgState {
+	key := filepath.Clean(repo)
+	semanticBgRegistry.Lock()
+	defer semanticBgRegistry.Unlock()
+	st, ok := semanticBgRegistry.m[key]
+	if !ok {
+		st = &semanticBgState{}
+		semanticBgRegistry.m[key] = st
+	}
+	return st
+}
+
+func semanticBgStatus(st *semanticBgState) (running bool, lastErr string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.running, st.lastError
+}
+
+// tryStartSemanticBg 单飞启动后台构建：同一 repo 同一时刻最多一个 goroutine。
+// 即使调用方刚读到 running=false，这里也在锁内二次检查，防并发查询双跑。
+func tryStartSemanticBg(st *semanticBgState, fn func(ctx context.Context) error) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.running || time.Now().Before(st.nextRetry) {
+		return st.running
+	}
+	bgCtx, cancel := context.WithTimeout(context.Background(), semanticBgTimeout())
+	st.running = true
+	st.cancel = cancel
+	go func() {
+		err := fn(bgCtx)
+		cancel()
+		st.mu.Lock()
+		st.running = false
+		st.cancel = nil
+		if err != nil {
+			st.lastError = err.Error()
+			st.nextRetry = time.Now().Add(semanticBgRetryBackoff())
+			log.Printf("[codeintel] semantic background build failed: %v", err)
+		} else {
+			st.lastError = ""
+			st.nextRetry = time.Time{}
+		}
+		st.mu.Unlock()
+	}()
+	return true
+}
+
+func closeAllSemanticBackgroundBuilds() {
+	semanticBgRegistry.Lock()
+	list := make([]*semanticBgState, 0, len(semanticBgRegistry.m))
+	for _, st := range semanticBgRegistry.m {
+		list = append(list, st)
+	}
+	semanticBgRegistry.Unlock()
+	for _, st := range list {
+		st.mu.Lock()
+		if st.cancel != nil {
+			st.cancel()
+		}
+		st.mu.Unlock()
+	}
+}
 
 // ============================================================================
 // 语料：符号文档
@@ -254,8 +436,18 @@ func newOllamaProvider() *ollamaProvider {
 func (p *ollamaProvider) Name() string { return "ollama:" + p.model }
 
 func (p *ollamaProvider) Embed(texts []string) ([][]float32, error) {
+	return p.EmbedContext(context.Background(), texts)
+}
+
+// EmbedContext 与 Embed 相同，但携带 ctx 以便后台构建超时/停机时能中断在途 HTTP。
+func (p *ollamaProvider) EmbedContext(ctx context.Context, texts []string) ([][]float32, error) {
 	body, _ := json.Marshal(map[string]interface{}{"model": p.model, "input": texts})
-	resp, err := p.hc.Post(p.base+"/api/embed", "application/json", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base+"/api/embed", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -413,10 +605,14 @@ type semanticIndex struct {
 }
 
 // semanticCacheDir 返回语义索引缓存目录；CODEINTEL_SEMANTIC_CACHE_DIR 非空时优先使用外部目录，
-// 避免在目标仓库工作区落盘。默认仍为 <repo>/.claude-code-intel。
+// 避免在目标仓库工作区落盘。agentdb 向量后端模式下未设置该 env 时也回退到仓外默认状态目录，
+// 绝不在被索引 git 仓库内创建缓存或 manifest；仅本地 JSON 模式保留 <repo>/.claude-code-intel 默认。
 func semanticCacheDir(repoPath string) string {
-	if dir := strings.TrimSpace(os.Getenv("CODEINTEL_SEMANTIC_CACHE_DIR")); dir != "" {
+	if dir := strings.TrimSpace(os.Getenv(semanticCacheDirEnv)); dir != "" {
 		return dir
+	}
+	if useAgentDBVectorStore() {
+		return filepath.Join(defaultCodeIntelStateDir(), "semantic-cache")
 	}
 	return filepath.Join(repoPath, vectorCacheDir)
 }
@@ -533,8 +729,9 @@ func buildSemanticIndex(repoPath string, old *semanticIndex, provider EmbeddingP
 			pending = append(pending, i)
 		}
 	}
-	for start := 0; start < len(pending); start += semanticEmbedBatch {
-		end := start + semanticEmbedBatch
+	batchSize := semanticEmbedBatchSize()
+	for start := 0; start < len(pending); start += batchSize {
+		end := start + batchSize
 		if end > len(pending) {
 			end = len(pending)
 		}
@@ -617,14 +814,28 @@ func (e *Engine) SemanticSearch(query string, topN int) (*QueryResult, error) {
 	if useAgentDBVectorStore() {
 		return e.semanticSearchAgentDB(query, topN)
 	}
-	lock := semanticLock(e.repoPath)
-	lock.Lock()
-	defer lock.Unlock()
-
+	repo := filepath.Clean(e.repoPath)
 	provider, providerNote, perr := selectProvider(&http.Client{Timeout: 3 * time.Second})
 	if perr != nil {
 		return nil, perr
 	}
+	bgState := getSemanticBgState(repo)
+	bgRunning, bgErr := semanticBgStatus(bgState)
+
+	// 先估算待嵌入增量，决定是否转后台非阻塞冷构建。
+	docs, scanErr := extractSymbolDocs(e.repoPath)
+	if scanErr == nil && (bgRunning || docsNeedBackgroundBuild(repo, provider, docs)) {
+		if !bgRunning {
+			bgRunning = tryStartSemanticBg(bgState, e.localBackgroundBuildFn(provider))
+		}
+		_, bgErr = semanticBgStatus(bgState)
+		return e.localCachedSearchResult(query, topN, provider, providerNote, docs, bgRunning, bgErr, start)
+	}
+
+	lock := semanticLock(e.repoPath)
+	lock.Lock()
+	defer lock.Unlock()
+
 	old, lerr := loadSemanticIndex(e.repoPath)
 	cacheWarn := ""
 	if lerr != nil {
@@ -674,4 +885,145 @@ func (e *Engine) SemanticSearch(query string, topN int) (*QueryResult, error) {
 	}
 	qr := &QueryResult{QueryType: "semantic", Results: resMap, LatencyMs: time.Since(start).Milliseconds()}
 	return qr, nil
+}
+
+// localPendingStats 统计本地缓存模式下未命中缓存向量的符号数。
+func localPendingStats(repoPath string, provider EmbeddingProvider, docs []SymbolDoc) (pending, reused int) {
+	old, err := loadSemanticIndex(repoPath)
+	if err != nil || old == nil || old.Provider != provider.Name() {
+		return len(docs), 0
+	}
+	known := make(map[string]bool, len(old.Symbols))
+	for _, s := range old.Symbols {
+		known[s.Hash] = true
+	}
+	for _, d := range docs {
+		if known[d.Hash] {
+			reused++
+		} else {
+			pending++
+		}
+	}
+	return pending, reused
+}
+
+func docsNeedBackgroundBuild(repoPath string, provider EmbeddingProvider, docs []SymbolDoc) bool {
+	pending, _ := localPendingStats(repoPath, provider, docs)
+	return pending > semanticSyncMaxPending()
+}
+
+// localBackgroundBuildFn 构造本地索引后台构建任务：独立 context（不随查询 HTTP 取消），
+// 批次间限速 sleep，完成后原子落盘 semantic_index.json。
+func (e *Engine) localBackgroundBuildFn(provider EmbeddingProvider) func(ctx context.Context) error {
+	repoPath := e.repoPath
+	return func(ctx context.Context) error {
+		old, err := loadSemanticIndex(repoPath)
+		if err != nil {
+			old = nil
+		}
+		docs, err := extractSymbolDocs(repoPath)
+		if err != nil {
+			return err
+		}
+		oldVec := map[string][]float32{}
+		if old != nil && old.Provider == provider.Name() {
+			for i, d := range old.Symbols {
+				oldVec[d.Hash] = old.Vectors[i]
+			}
+		}
+		idx := &semanticIndex{Provider: provider.Name(), BuiltAt: time.Now(), Symbols: docs, Vectors: make([][]float32, len(docs))}
+		var pending []int
+		for i, d := range docs {
+			if v, ok := oldVec[d.Hash]; ok {
+				idx.Vectors[i] = v
+				idx.ReusedVec++
+			} else {
+				pending = append(pending, i)
+			}
+		}
+		batchSize := semanticEmbedBatchSize()
+		for start := 0; start < len(pending); start += batchSize {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			end := start + batchSize
+			if end > len(pending) {
+				end = len(pending)
+			}
+			texts := make([]string, end-start)
+			for j, bi := range pending[start:end] {
+				texts[j] = docs[bi].embedText()
+			}
+			vecs, err := embedBatchContext(ctx, provider, texts)
+			if err != nil {
+				return fmt.Errorf("后台 embed 批次 %d-%d 失败: %w", start, end, err)
+			}
+			if len(vecs) != len(texts) {
+				return fmt.Errorf("后台 embed 返回数量 %d 与输入 %d 不一致", len(vecs), len(texts))
+			}
+			for j, bi := range pending[start:end] {
+				idx.Vectors[bi] = vecs[j]
+			}
+			if end < len(pending) {
+				if err := sleepWithContext(ctx, semanticBatchInterval()); err != nil {
+					return err
+				}
+			}
+		}
+		idx.DocCount = len(docs)
+		if semanticIndexContentEqual(old, idx) {
+			return nil
+		}
+		raw, err := json.Marshal(idx)
+		if err != nil {
+			return err
+		}
+		return writeJSONAtomicFile(semanticIndexPath(repoPath), raw)
+	}
+}
+
+// localCachedSearchResult 后台构建期间用当前已落盘的本地索引立即作答（不抢 semanticLock）。
+func (e *Engine) localCachedSearchResult(query string, topN int, provider EmbeddingProvider, providerNote string, docs []SymbolDoc, building bool, bgErr string, start time.Time) (*QueryResult, error) {
+	pending, _ := localPendingStats(e.repoPath, provider, docs)
+	hits := make([]SemanticHit, 0, topN)
+	reused := 0
+	old, _ := loadSemanticIndex(e.repoPath)
+	if old != nil && len(old.Symbols) > 0 {
+		qv, err := embedBatchContext(context.Background(), provider, []string{query})
+		if err != nil || len(qv) == 0 || len(qv[0]) == 0 {
+			return nil, fmt.Errorf("查询嵌入失败: %w", err)
+		}
+		if old.Provider == provider.Name() {
+			reused = old.ReusedVec
+			type scored struct {
+				i int
+				s float64
+			}
+			all := make([]scored, 0, len(old.Symbols))
+			for i := range old.Symbols {
+				if len(old.Vectors[i]) == 0 {
+					continue
+				}
+				all = append(all, scored{i, cosineVec(qv[0], old.Vectors[i])})
+			}
+			sort.Slice(all, func(a, b int) bool { return all[a].s > all[b].s })
+			for _, sc := range all[:min(topN, len(all))] {
+				d := old.Symbols[sc.i]
+				hits = append(hits, SemanticHit{Name: d.Name, Kind: d.Kind, File: d.File, Line: d.Line,
+					Score: math.Round(sc.s*1000) / 1000, Doc: d.Doc})
+			}
+		}
+	}
+	resMap := map[string]interface{}{
+		"hits": hits, "corpus": len(docs), "provider": provider.Name(),
+		"reused_vectors": reused, "building": building, "pending": pending,
+		"note": "候选非证据：命中需回 navigate/find_refs/源码行为行核实",
+	}
+	if bgErr != "" {
+		resMap["build_error"] = bgErr
+	}
+	if providerNote != "" {
+		resMap["provider_note"] = providerNote
+	}
+	return &QueryResult{QueryType: "semantic", Results: resMap, LatencyMs: time.Since(start).Milliseconds()}, nil
 }

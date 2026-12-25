@@ -6,7 +6,10 @@
 // 负责用自己的格式化器(safeMCPResult / safeMap 等)渲染结果。
 package codeintel
 
-import "sync"
+import (
+	"context"
+	"sync"
+)
 
 // IndexOutcome 一次全量索引的原始结果, 供各入口统一执行、各自格式化。
 type IndexOutcome struct {
@@ -20,11 +23,16 @@ type IndexOutcome struct {
 // 两者相互独立故并行执行(此前 builtin 并行、MCP 串行, 现统一为并行)。
 // 调用方负责按各自上下文构造 gn/gf(IndexBaseDir、MaxHeapMB 等)。
 func RunIndex(gn *GitNexus, gf *Graphify) IndexOutcome {
+	return RunIndexContext(context.Background(), gn, gf)
+}
+
+// RunIndexContext 与 RunIndex 相同，但把 ctx 透传给 gitnexus 与 graphify 子进程。
+func RunIndexContext(ctx context.Context, gn *GitNexus, gf *Graphify) IndexOutcome {
 	var o IndexOutcome
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); o.GitNexus, o.GNErr = gn.Analyze() }()
-	go func() { defer wg.Done(); o.Graphify, o.GFErr = gf.Update(true) }()
+	go func() { defer wg.Done(); o.GitNexus, o.GNErr = gn.AnalyzeContext(ctx) }()
+	go func() { defer wg.Done(); o.Graphify, o.GFErr = gf.UpdateContext(ctx, true) }()
 	wg.Wait()
 	return o
 }

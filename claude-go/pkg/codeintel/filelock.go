@@ -10,6 +10,7 @@
 package codeintel
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -29,6 +30,14 @@ type FileLock struct {
 // lockRoot 为锁目录，key 为逻辑锁标识（如 repo/branch），内部哈希为锁文件名，
 // 避免 key 直接做文件名带来的路径穿越与长度问题。
 func AcquireFileLock(lockRoot, key string, timeout time.Duration) (*FileLock, error) {
+	return AcquireFileLockContext(context.Background(), lockRoot, key, timeout)
+}
+
+// AcquireFileLockContext 与 AcquireFileLock 相同，但支持 ctx 取消立即放弃排队等锁。
+func AcquireFileLockContext(ctx context.Context, lockRoot, key string, timeout time.Duration) (*FileLock, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if lockRoot == "" {
 		return nil, fmt.Errorf("filelock: empty lock root")
 	}
@@ -59,7 +68,14 @@ func AcquireFileLock(lockRoot, key string, timeout time.Duration) (*FileLock, er
 			f.Close()
 			return nil, fmt.Errorf("filelock: acquire %q timed out after %s", key, timeout)
 		}
-		time.Sleep(100 * time.Millisecond)
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			f.Close()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
 }
 
@@ -84,10 +100,15 @@ func (im *IndexManager) locksDir() string {
 // graphify update，保证同一仓库分支的写操作多实例间串行。
 // 返回的 FileLock 需由调用方 defer Release()。
 func (im *IndexManager) LockRepo(repoPath string) (*FileLock, error) {
+	return im.LockRepoContext(context.Background(), repoPath)
+}
+
+// LockRepoContext 同 LockRepo，但支持 ctx 取消中断最长 2 分钟的等锁过程。
+func (im *IndexManager) LockRepoContext(ctx context.Context, repoPath string) (*FileLock, error) {
 	name := repoNameFromPath(repoPath)
 	branch, _, _ := currentGitInfo(repoPath)
 	if branch == "" || branch == "HEAD" {
 		branch = "unknown"
 	}
-	return AcquireFileLock(im.locksDir(), name+"/"+branch, 2*time.Minute)
+	return AcquireFileLockContext(ctx, im.locksDir(), name+"/"+branch, 2*time.Minute)
 }

@@ -87,6 +87,14 @@ type MCPServerV2 struct {
 	IndexBaseDir string
 	Engine       *Engine
 	GitNexusCfg  *GitNexusConfig
+
+	// AsyncExecutor 仅用于测试注入 fake 执行器；为 nil 时调用真实 executeToolWithContext。
+	AsyncExecutor func(ctx context.Context, name string, args map[string]any) (resultText string, isError bool, err error)
+
+	asyncMu      sync.Mutex
+	asyncTasks   map[string]*AsyncToolTask
+	asyncByKey   map[string]string
+	asyncLoaded  bool
 }
 
 // NewMCPServerV2 创建 MCP 服务器（V2）。
@@ -168,6 +176,21 @@ func NewHTTPTransport(addr string) MCPTransport {
 	return &httpTransport{addr: addr}
 }
 
+// registerAsyncTaskRoutes 在 async_tasks.go 定义；buildHTTPMux 集中 HTTP 模式路由。
+func (s *MCPServerV2) buildHTTPMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	// 2026-07-28 无状态单端点: 路由经 Mcp-Method 头 / body method, 版本经
+	// MCP-Protocol-Version 头 / _meta, 响应为 JSON-RPC 信封。
+	mux.HandleFunc("/mcp", s.handleHTTPMCP)
+	// 兼容旧客户端 (2024-11-05 / 2025-11-25 裸端点)。
+	mux.HandleFunc("/mcp/v1/initialize", s.handleHTTPInitialize)
+	mux.HandleFunc("/mcp/v1/tools/list", s.handleHTTPToolsList)
+	mux.HandleFunc("/mcp/v1/tools/call", s.handleHTTPToolsCall)
+	mux.HandleFunc("/mcp/v1/health", s.handleHTTPHealth)
+	s.registerAsyncTaskRoutes(mux)
+	return mux
+}
+
 // Name 返回传输层名称 "http"。
 func (t *httpTransport) Name() string { return "http" }
 
@@ -176,15 +199,7 @@ func (t *httpTransport) Name() string { return "http" }
 // 注意：addr 配成 "127.0.0.1:0" 时端口由内核分配, 真实地址要等 Listen 之后才写回 t.addr,
 // 因此调用方必须在 Run 起来之后经 Addr() 读取 —— 启动前拿到的是配置值而不是实际端口。
 func (t *httpTransport) Run(srv *MCPServerV2) error {
-	mux := http.NewServeMux()
-	// 2026-07-28 无状态单端点: 路由经 Mcp-Method 头 / body method, 版本经
-	// MCP-Protocol-Version 头 / _meta, 响应为 JSON-RPC 信封。
-	mux.HandleFunc("/mcp", srv.handleHTTPMCP)
-	// 兼容旧客户端 (2024-11-05 / 2025-11-25 裸端点)。
-	mux.HandleFunc("/mcp/v1/initialize", srv.handleHTTPInitialize)
-	mux.HandleFunc("/mcp/v1/tools/list", srv.handleHTTPToolsList)
-	mux.HandleFunc("/mcp/v1/tools/call", srv.handleHTTPToolsCall)
-	mux.HandleFunc("/mcp/v1/health", srv.handleHTTPHealth)
+	mux := srv.buildHTTPMux()
 
 	t.server = &http.Server{
 		Addr:              t.addr,
@@ -267,6 +282,7 @@ func (t *sseTransport) Run(srv *MCPServerV2) error {
 	mux.HandleFunc("/mcp/v1/events", t.handleSSEEvents)
 	mux.HandleFunc("/mcp/v1/tools/call", srv.handleSSEToolsCall(t))
 	mux.HandleFunc("/mcp/v1/health", srv.handleHTTPHealth)
+	srv.registerAsyncTaskRoutes(mux)
 
 	t.server = &http.Server{
 		Addr:              t.addr,
@@ -711,6 +727,10 @@ func estimateRepoSize(repoPath string) (fileCount int, sourceMB int) {
 // withRepoLock 为"同一仓库分支"获取跨进程排他锁（多实例共享 PV 场景）。
 // 返回的释放函数供 defer；未启用集中索引（IndexBaseDir 为空）时为 no-op。
 func (s *MCPServerV2) withRepoLock(repoPath string) (func(), error) {
+	return s.withRepoLockContext(context.Background(), repoPath)
+}
+
+func (s *MCPServerV2) withRepoLockContext(ctx context.Context, repoPath string) (func(), error) {
 	if s.IndexBaseDir == "" {
 		return func() {}, nil
 	}
@@ -718,7 +738,7 @@ func (s *MCPServerV2) withRepoLock(repoPath string) (func(), error) {
 	if im == nil {
 		return func() {}, nil
 	}
-	lk, err := im.LockRepo(repoPath)
+	lk, err := im.LockRepoContext(ctx, repoPath)
 	if err != nil {
 		return func() {}, fmt.Errorf("acquire repo lock: %w", err)
 	}
@@ -730,6 +750,16 @@ func (s *MCPServerV2) withRepoLock(repoPath string) (func(), error) {
 // 注意：整段执行被 withRepoLock 串行化, 且锁的粒度是「同一仓库」而不是全局 ——
 // 多实例共享 PV 时, 不同仓库可并行, 同仓库只能有一个索引进程。
 func (s *MCPServerV2) toolInit(args json.RawMessage) (string, bool) {
+	return s.toolInitContext(context.Background(), args)
+}
+
+func (s *MCPServerV2) toolInitContext(ctx context.Context, args json.RawMessage) (string, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err.Error(), true
+	}
 	var in struct {
 		RepoPath string `json:"repo_path"`
 		Force    bool   `json:"force"`
@@ -737,7 +767,7 @@ func (s *MCPServerV2) toolInit(args json.RawMessage) (string, bool) {
 	if err := json.Unmarshal(args, &in); err != nil {
 		return fmt.Sprintf("parse error: %v", err), true
 	}
-	release, err := s.withRepoLock(in.RepoPath)
+	release, err := s.withRepoLockContext(ctx, in.RepoPath)
 	if err != nil {
 		return err.Error(), true
 	}
@@ -751,9 +781,13 @@ func (s *MCPServerV2) toolInit(args json.RawMessage) (string, bool) {
 	gf := NewGraphify(in.RepoPath)
 	gf.IndexBaseDir = s.IndexBaseDir
 
-	o := RunIndex(gn, gf)
+	o := RunIndexContext(ctx, gn, gf)
+	status := o.StatusOr("initialized")
+	if ctx.Err() != nil {
+		status = "cancelled"
+	}
 	result := map[string]interface{}{
-		"status":         o.StatusOr("initialized"),
+		"status":         status,
 		"repo_path":      in.RepoPath,
 		"force":          in.Force,
 		"gitnexus":       safeMCPResult(o.GitNexus),
@@ -762,6 +796,9 @@ func (s *MCPServerV2) toolInit(args json.RawMessage) (string, bool) {
 		"graphify_error": errMCPString(o.GFErr),
 	}
 	out, _ := json.MarshalIndent(result, "", "  ")
+	if ctx.Err() != nil {
+		return string(out), true
+	}
 	return string(out), false
 }
 
@@ -770,6 +807,16 @@ func (s *MCPServerV2) toolInit(args json.RawMessage) (string, bool) {
 // 注意：GitNexus/Graphify 的 analyze 本身是增量语义, 所以这里没有单独的「增量」实现,
 // 差异仅在返回给模型的 status 文案 (initialized / updated)。
 func (s *MCPServerV2) toolUpdate(args json.RawMessage) (string, bool) {
+	return s.toolUpdateContext(context.Background(), args)
+}
+
+func (s *MCPServerV2) toolUpdateContext(ctx context.Context, args json.RawMessage) (string, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err.Error(), true
+	}
 	var in struct {
 		RepoPath string `json:"repo_path"`
 		Force    bool   `json:"force"`
@@ -777,7 +824,7 @@ func (s *MCPServerV2) toolUpdate(args json.RawMessage) (string, bool) {
 	if err := json.Unmarshal(args, &in); err != nil {
 		return fmt.Sprintf("parse error: %v", err), true
 	}
-	release, err := s.withRepoLock(in.RepoPath)
+	release, err := s.withRepoLockContext(ctx, in.RepoPath)
 	if err != nil {
 		return err.Error(), true
 	}
@@ -791,9 +838,13 @@ func (s *MCPServerV2) toolUpdate(args json.RawMessage) (string, bool) {
 	gf := NewGraphify(in.RepoPath)
 	gf.IndexBaseDir = s.IndexBaseDir
 
-	o := RunIndex(gn, gf)
+	o := RunIndexContext(ctx, gn, gf)
+	status := o.StatusOr("updated")
+	if ctx.Err() != nil {
+		status = "cancelled"
+	}
 	result := map[string]interface{}{
-		"status":         o.StatusOr("updated"),
+		"status":         status,
 		"repo_path":      in.RepoPath,
 		"force":          in.Force,
 		"gitnexus":       safeMCPResult(o.GitNexus),
@@ -802,6 +853,9 @@ func (s *MCPServerV2) toolUpdate(args json.RawMessage) (string, bool) {
 		"graphify_error": errMCPString(o.GFErr),
 	}
 	out, _ := json.MarshalIndent(result, "", "  ")
+	if ctx.Err() != nil {
+		return string(out), true
+	}
 	return string(out), false
 }
 
@@ -1078,7 +1132,7 @@ func (s *MCPServerV2) handleHTTPToolsCall(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	resultText, isError := s.executeTool(params.Name, params.Arguments)
+	resultText, isError, _ := s.executeToolContextRaw(context.Background(), params.Name, params.Arguments)
 	if isError && resultText == "" {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "tool not found: " + params.Name})
 		return
@@ -1098,9 +1152,10 @@ func (s *MCPServerV2) handleHTTPHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]interface{}{
-		"ok":      true,
-		"version": mcp.ProtocolVersion,
-		"time":    time.Now(),
+		"ok":         true,
+		"version":    mcp.ProtocolVersion,
+		"time":       time.Now(),
+		"asyncTasks": true,
 	}
 	if host, err := os.Hostname(); err == nil && host != "" {
 		resp["host"] = host
