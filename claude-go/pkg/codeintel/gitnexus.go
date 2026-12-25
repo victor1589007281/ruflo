@@ -4,6 +4,7 @@
 package codeintel
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -56,6 +57,17 @@ func (g *GitNexus) setupIndex() error {
 
 // Analyze 执行 gitnexus analyze（全量索引）。
 func (g *GitNexus) Analyze() (*QueryResult, error) {
+	return g.AnalyzeContext(context.Background())
+}
+
+// AnalyzeContext 同 Analyze，但允许上游 ctx 取消中断 analyze 子进程。
+func (g *GitNexus) AnalyzeContext(ctx context.Context) (*QueryResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := g.setupIndex(); err != nil {
 		return nil, fmt.Errorf("setup index: %w", err)
 	}
@@ -89,7 +101,7 @@ func (g *GitNexus) Analyze() (*QueryResult, error) {
 		args = append(args, "--force")
 	}
 	args = append(args, "--index-only", "--worker-timeout", "60", ".")
-	stdout, stderr, err := runWithTimeoutEnv(g.RepoPath, timeout, env, paths.NodePath, args...)
+	stdout, stderr, err := runWithTimeoutEnvContext(ctx, g.RepoPath, timeout, env, paths.NodePath, args...)
 	combined := append(stderr, '\n')
 	combined = append(combined, stdout...)
 	if err != nil {

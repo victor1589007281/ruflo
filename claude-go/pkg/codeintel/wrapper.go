@@ -241,7 +241,20 @@ func runWithTimeout(dir string, timeout time.Duration, name string, args ...stri
 // runWithTimeoutEnv 带超时和额外环境变量的命令执行。
 // env 中的条目会追加到当前进程环境变量之后（同名变量后出现的优先）。
 func runWithTimeoutEnv(dir string, timeout time.Duration, env []string, name string, args ...string) ([]byte, []byte, error) {
-	ctx, cancel := execTimeout(timeout)
+	return runWithTimeoutEnvContext(context.Background(), dir, timeout, env, name, args...)
+}
+
+// runWithTimeoutEnvContext 与 runWithTimeoutEnv 相同，但支持上游 ctx 取消：
+// parent 为 Background 时行为与原先完全一致（只受自身 timeout 约束），传入可取消 ctx 时
+// ctx 取消也会终止子进程并杀掉整个进程组。用于异步任务路径响应 cancel API。
+func runWithTimeoutEnvContext(parent context.Context, dir string, timeout time.Duration, env []string, name string, args ...string) ([]byte, []byte, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if err := parent.Err(); err != nil {
+		return nil, nil, err
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	if dir != "" {
@@ -259,6 +272,9 @@ func runWithTimeoutEnv(dir string, timeout time.Duration, env []string, name str
 	// 若因超时退出，强制杀死整个进程组（SIGKILL 给进程组）
 	if ctx.Err() != nil && cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	if ctx.Err() != nil && err != nil {
+		return stdout.Bytes(), stderr.Bytes(), fmt.Errorf("%w: %v", ctx.Err(), err)
 	}
 	return stdout.Bytes(), stderr.Bytes(), err
 }

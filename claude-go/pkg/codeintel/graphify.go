@@ -4,6 +4,7 @@
 package codeintel
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"time"
@@ -49,6 +50,17 @@ func (gf *Graphify) setupIndex() error {
 
 // Update 执行 graphify update（重新提取代码并更新图谱）。
 func (gf *Graphify) Update(force bool) (*QueryResult, error) {
+	return gf.UpdateContext(context.Background(), force)
+}
+
+// UpdateContext 同 Update，但允许上游 ctx 取消中断 update 子进程。
+func (gf *Graphify) UpdateContext(ctx context.Context, force bool) (*QueryResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := gf.setupIndex(); err != nil {
 		return nil, fmt.Errorf("setup index: %w", err)
 	}
@@ -61,7 +73,7 @@ func (gf *Graphify) Update(force bool) (*QueryResult, error) {
 	if force {
 		args = append(args, "--force")
 	}
-	stdout, stderr, err := runWithTimeout(gf.RepoPath, 30*time.Minute, paths.GraphifyPath, args...)
+	stdout, stderr, err := runWithTimeoutEnvContext(ctx, gf.RepoPath, 30*time.Minute, nil, paths.GraphifyPath, args...)
 	combined := append(stderr, '\n')
 	combined = append(combined, stdout...)
 	if err != nil {
