@@ -14,7 +14,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/feishu"
+	"github.com/anthropic/claude-go/pkg/termreason"
 )
 
 // detached.go — serve 端 detached Runner 代理（detachedProxy）与 ingest 路由 handler。
@@ -690,6 +692,25 @@ func (p *detachedProxy) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRe
 		case res := <-w.ch:
 			return res, nil
 		case <-ctx.Done():
+			if cancelReasonV1Enabled() {
+				st, code, src, msg := termreason.ClassifyTurnEnd(ctx, ctx.Err(), nil)
+				out := TurnRunResult{Status: st, NumTurns: 0}
+				if out.Status == "" {
+					out.Status = "cancelled"
+				}
+				if code != "" {
+					out.CancelReason = string(code)
+				}
+				if src != "" {
+					out.CancelSource = src
+				}
+				out.ErrText = msg
+				if out.ErrText == "" {
+					out.ErrText = ctx.Err().Error()
+				}
+				out.TimedOut = code == termreason.TurnTimeout || code == termreason.WallTimeout
+				return out, nil
+			}
 			return TurnRunResult{Status: "cancelled", NumTurns: 0, ErrText: ctx.Err().Error()}, nil
 		case <-ticker.C:
 			p.mu.Lock()
@@ -733,6 +754,51 @@ func (p *detachedProxy) Interrupt(ctx context.Context, mode string) error {
 		p.deps.Broker.CancelAll("interrupted", true)
 	}
 	return p.writeCommandLine(map[string]any{"cmd": "interrupt", "mode": mode})
+}
+
+// InterruptWithCause 实现 InterruptCauseRunner：把结构化取消原因经 stdin.log 透传给 detached supervisor。
+func (p *detachedProxy) InterruptWithCause(ctx context.Context, cause *termreason.Cause) error {
+	if !cancelReasonV1Enabled() || cause == nil {
+		mode := "interrupt"
+		return p.Interrupt(ctx, mode)
+	}
+	userInt := cause.Code == termreason.UserCancel
+	msg := map[string]any{
+		"cmd":    "interrupt",
+		"mode":   "stop",
+		"reason": string(cause.Code),
+		"source": orDefaultStr(cause.Source, termreason.DefaultSource(cause.Code)),
+	}
+	if cause.Limit != "" {
+		if sec, err := strconv.Atoi(strings.TrimSuffix(cause.Limit, "s")); err == nil && sec > 0 {
+			msg["timeoutSec"] = sec
+		}
+	}
+	if p.deps.Broker != nil {
+		p.deps.Broker.CancelAll("interrupted", userInt)
+	}
+	return p.writeCommandLine(msg)
+}
+
+// SetBudgetLimits 热更新下发给 supervisor 的平铺预算上限。
+func (p *detachedProxy) SetBudgetLimits(maxTurns, maxTokens int) {
+	if maxTurns < 0 {
+		maxTurns = 0
+	}
+	if maxTokens < 0 {
+		maxTokens = 0
+	}
+	p.mu.Lock()
+	p.cfg.MaxTurns = maxTurns
+	p.cfg.MaxTokens = maxTokens
+	p.mu.Unlock()
+}
+
+// SetBudgetContract 热更新下发给 supervisor 的默认预算契约。
+func (p *detachedProxy) SetBudgetContract(b *budget.Contract) {
+	p.mu.Lock()
+	p.cfg.Budget = b
+	p.mu.Unlock()
 }
 
 func (p *detachedProxy) Inject(messageID, text string) bool {
@@ -862,11 +928,17 @@ func detachedParseResultFrame(m map[string]any) (TurnRunResult, detachedResultDe
 	reply, _ := m["reply"].(string)
 	errText, _ := m["error"].(string)
 	status, _ := m["status"].(string)
+	cancelReason, _ := m["cancelReason"].(string)
+	cancelSource, _ := m["cancelSource"].(string)
+	timedOut, _ := m["timedOut"].(bool)
 	res := TurnRunResult{
-		Reply:    reply,
-		NumTurns: cliNumTurns(m["numTurns"]),
-		Status:   status,
-		ErrText:  errText,
+		Reply:        reply,
+		NumTurns:     cliNumTurns(m["numTurns"]),
+		Status:       status,
+		ErrText:      errText,
+		CancelReason: cancelReason,
+		CancelSource: cancelSource,
+		TimedOut:     timedOut,
 	}
 	switch res.Status {
 	case "completed", "failed", "cancelled":

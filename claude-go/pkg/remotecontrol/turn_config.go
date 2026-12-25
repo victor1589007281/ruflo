@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
+	"github.com/anthropic/claude-go/pkg/termreason"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -45,6 +48,11 @@ func turnValidateConfig(cfg SessionConfig) error {
 	}
 	if cfg.MaxTokens < 0 {
 		return fmt.Errorf("%w: maxTokens must be >= 0", ErrInvalidInput)
+	}
+	if cfg.Budget != nil {
+		if err := budget.Validate(cfg.Budget); err != nil {
+			return fmt.Errorf("%w: invalid budget: %v", ErrInvalidInput, err)
+		}
 	}
 	return nil
 }
@@ -118,6 +126,82 @@ func turnApplyPatch(base SessionConfig, patch ConfigPatch) (SessionConfig, bool)
 			changed = true
 		}
 	}
+	// BUDGET_CONTRACT_V1 开启时支持三态预算契约：更新会话默认 Budget，并同步平铺 legacy 投影。
+	// 单独传平铺 maxTurns/maxTokens 时也同步回 Budget.Bound（>0→bounded，0→inherit 清值语义）。
+	if budget.Enabled() {
+		if patch.Budget != nil {
+			if norm, err := budget.NormalizeAndValidate(patch.Budget); err == nil {
+				frozen := norm.FreezeEffective()
+				if !reflect.DeepEqual(out.Budget, frozen) {
+					out.Budget = frozen
+					changed = true
+				}
+				if patch.MaxTurns == nil {
+					switch norm.MaxTurns.Mode {
+					case budget.ModeBounded:
+						if v := norm.LegacyMaxTurns(); v != out.MaxTurns {
+							out.MaxTurns = v
+							changed = true
+						}
+					case budget.ModeUnlimited:
+						if out.MaxTurns != 0 {
+							out.MaxTurns = 0
+							changed = true
+						}
+					}
+				}
+				if patch.MaxTokens == nil {
+					switch norm.MaxTokens.Mode {
+					case budget.ModeBounded:
+						if v := norm.LegacyMaxTokens(); v != out.MaxTokens {
+							out.MaxTokens = v
+							changed = true
+						}
+					case budget.ModeUnlimited:
+						if out.MaxTokens != 0 {
+							out.MaxTokens = 0
+							changed = true
+						}
+					}
+				}
+			}
+		} else if out.Budget != nil {
+			updated := *out.Budget
+			dirty := false
+			if patch.MaxTurns != nil {
+				v := *patch.MaxTurns
+				if v < 0 {
+					v = 0
+				}
+				nb := budget.Inherit()
+				if v > 0 {
+					nb = budget.Bounded(v)
+				}
+				if !reflect.DeepEqual(updated.MaxTurns, nb) {
+					updated.MaxTurns = nb
+					dirty = true
+				}
+			}
+			if patch.MaxTokens != nil {
+				v := *patch.MaxTokens
+				if v < 0 {
+					v = 0
+				}
+				nb := budget.Inherit()
+				if v > 0 {
+					nb = budget.Bounded(v)
+				}
+				if !reflect.DeepEqual(updated.MaxTokens, nb) {
+					updated.MaxTokens = nb
+					dirty = true
+				}
+			}
+			if dirty {
+				out.Budget = updated.FreezeEffective()
+				changed = true
+			}
+		}
+	}
 	if patch.AutoPlan != nil {
 		v := *patch.AutoPlan
 		if out.AutoPlan == nil || *out.AutoPlan != v {
@@ -162,10 +246,28 @@ func turnValidatePatch(patch ConfigPatch) error {
 		}
 	}
 	if patch.MaxTurns != nil && *patch.MaxTurns < 0 {
-		return fmt.Errorf("%w: maxTurns must be >= 0 (0 = unlimited)", ErrInvalidInput)
+		return fmt.Errorf("%w: maxTurns must be >= 0 (0 = inherit/clear override)", ErrInvalidInput)
 	}
 	if patch.MaxTokens != nil && *patch.MaxTokens < 0 {
-		return fmt.Errorf("%w: maxTokens must be >= 0 (0 = unlimited)", ErrInvalidInput)
+		return fmt.Errorf("%w: maxTokens must be >= 0 (0 = inherit/clear override)", ErrInvalidInput)
+	}
+	if patch.Budget != nil {
+		if err := budget.Validate(patch.Budget); err != nil {
+			return fmt.Errorf("%w: invalid budget: %v", ErrInvalidInput, err)
+		}
+		if patch.MaxTurns != nil {
+			mb := patch.Budget.MaxTurns
+			switch mb.Mode {
+			case budget.ModeBounded:
+				if mb.Value != nil && *patch.MaxTurns != *mb.Value {
+					return fmt.Errorf("%w: conflicting maxTurns=%d with budget.maxTurns.value=%d", ErrInvalidInput, *patch.MaxTurns, *mb.Value)
+				}
+			case budget.ModeUnlimited:
+				if *patch.MaxTurns != 0 {
+					return fmt.Errorf("%w: conflicting maxTurns=%d with budget.maxTurns unlimited", ErrInvalidInput, *patch.MaxTurns)
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -289,6 +391,11 @@ func (t *TurnController) applyRuntimeConfig(ctx context.Context, cfg SessionConf
 		if b, ok := r.(interface{ SetBudgetLimits(int, int) }); ok {
 			b.SetBudgetLimits(cfg.MaxTurns, cfg.MaxTokens)
 		}
+		if budget.Enabled() && cfg.Budget != nil {
+			if bc, ok := r.(BudgetContractSetter); ok {
+				bc.SetBudgetContract(cfg.Budget)
+			}
+		}
 		if a, ok := r.(interface{ SetAutoPlan(*bool) }); ok {
 			a.SetAutoPlan(cfg.AutoPlan)
 		}
@@ -375,7 +482,7 @@ func (t *TurnController) Handoff(ctx context.Context, to string, drainOutbox boo
 
 	// 1. 停当前回合与执行器（不标 interrupted；kill=false 不杀 detached 外部进程）。
 	if cancel != nil {
-		cancel()
+		cancel(&termreason.Cause{Code: termreason.ParentCancel, Source: "handoff", Detail: "handoff"})
 	}
 	if r != nil {
 		_ = r.Dispose(ctx, false)

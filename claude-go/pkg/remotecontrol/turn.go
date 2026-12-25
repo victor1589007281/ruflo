@@ -13,7 +13,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/anthropic/claude-go/pkg/admission"
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/feishu"
+	"github.com/anthropic/claude-go/pkg/termreason"
 )
 
 // turn.go — TurnController：持久 outbox 回合泵 + turnKey 幂等 + interrupt/inject/steer
@@ -66,7 +68,7 @@ type TurnController struct {
 	runnerStarted      bool
 	runnerCfg          SessionConfig
 	turnRunning        bool
-	turnCancel         context.CancelFunc
+	turnCancel         context.CancelCauseFunc
 	currentTurnID      string
 	currentItemID      string
 	turnStartedAt      time.Time
@@ -277,7 +279,11 @@ func (t *TurnController) Snapshot() *PersistedState {
 	defer t.mu.Unlock()
 	if err != nil || st == nil {
 		if t.lastSnap != nil {
-			return ClonePersistedState(t.lastSnap)
+			cp := ClonePersistedState(t.lastSnap)
+			if cp.RCContractVersion < RCContractVersion {
+				cp.RCContractVersion = RCContractVersion
+			}
+			return cp
 		}
 		if err != nil {
 			t.logf("remotecontrol: Snapshot load failed: %v", err)
@@ -285,6 +291,9 @@ func (t *TurnController) Snapshot() *PersistedState {
 		st = DefaultPersistedState(t.sessionID)
 	}
 	cp := ClonePersistedState(st)
+	if cp.RCContractVersion < RCContractVersion {
+		cp.RCContractVersion = RCContractVersion
+	}
 	// A4：流式期间 /rc/state 重连需要当前已累计的增量正文（不必每个 delta 都落盘）。
 	if t.turnRunning && t.streamingText != "" {
 		cp.StreamingText = t.streamingText
@@ -309,7 +318,7 @@ func (t *TurnController) Dispose(ctx context.Context, killRunner bool) {
 	cancel := t.turnCancel
 	t.mu.Unlock()
 	if cancel != nil {
-		cancel()
+		cancel(&termreason.Cause{Code: termreason.ShutdownDrain, Source: termreason.DefaultSource(termreason.ShutdownDrain)})
 	}
 	t.pumpCancel()
 
@@ -333,6 +342,11 @@ func (t *TurnController) Dispose(ctx context.Context, killRunner bool) {
 // ---------------------------------------------------------------------------
 
 func (t *TurnController) PostMessage(ctx context.Context, text string, turnKey string, attachments []Attachment, preApprove []AllowRule) (*PostMessageResult, error) {
+	return t.PostMessageWithBudget(ctx, text, turnKey, attachments, preApprove, nil)
+}
+
+// PostMessageWithBudget 与 PostMessage 相同，额外支持单回合三态预算覆盖（BUDGET_CONTRACT_V1 开启时生效）。
+func (t *TurnController) PostMessageWithBudget(ctx context.Context, text string, turnKey string, attachments []Attachment, preApprove []AllowRule, turnBudget *budget.Contract) (*PostMessageResult, error) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" && len(attachments) == 0 {
 		return nil, fmt.Errorf("%w: empty message", ErrInvalidInput)
@@ -340,6 +354,12 @@ func (t *TurnController) PostMessage(ctx context.Context, text string, turnKey s
 	if len(text) > MaxMessageBytes {
 		return nil, fmt.Errorf("%w: message exceeds %d bytes", ErrInvalidInput, MaxMessageBytes)
 	}
+	if turnBudget != nil {
+		if err := budget.Validate(turnBudget); err != nil {
+			return nil, fmt.Errorf("%w: invalid budget: %v", ErrInvalidInput, err)
+		}
+	}
+	budgetOn := budget.Enabled() && turnBudget != nil
 	if t.isDisposed() {
 		return nil, fmt.Errorf("%w: turn controller disposed", ErrConflict)
 	}
@@ -370,7 +390,7 @@ func (t *TurnController) PostMessage(ctx context.Context, text string, turnKey s
 		turnPruneTurnKeys(s.TurnKeys, now)
 
 		if turnKey != "" {
-			if rec, ok := s.TurnKeys[turnKey]; ok {
+			if rec, ok := s.TurnKeys[turnKey]; ok && rec.Status != "failed" && rec.Status != "cancelled" {
 				idempotent = true
 				res = PostMessageResult{
 					ItemID:     rec.ItemID,
@@ -406,6 +426,12 @@ func (t *TurnController) PostMessage(ctx context.Context, text string, turnKey s
 			Attachments: append([]Attachment(nil), attachments...),
 			EnqueuedAt:  now,
 			Status:      "queued",
+		}
+		if budgetOn {
+			norm, err := budget.NormalizeAndValidate(turnBudget)
+			if err == nil {
+				item.Budget = norm.FreezeEffective()
+			}
 		}
 		s.Outbox = append(s.Outbox, item)
 		if turnKey != "" {
@@ -543,7 +569,7 @@ func (t *TurnController) Interrupt(ctx context.Context, mode string, text string
 
 	if running {
 		if cancel != nil {
-			cancel()
+			cancel(&termreason.Cause{Code: termreason.UserCancel, Source: termreason.DefaultSource(termreason.UserCancel)})
 		}
 		if r != nil {
 			_ = r.Interrupt(ctx, normMode)
@@ -559,7 +585,89 @@ func (t *TurnController) Interrupt(ctx context.Context, mode string, text string
 	return nil
 }
 
+// InterruptWithReason 实现 InterruptReasonEngine：原子 expectedTurnId fencing + 显式取消原因。
+// 校验/fencing 失败绝不触碰 Broker、turnCancel 或 runner；锁内只改内存与捕获句柄，外部调用一律出锁后执行。
+func (t *TurnController) InterruptWithReason(ctx context.Context, req InterruptRequest) (InterruptResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mode := strings.TrimSpace(req.Mode)
+	if mode == "" {
+		mode = "stop"
+	}
+	if mode != "stop" && mode != "interrupt-and-send" {
+		return InterruptResult{}, fmt.Errorf("%w: invalid interrupt mode %q", ErrInvalidInput, mode)
+	}
+	code, source, err := normalizeInterruptReason(req)
+	if err != nil {
+		return InterruptResult{}, err
+	}
+	if mode == "interrupt-and-send" && code != termreason.UserCancel {
+		return InterruptResult{}, fmt.Errorf("%w: interrupt-and-send requires user_cancel reason", ErrInvalidInput)
+	}
+	cause := causeForInterruptRequest(req, code, source)
+
+	t.mu.Lock()
+	busyNow := t.turnRunning
+	currentID := t.currentTurnID
+	if req.ExpectedTurnID != "" && (!busyNow || currentID != req.ExpectedTurnID) {
+		t.mu.Unlock()
+		return InterruptResult{}, &TurnMismatchError{Expected: req.ExpectedTurnID, Actual: currentID, Busy: busyNow}
+	}
+	if !busyNow {
+		t.mu.Unlock()
+		res := InterruptResult{Acked: true, AlreadyIdle: true, TurnID: currentID, Reason: string(code)}
+		if mode == "interrupt-and-send" && (strings.TrimSpace(req.Text) != "" || req.TurnKey != "") {
+			if qerr := t.queueHeadInterruptSend(ctx, req.Text, req.TurnKey, false, currentID); qerr != nil {
+				return InterruptResult{}, qerr
+			}
+		} else {
+			t.publish(MsgTurnInterruptAck, map[string]any{"turnId": currentID, "mode": mode})
+		}
+		return res, nil
+	}
+	t.interruptRequested = true
+	t.interruptMode = mode
+	cancel := t.turnCancel
+	r := t.runner
+	t.mu.Unlock()
+
+	// 先清审批占位再取消上下文，避免工具协程卡在 pending 审批里。
+	if t.deps.Broker != nil {
+		t.deps.Broker.CancelAll("interrupted", code == termreason.UserCancel)
+	}
+
+	if mode == "interrupt-and-send" {
+		if strings.TrimSpace(req.Text) != "" || req.TurnKey != "" {
+			if qerr := t.queueHeadInterruptSendWithCause(ctx, req.Text, req.TurnKey, true, currentID, cause); qerr != nil {
+				return InterruptResult{}, qerr
+			}
+			return InterruptResult{Acked: true, TurnID: currentID, Reason: string(code)}, nil
+		}
+	}
+
+	if cancel != nil {
+		cancel(cause)
+	}
+	if r != nil {
+		execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		if ic, ok := r.(InterruptCauseRunner); ok {
+			_ = ic.InterruptWithCause(execCtx, cause)
+		} else {
+			_ = r.Interrupt(execCtx, mode)
+		}
+		cancelExec()
+	}
+	return InterruptResult{Acked: true, TurnID: currentID, Reason: string(code)}, nil
+}
+
 func (t *TurnController) queueHeadInterruptSend(ctx context.Context, text, turnKey string, running bool, ackTurnID string) error {
+	return t.queueHeadInterruptSendWithCause(ctx, text, turnKey, running, ackTurnID, &termreason.Cause{
+		Code: termreason.UserCancel, Source: termreason.DefaultSource(termreason.UserCancel),
+	})
+}
+
+func (t *TurnController) queueHeadInterruptSendWithCause(ctx context.Context, text, turnKey string, running bool, ackTurnID string, cause *termreason.Cause) error {
 	now := t.nowFn()
 	var item OutboxItem
 	moved := false
@@ -640,10 +748,16 @@ func (t *TurnController) queueHeadInterruptSend(ctx context.Context, text, turnK
 	}
 	if running {
 		if cancel != nil {
-			cancel()
+			cancel(cause)
 		}
 		if r != nil {
-			_ = r.Interrupt(ctx, "interrupt-and-send")
+			if ic, ok := r.(InterruptCauseRunner); ok && cancelReasonV1Enabled() {
+				execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				_ = ic.InterruptWithCause(execCtx, cause)
+				cancelExec()
+			} else {
+				_ = r.Interrupt(ctx, "interrupt-and-send")
+			}
 		}
 	} else {
 		t.publish(MsgTurnInterruptAck, map[string]any{
@@ -771,7 +885,7 @@ func (t *TurnController) pumpOnce(pumpCtx context.Context) bool {
 }
 
 func (t *TurnController) runClaimedItem(pumpCtx context.Context, item OutboxItem, isAdopt bool) bool {
-	itemCtx, cancel := context.WithCancel(pumpCtx)
+	itemCtx, cancel := context.WithCancelCause(pumpCtx)
 	startedAt := t.nowFn()
 	if isAdopt {
 		if prev := t.Snapshot().Turn; prev != nil && !prev.StartedAt.IsZero() {
@@ -782,7 +896,7 @@ func (t *TurnController) runClaimedItem(pumpCtx context.Context, item OutboxItem
 	t.mu.Lock()
 	if t.disposed || t.handingOff || t.turnRunning {
 		t.mu.Unlock()
-		cancel()
+		cancel(context.Canceled)
 		return false
 	}
 	t.turnRunning = true
@@ -798,7 +912,7 @@ func (t *TurnController) runClaimedItem(pumpCtx context.Context, item OutboxItem
 	t.mu.Unlock()
 
 	defer func() {
-		cancel()
+		cancel(context.Canceled)
 		t.mu.Lock()
 		t.turnRunning = false
 		t.turnCancel = nil
@@ -818,9 +932,20 @@ func (t *TurnController) runClaimedItem(pumpCtx context.Context, item OutboxItem
 		t.mu.Unlock()
 	}()
 
+	// BUDGET_CONTRACT_V1 开启时解析本回合生效预算（item.Budget 最高优先于 cfg.Budget），写入 OutboxItem 供 runner/持久化观测。
+	if budget.Enabled() {
+		cfgNow := turnNormalizeConfig(t.Snapshot().Config)
+		mergedBudget, berr := resolveTurnBudget(item.Budget, cfgNow)
+		if berr != nil {
+			t.finalizeTurn(item, false, TurnRunResult{Status: "failed", NumTurns: 1, ErrText: berr.Error()}, berr, cfgNow, itemCtx)
+			return true
+		}
+		item.Budget = mergedBudget
+	}
+
 	runner, err := t.ensureRunner(itemCtx)
 	if err != nil {
-		t.finalizeTurn(item, false, TurnRunResult{Status: "failed", NumTurns: 1, ErrText: err.Error()}, err, turnNormalizeConfig(t.Snapshot().Config))
+		t.finalizeTurn(item, false, TurnRunResult{Status: "failed", NumTurns: 1, ErrText: err.Error()}, err, turnNormalizeConfig(t.Snapshot().Config), itemCtx)
 		return true
 	}
 
@@ -832,7 +957,7 @@ func (t *TurnController) runClaimedItem(pumpCtx context.Context, item OutboxItem
 		// 直接调用 attached runner.RunTurn —— 契约约定 WP6 attached proxy 的 RunTurn 仅等待
 		// 该 turnId 的终态结果回流，绝不向子进程重复投递用户消息。返回后走统一 finalizeTurn。
 		res, runErr := t.runRunnerSafe(runner, itemCtx, item)
-		t.finalizeTurn(item, true, res, runErr, turnNormalizeConfig(t.Snapshot().Config))
+		t.finalizeTurn(item, true, res, runErr, turnNormalizeConfig(t.Snapshot().Config), itemCtx)
 		return true
 	}
 
@@ -883,6 +1008,7 @@ func (t *TurnController) runClaimedItem(pumpCtx context.Context, item OutboxItem
 					StartedAt:    now,
 					LastUserText: item.Text,
 					Runner:       cfg.Executor,
+					Budget:       item.Budget,
 				}
 				for i := range s.Outbox {
 					if s.Outbox[i].ItemID == item.ItemID {
@@ -939,7 +1065,7 @@ func (t *TurnController) runClaimedItem(pumpCtx context.Context, item OutboxItem
 		break
 	}
 
-	t.finalizeTurn(item, started.Load(), res, runErr, turnNormalizeConfig(t.Snapshot().Config))
+	t.finalizeTurn(item, started.Load(), res, runErr, turnNormalizeConfig(t.Snapshot().Config), itemCtx)
 	return true
 }
 
@@ -953,7 +1079,110 @@ func (t *TurnController) runRunnerSafe(r Runner, ctx context.Context, item Outbo
 	return r.RunTurn(ctx, item)
 }
 
-func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRunResult, runErr error, cfg SessionConfig) {
+// classifyControllerTerminal 计算 finalizeTurn 的终态归因与落盘/发布字段。
+// CANCEL_REASON_V1 关闭时 100% 保留 legacy status/errText/needInterrupted 语义（LastTermination 仍尽力落盘）。
+func classifyControllerTerminal(itemRunCtx context.Context, res TurnRunResult, runErr error) (status string, errText string, code termreason.Code, src string, flagOn bool) {
+	flagOn = cancelReasonV1Enabled()
+	status = strings.TrimSpace(res.Status)
+	if status == "interrupted" {
+		status = "cancelled"
+	}
+	if status == "" {
+		switch {
+		case runErr != nil && errors.Is(runErr, context.Canceled):
+			status = "cancelled"
+		case runErr != nil:
+			status = "failed"
+		default:
+			status = "completed"
+		}
+	}
+	errText = res.ErrText
+	if errText == "" && runErr != nil {
+		errText = runErr.Error()
+	}
+
+	termCancel := res.CancelReason
+	switch termCancel {
+	case CancelReasonUserInterrupt:
+		termCancel = string(termreason.UserCancel)
+	case "timeout":
+		termCancel = string(termreason.TurnTimeout)
+	}
+	termStatus := status
+	if res.CancelReason == CancelReasonUserInterrupt && status == "cancelled" && (itemRunCtx == nil || itemRunCtx.Err() == nil) {
+		return "cancelled", orDefaultStr(errText, "interrupted by user"), termreason.UserCancel, termreason.DefaultSource(termreason.UserCancel), flagOn
+	}
+
+	if !flagOn {
+		// flag off 下仅给 LastTermination 尽力填 code/source，不改 status/errText。
+		_, c, s, _ := termreason.ClassifyTurnEnd(itemRunCtx, runErr, termreason.TerminalInfo{
+			Status: termStatus, CancelReason: termCancel, ErrText: res.ErrText,
+		})
+		return status, errText, c, s, false
+	}
+
+	st2, code, src, m2 := termreason.ClassifyTurnEnd(itemRunCtx, runErr, termreason.TerminalInfo{
+		Status:       termStatus,
+		CancelReason: termCancel,
+		ErrText:      res.ErrText,
+	})
+	if st2 != "" {
+		status = st2
+	}
+	if m2 != "" {
+		errText = m2
+	}
+	// runner 已给出具体 CancelSource（如预算 source=schedule/api_request）且 itemCtx 未被外部取消时保留之。
+	if res.CancelSource != "" && code != "" && (itemRunCtx == nil || itemRunCtx.Err() == nil) {
+		src = res.CancelSource
+		if (code == termreason.TurnTimeout || code == termreason.WallTimeout) && res.ErrText != "" {
+			errText = res.ErrText
+		}
+	}
+	if code == termreason.UserCancel {
+		if errText == "" || errText == string(termreason.UserCancel) {
+			errText = "interrupted by user"
+		}
+		src = orDefaultStr(src, termreason.DefaultSource(termreason.UserCancel))
+	}
+	if status == "completed" {
+		// 终态先行保护：completed 不携带取消/错误归因。
+		code = ""
+		src = ""
+		errText = ""
+	} else if errText == "" {
+		if status == "cancelled" {
+			errText = string(orDefaultCode(code, termreason.ParentCancel))
+		} else {
+			errText = "turn failed"
+		}
+	}
+	return status, errText, code, src, true
+}
+
+func orDefaultStr(v, def string) string {
+	if strings.TrimSpace(v) == "" {
+		return def
+	}
+	return v
+}
+
+func orDefaultCode(c, def termreason.Code) termreason.Code {
+	if c == "" {
+		return def
+	}
+	return c
+}
+
+func numTurnsClamped(n int) int {
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
+func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRunResult, runErr error, cfg SessionConfig, itemRunCtx context.Context) {
 	// Dispose 期间不打断持久状态：保留 busy=true/phase=running 让下次启动 WP5 RestoreAll 档②
 	// 写 server_restart interrupted，而不是在这里假装修复成干净退出。
 	if t.isDisposed() {
@@ -973,27 +1202,19 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 	}
 	t.mu.Unlock()
 
-	status := strings.TrimSpace(res.Status)
-	if status == "interrupted" {
-		status = "cancelled"
-	}
-	if status == "" {
-		switch {
-		case runErr != nil && errors.Is(runErr, context.Canceled):
-			status = "cancelled"
-		case runErr != nil:
-			status = "failed"
-		default:
-			status = "completed"
-		}
-	}
-	errText := res.ErrText
-	if errText == "" && runErr != nil {
-		errText = runErr.Error()
+	status, errText, termCode, termSrc, flagOn := classifyControllerTerminal(itemRunCtx, res, runErr)
+	cancelReasonStr := ""
+	if termCode != "" {
+		cancelReasonStr = string(termCode)
 	}
 
 	isInterruptAndSend := interruptReq && interruptMode == "interrupt-and-send"
 	needInterrupted := status == "cancelled" && interruptReq && !isInterruptAndSend
+	if flagOn {
+		// CANCEL_REASON_V1：只有 user_cancel 才写 InterruptedInfo / PhaseInterrupted / interrupted 卡；
+		// 超时、drain、parent_cancel 等一律 PhaseIdle，绝不伪造 user_interrupt。
+		needInterrupted = status == "cancelled" && termCode == termreason.UserCancel && !isInterruptAndSend && (interruptReq || itemRunCtx == nil || itemRunCtx.Err() != nil)
+	}
 
 	// steer 回收：未被引擎消费的注入放回 outbox 队首（同 messageId 幂等去重）。
 	var leftovers []OutboxItem
@@ -1077,17 +1298,39 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 		s.Busy = false
 		s.Turn = nil
 		s.StreamingText = ""
+		if s.RCContractVersion < RCContractVersion {
+			s.RCContractVersion = RCContractVersion
+		}
+		lt := &TerminationInfo{
+			TurnID:       item.TurnID,
+			TurnKey:      item.TurnKey,
+			Status:       status,
+			CancelReason: cancelReasonStr,
+			CancelSource: termSrc,
+			Error:        errText,
+			Budget:       item.Budget,
+			NumTurns:     numTurnsClamped(res.NumTurns),
+			FinishedAt:   now,
+		}
+		if status == "completed" {
+			lt.Error = ""
+		}
+		s.LastTermination = lt
 		if needInterrupted {
-			s.Interrupted = &InterruptedInfo{
+			inf := &InterruptedInfo{
 				Reason:        "user_interrupt",
 				TurnID:        item.TurnID,
 				TurnStartedAt: turnStartedAt,
 				LastUserText:  item.Text,
 				Inflight:      inflight,
 			}
+			if flagOn {
+				inf.CancelReason = cancelReasonStr
+			}
+			s.Interrupted = inf
 			s.Phase = PhaseInterrupted
 		} else {
-			if isInterruptAndSend {
+			if isInterruptAndSend || flagOn {
 				s.Interrupted = nil
 			}
 			s.Phase = PhaseIdle
@@ -1141,10 +1384,7 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 		})
 	}
 
-	numTurns := res.NumTurns
-	if numTurns < 1 {
-		numTurns = 1
-	}
+	numTurns := numTurnsClamped(res.NumTurns)
 	doneText := res.Reply
 	if doneText == "" && status == "failed" {
 		doneText = errText
@@ -1158,11 +1398,27 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 	if status == "cancelled" {
 		doneFields["cancelled"] = true
 	}
-	if status == "failed" {
-		if errText == "" {
-			errText = "turn failed"
+	if flagOn {
+		if cancelReasonStr != "" {
+			doneFields["cancelReason"] = cancelReasonStr
+			if termSrc != "" {
+				doneFields["cancelSource"] = termSrc
+			}
 		}
-		doneFields["error"] = errText
+		if item.TurnKey != "" {
+			doneFields["turnKey"] = item.TurnKey
+		}
+	}
+	if status == "failed" || (flagOn && status == "cancelled") {
+		errOut := errText
+		if errOut == "" {
+			if status == "failed" {
+				errOut = "turn failed"
+			} else {
+				errOut = "cancelled"
+			}
+		}
+		doneFields["error"] = errOut
 	}
 	if res.InputTokens > 0 || res.OutputTokens > 0 {
 		doneFields["inputTokens"] = res.InputTokens
@@ -1171,13 +1427,17 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 	t.publish(MsgTurnDone, doneFields)
 
 	if needInterrupted {
-		t.publish(MsgInterrupted, map[string]any{
+		infFields := map[string]any{
 			"reason":        "user_interrupt",
 			"turnId":        item.TurnID,
 			"turnStartedAt": turnStartedAt.UTC().Format(time.RFC3339),
 			"lastUserText":  item.Text,
 			"inflight":      inflight,
-		})
+		}
+		if flagOn && cancelReasonStr != "" {
+			infFields["cancelReason"] = cancelReasonStr
+		}
+		t.publish(MsgInterrupted, infFields)
 		t.publish(MsgTurnInterruptAck, map[string]any{
 			"turnId": item.TurnID,
 			"mode":   "stop",
