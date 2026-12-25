@@ -2,19 +2,96 @@ package botstore
 
 import (
 	"context"
+	"database/sql"
+	"strings"
+	"time"
 
 	"github.com/anthropic/claude-go/pkg/botcontract"
 )
 
-const runCols = `id, user_id, subject_key, session_id, host_run_id, parent_run_id, state, prompt, reply, error, model_alias, attempt, fence_token, lease_owner, lease_until, result_card_json, input_tokens, output_tokens, created_at, started_at, finished_at, updated_at`
+const runCols = `id, user_id, subject_key, session_id, host_run_id, parent_run_id, state, prompt, reply, error, model_alias, attempt, fence_token, lease_owner, lease_until, result_card_json, input_tokens, output_tokens, created_at, started_at, finished_at, updated_at, cancel_reason, cancel_source, budget_json`
+
+// runColumnNames 是 runCols 的结构化形式，INSERT/UPDATE/UPSERT 的占位符与 SET 列表全部由它生成，
+// 从根上杜绝 CS-11 M4 类「列数、Scan 目标与 ? 个数漂移」问题。
+var runColumnNames = []string{
+	"id", "user_id", "subject_key", "session_id", "host_run_id", "parent_run_id", "state",
+	"prompt", "reply", "error", "model_alias", "attempt", "fence_token", "lease_owner",
+	"lease_until", "result_card_json", "input_tokens", "output_tokens", "created_at",
+	"started_at", "finished_at", "updated_at",
+	"cancel_reason", "cancel_source", "budget_json",
+}
+
+var (
+	runInsertSQL = buildRunInsertSQL()
+	runUpsertSQL = buildRunUpsertSQL()
+	runUpdateSQL = buildRunUpdateSQL()
+	runUpdateIdx = buildRunUpdateIdx()
+)
+
+func buildPlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	parts := make([]string, n)
+	for i := range parts {
+		parts[i] = "?"
+	}
+	return strings.Join(parts, ",")
+}
+
+func buildRunInsertSQL() string {
+	return `INSERT INTO runs (` + strings.Join(runColumnNames, ", ") + `) VALUES (` + buildPlaceholders(len(runColumnNames)) + `)`
+}
+
+func buildRunUpsertSQL() string {
+	sets := make([]string, 0, len(runColumnNames))
+	for _, c := range runColumnNames {
+		if c == "id" {
+			continue
+		}
+		sets = append(sets, c+"=excluded."+c)
+	}
+	return buildRunInsertSQL() + ` ON CONFLICT(id) DO UPDATE SET ` + strings.Join(sets, ", ")
+}
+
+func buildRunUpdateIdx() []int {
+	skip := map[string]bool{"id": true, "user_id": true, "created_at": true}
+	idx := make([]int, 0, len(runColumnNames))
+	for i, c := range runColumnNames {
+		if !skip[c] {
+			idx = append(idx, i)
+		}
+	}
+	return idx
+}
+
+func buildRunUpdateSQL() string {
+	sets := make([]string, 0, len(runUpdateIdx))
+	for _, i := range runUpdateIdx {
+		sets = append(sets, runColumnNames[i]+"=?")
+	}
+	return `UPDATE runs SET ` + strings.Join(sets, ", ") + ` WHERE user_id=? AND id=?`
+}
+
+func runValues(r *botcontract.Run) []any {
+	return []any{
+		r.ID, r.UserID, r.SubjectKey, r.SessionID, r.HostRunID, r.ParentRunID,
+		r.State, r.Prompt, r.Reply, r.Error, r.ModelAlias, r.Attempt, r.FenceToken,
+		r.LeaseOwner, r.LeaseUntil, resultCardJSON(r.ResultCard), r.InputTokens, r.OutputTokens,
+		r.CreatedAt, r.StartedAt, r.FinishedAt, r.UpdatedAt,
+		r.CancelReason, r.CancelSource, r.BudgetJSON,
+	}
+}
 
 func scanRun(s rowScanner) (botcontract.Run, error) {
 	var r botcontract.Run
 	var rcJSON string
+	var cancelReason, cancelSource, budgetJSON sql.NullString
 	err := s.Scan(&r.ID, &r.UserID, &r.SubjectKey, &r.SessionID, &r.HostRunID, &r.ParentRunID,
 		&r.State, &r.Prompt, &r.Reply, &r.Error, &r.ModelAlias, &r.Attempt, &r.FenceToken,
 		&r.LeaseOwner, &r.LeaseUntil, &rcJSON, &r.InputTokens, &r.OutputTokens,
-		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.UpdatedAt)
+		&r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.UpdatedAt,
+		&cancelReason, &cancelSource, &budgetJSON)
 	if err != nil {
 		return botcontract.Run{}, err
 	}
@@ -23,6 +100,9 @@ func scanRun(s rowScanner) (botcontract.Run, error) {
 		return botcontract.Run{}, err
 	}
 	r.ResultCard = rc
+	r.CancelReason = cancelReason.String
+	r.CancelSource = cancelSource.String
+	r.BudgetJSON = budgetJSON.String
 	return r, nil
 }
 
@@ -36,21 +116,18 @@ func getRunTx(ctx context.Context, q dbQuerier, userID, id string) (*botcontract
 }
 
 func insertRunRowTx(ctx context.Context, q dbQuerier, r *botcontract.Run) error {
-	_, err := q.ExecContext(ctx,
-		`INSERT INTO runs (`+runCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		r.ID, r.UserID, r.SubjectKey, r.SessionID, r.HostRunID, r.ParentRunID,
-		r.State, r.Prompt, r.Reply, r.Error, r.ModelAlias, r.Attempt, r.FenceToken,
-		r.LeaseOwner, r.LeaseUntil, resultCardJSON(r.ResultCard), r.InputTokens, r.OutputTokens,
-		r.CreatedAt, r.StartedAt, r.FinishedAt, r.UpdatedAt)
+	_, err := q.ExecContext(ctx, runInsertSQL, runValues(r)...)
 	return err
 }
 
 func updateRunRowTx(ctx context.Context, q dbQuerier, r *botcontract.Run) error {
-	_, err := q.ExecContext(ctx,
-		`UPDATE runs SET subject_key=?, session_id=?, host_run_id=?, parent_run_id=?, state=?, prompt=?, reply=?, error=?, model_alias=?, attempt=?, fence_token=?, lease_owner=?, lease_until=?, result_card_json=?, input_tokens=?, output_tokens=?, started_at=?, finished_at=?, updated_at=? WHERE user_id=? AND id=?`,
-		r.SubjectKey, r.SessionID, r.HostRunID, r.ParentRunID, r.State, r.Prompt, r.Reply, r.Error,
-		r.ModelAlias, r.Attempt, r.FenceToken, r.LeaseOwner, r.LeaseUntil, resultCardJSON(r.ResultCard),
-		r.InputTokens, r.OutputTokens, r.StartedAt, r.FinishedAt, r.UpdatedAt, r.UserID, r.ID)
+	all := runValues(r)
+	args := make([]any, 0, len(runUpdateIdx)+2)
+	for _, i := range runUpdateIdx {
+		args = append(args, all[i])
+	}
+	args = append(args, r.UserID, r.ID)
+	_, err := q.ExecContext(ctx, runUpdateSQL, args...)
 	return err
 }
 
@@ -131,18 +208,7 @@ func (t *Tx) UpsertRun(r *botcontract.Run) error {
 	}
 	r.UpdatedAt = now
 
-	_, err = t.conn.ExecContext(ctx,
-		`INSERT INTO runs (`+runCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		 ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id, subject_key=excluded.subject_key, session_id=excluded.session_id,
-		 host_run_id=excluded.host_run_id, parent_run_id=excluded.parent_run_id, state=excluded.state, prompt=excluded.prompt,
-		 reply=excluded.reply, error=excluded.error, model_alias=excluded.model_alias, attempt=excluded.attempt,
-		 fence_token=excluded.fence_token, lease_owner=excluded.lease_owner, lease_until=excluded.lease_until,
-		 result_card_json=excluded.result_card_json, input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
-		 created_at=excluded.created_at, started_at=excluded.started_at, finished_at=excluded.finished_at, updated_at=excluded.updated_at`,
-		r.ID, r.UserID, r.SubjectKey, r.SessionID, r.HostRunID, r.ParentRunID,
-		r.State, r.Prompt, r.Reply, r.Error, r.ModelAlias, r.Attempt, r.FenceToken,
-		r.LeaseOwner, r.LeaseUntil, resultCardJSON(r.ResultCard), r.InputTokens, r.OutputTokens,
-		r.CreatedAt, r.StartedAt, r.FinishedAt, r.UpdatedAt)
+	_, err = t.conn.ExecContext(ctx, runUpsertSQL, runValues(r)...)
 	if err != nil {
 		return err
 	}
@@ -152,7 +218,18 @@ func (t *Tx) UpsertRun(r *botcontract.Run) error {
 // UpdateRunState performs an atomic state transition on a run. When fromState is
 // non-empty, it updates only if current state == fromState and returns (true, nil);
 // on mismatch it returns (false, nil) without writing or emitting an event.
+// 签名保持与历史 contract 完全一致；进入 completed 时自动清空 cancel_reason/cancel_source。
 func (s *Store) UpdateRunState(ctx context.Context, userID, id, fromState, toState, reply, errText string) (bool, error) {
+	return s.transitionRunState(ctx, userID, id, fromState, toState, reply, errText, nil, nil)
+}
+
+// TransitionRunTerminal 携带取消/超时原因执行终态 CAS（供 botruntime 归因写回）。
+// toState 为 completed 时强制清空 cancel_reason/cancel_source（§3.3.1 NULL 边界）。
+func (s *Store) TransitionRunTerminal(ctx context.Context, userID, id, fromState, toState, reply, errText, cancelReason, cancelSource string) (bool, error) {
+	return s.transitionRunState(ctx, userID, id, fromState, toState, reply, errText, &cancelReason, &cancelSource)
+}
+
+func (s *Store) transitionRunState(ctx context.Context, userID, id, fromState, toState, reply, errText string, cancelReason, cancelSource *string) (bool, error) {
 	changed := false
 	err := s.MutateTx(ctx, userID, func(t *Tx) error {
 		cur, err := getRunTx(ctx, t.conn, userID, id)
@@ -179,6 +256,15 @@ func (s *Store) UpdateRunState(ctx context.Context, userID, id, fromState, toSta
 				upd.FinishedAt = ""
 			}
 		}
+		if toState == botcontract.RunStateCompleted {
+			upd.CancelReason = ""
+			upd.CancelSource = ""
+		} else if cancelReason != nil {
+			upd.CancelReason = *cancelReason
+			if cancelSource != nil {
+				upd.CancelSource = *cancelSource
+			}
+		}
 		upd.UpdatedAt = now
 		if err := updateRunRowTx(ctx, t.conn, &upd); err != nil {
 			return err
@@ -193,6 +279,22 @@ func (s *Store) UpdateRunState(ctx context.Context, userID, id, fromState, toSta
 		return false, err
 	}
 	return changed, nil
+}
+
+// TouchRunLease 仅原子更新 running 状态的 runs.lease_until / updated_at，不读改写整行，
+// 因此绝不会覆盖并发写入的 ResultCard / Reply，也不会与桥接工具写库竞争。
+func (s *Store) TouchRunLease(ctx context.Context, userID, id string, leaseUntil time.Time) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE runs SET lease_until=?, updated_at=? WHERE user_id=? AND id=? AND state=?`,
+		leaseUntil.UTC().Format(time.RFC3339Nano), nowISO(), userID, id, botcontract.RunStateRunning)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // UpdateRun applies non-nil RunPatch fields atomically and emits run.updated.
@@ -224,6 +326,19 @@ func (s *Store) UpdateRun(ctx context.Context, userID, id string, patch botcontr
 		}
 		if patch.FinishedAt != nil {
 			upd.FinishedAt = *patch.FinishedAt
+		}
+		if patch.CancelReason != nil {
+			upd.CancelReason = *patch.CancelReason
+		}
+		if patch.CancelSource != nil {
+			upd.CancelSource = *patch.CancelSource
+		}
+		if patch.BudgetJSON != nil {
+			upd.BudgetJSON = *patch.BudgetJSON
+		}
+		if upd.State == botcontract.RunStateCompleted {
+			upd.CancelReason = ""
+			upd.CancelSource = ""
 		}
 		upd.UpdatedAt = nowISO()
 		if err := updateRunRowTx(ctx, t.conn, &upd); err != nil {
