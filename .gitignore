@@ -172,3 +172,7 @@ claude-go/**/.claude-go/
 /graphify-out
 /.gitnexus
 claude-go/\!
+
+# CodeIntel semantic vector index cache (generated, per-repo)
+.claude-code-intel/
+**/.claude-code-intel/

@@ -153,9 +153,12 @@ func (gf *Graphify) Communities(branchName string, q CommunityQuery) (*QueryResu
 	return gf.Query(fmt.Sprintf("communities in shard %s", q.Shard))
 }
 
-// GodNodes 高度数节点（alias to Query）。
+// GodNodes 高度数节点：走 graphify-out/graph.json 的真实度数统计（GraphifyNoLLM），
+// 不再拼接 "top N god nodes in ..." 走自然语言 BFS（那会把 nodes 当成起点词）。
 func (gf *Graphify) GodNodes(branchName, shardName string, topN int) (*QueryResult, error) {
-	return gf.Query(fmt.Sprintf("top %d god nodes in %s", topN, shardName))
+	g := NewGraphifyNoLLM(gf.RepoPath)
+	defer g.Close()
+	return g.GodNodesWithFilter(topN, shardName, "")
 }
 
 // Surprises 异常边检测（alias to Query）。
