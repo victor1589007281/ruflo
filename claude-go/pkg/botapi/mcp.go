@@ -310,6 +310,11 @@ func (s *Server) executeMCPTool(r *http.Request, uid, name string, args json.Raw
 		if err != nil {
 			return mkResult(map[string]any{"error": err.Error()}, true), true
 		}
+		if filterer, ok := s.rt.(interface {
+			FilterMergedSubjects(context.Context, string, []botcontract.Subject) []botcontract.Subject
+		}); ok {
+			subs = filterer.FilterMergedSubjects(ctx, uid, subs)
+		}
 		if subs == nil {
 			subs = []botcontract.Subject{}
 		}
