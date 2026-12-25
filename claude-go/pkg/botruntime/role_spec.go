@@ -168,9 +168,8 @@ func mergeRoleMetaFromDispatch(m *roleMetaRow, req botcontract.DispatchRequest, 
 	if req.MaxTokens > 0 {
 		m.MaxTokens = req.MaxTokens
 	}
-	if req.TimeoutSec > 0 {
-		m.TimeoutSec = req.TimeoutSec
-	}
+	// TimeoutSec 属于角色持久配置（由 UpdateRoleConfig / BindNativeRole 维护），
+	// 单次派发的超时覆盖只影响当次 run，不覆写角色默认超时。
 	m.SessionPolicy = spec.SessionPolicy
 	m.PermMode = spec.PermissionMode
 	m.ToolProfile = spec.ToolProfile

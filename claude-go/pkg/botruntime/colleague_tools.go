@@ -104,9 +104,19 @@ func (r *Runtime) askColleague(ctx context.Context, userID, subjectKey, message 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// 已合并主体先解析到主角色，避免用源派生卡的名字/角色/会话去覆盖主角色。
+	for hop := 0; hop < 8 && subjectKey != ""; hop++ {
+		m, merr := r.loadRoleMeta(ctx, userID, subjectKey)
+		if merr != nil || m == nil || strings.TrimSpace(m.MergedInto) == "" {
+			break
+		}
+		subjectKey = strings.TrimSpace(m.MergedInto)
+	}
 	if col != nil && col.incAskColleague(subjectKey) > 4 {
 		return map[string]any{"ok": false, "error": "followup_limit_reached"}, nil
 	}
+	// explicitTimeout 仅作为单次 run 的显式超时下发；未显式传时不在 roleMeta 里覆写角色持久 timeoutSec。
+	explicitTimeout := timeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = 900
 	}
@@ -129,7 +139,7 @@ func (r *Runtime) askColleague(ctx context.Context, userID, subjectKey, message 
 		Prompt:      message,
 		MaxTurns:    maxTurns,
 		MaxTokens:   maxTokens,
-		TimeoutSec:  timeoutSec,
+		TimeoutSec:  explicitTimeout,
 	})
 	if err != nil || run == nil {
 		msg := "dispatch failed"

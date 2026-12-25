@@ -94,11 +94,27 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 		cwd = r.cfg.Cwd
 	}
 
-	// 若派生定时主体已合并进主角色，后续派发直接绑定到固定主角色 subjectKey。
+	// 若派生定时主体已合并进主角色，后续派发直接绑定到固定主角色 subjectKey，
+	// 且卡片身份/会话绑定一律以主角色为准（调用方常先用旧 key 查出源卡片 Name/Role 再传入，绝不能带过去污染主角色）。
 	if subjectKey != "" {
-		if preMeta, err := r.loadRoleMeta(ctx, userID, subjectKey); err == nil && preMeta != nil && strings.TrimSpace(preMeta.MergedInto) != "" {
-			subjectKey = strings.TrimSpace(preMeta.MergedInto)
+		for hop := 0; hop < 8; hop++ {
+			preMeta, merr := r.loadRoleMeta(ctx, userID, subjectKey)
+			if merr != nil || preMeta == nil || strings.TrimSpace(preMeta.MergedInto) == "" {
+				break
+			}
+			nextKey := strings.TrimSpace(preMeta.MergedInto)
+			subjectKey = nextKey
 			req.SubjectKey = subjectKey
+
+			req.Name = ""
+			req.Role = ""
+			req.SessionID = ""
+			req.SubjectKind = ""
+			req.Species = ""
+			role = ""
+			subjectKind = botcontract.KindBot
+			species = defaultSpecies("")
+
 			existingSub = nil
 			for i := range existingSubs {
 				if existingSubs[i].Key == subjectKey {
@@ -106,6 +122,26 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 					break
 				}
 			}
+			if existingSub != nil {
+				if strings.TrimSpace(existingSub.Species) != "" {
+					species = defaultSpecies(existingSub.Species)
+					req.Species = species
+				}
+				if strings.TrimSpace(existingSub.Name) != "" {
+					req.Name = strings.TrimSpace(existingSub.Name)
+				}
+				if r0 := strings.TrimSpace(existingSub.Role); r0 != "" && r0 != "webapp 会话" {
+					role = r0
+				}
+				if strings.TrimSpace(existingSub.Kind) != "" {
+					subjectKind = existingSub.Kind
+					req.SubjectKind = subjectKind
+				}
+			}
+			if role == "" {
+				role = "专家同事"
+			}
+			req.Role = role
 		}
 	}
 
@@ -321,14 +357,24 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 		return nil, botcontract.Subject{}, err
 	}
 
+	cardSpecies := species
+	cardColor := speciesColor(species)
+	if strings.TrimSpace(req.Species) == "" && existingSub != nil {
+		if es := strings.TrimSpace(existingSub.Species); es != "" {
+			cardSpecies = es
+		}
+		if ec := strings.TrimSpace(existingSub.Color); ec != "" {
+			cardColor = ec
+		}
+	}
 	sub := botcontract.Subject{
 		Key:          subjectKey,
 		Kind:         subjectKind,
-		Species:      species,
+		Species:      cardSpecies,
 		Name:         spec.Name,
 		Role:         role,
 		Host:         "local",
-		Color:        speciesColor(species),
+		Color:        cardColor,
 		State:        botcontract.SubjectQueued,
 		Bubble:       title,
 		Steer:        true,
