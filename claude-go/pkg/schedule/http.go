@@ -228,7 +228,9 @@ func (h *apiHandler) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		var runID string
 		if len(body) > 0 && !bytes.Equal(body, []byte("{}")) {
-			in, _, err := decodeTaskInput(body)
+			// 注意：此处必须用 = 复用外层 err，避免 := 在 if 块内遮蔽 err 导致 RunNow 校验错误被吞成 202。
+			var in TaskInput
+			in, _, err = decodeTaskInput(body)
 			if err != nil {
 				writeErr(w, err)
 				return
