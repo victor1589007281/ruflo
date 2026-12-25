@@ -83,12 +83,12 @@ func TestCliRunnerMidRunInjectWrapsAsUserMessage(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("队列里应有 1 条, 实到 %d", len(got))
 	}
-	if got[0].Type != types.MessageTypeUser {
+	if got[0].Message.Type != types.MessageTypeUser {
 		t.Fatalf("注入物的 role 是 %v —— 非 user 的消息会被队列拒掉, "+
-			"而它现形的方式只有'注入静默失效'一种", got[0].Type)
+			"而它现形的方式只有'注入静默失效'一种", got[0].Message.Type)
 	}
 	var text strings.Builder
-	for _, b := range got[0].Content {
+	for _, b := range got[0].Message.Content {
 		if b.Type == types.ContentBlockText {
 			text.WriteString(b.Text)
 		}
