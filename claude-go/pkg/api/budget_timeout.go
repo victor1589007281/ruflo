@@ -150,7 +150,7 @@ func wrapSharedBudgetErr(cause error) error {
 	if cause == nil {
 		return ErrRetryBudgetExhausted
 	}
-	return fmt.Errorf("%w (last error: %v)", ErrRetryBudgetExhausted, cause)
+	return fmt.Errorf("%w (last error: %w)", ErrRetryBudgetExhausted, cause)
 }
 
 // firstLineResult 一次首行预读的结果。
