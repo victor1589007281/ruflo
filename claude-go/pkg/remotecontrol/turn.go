@@ -1133,6 +1133,13 @@ func classifyControllerTerminal(itemRunCtx context.Context, res TurnRunResult, r
 	if m2 != "" {
 		errText = m2
 	}
+	// runner 已给出具体 CancelSource（如预算 source=schedule/api_request）且 itemCtx 未被外部取消时保留之。
+	if res.CancelSource != "" && code != "" && (itemRunCtx == nil || itemRunCtx.Err() == nil) {
+		src = res.CancelSource
+		if (code == termreason.TurnTimeout || code == termreason.WallTimeout) && res.ErrText != "" {
+			errText = res.ErrText
+		}
+	}
 	if code == termreason.UserCancel {
 		if errText == "" || errText == string(termreason.UserCancel) {
 			errText = "interrupted by user"

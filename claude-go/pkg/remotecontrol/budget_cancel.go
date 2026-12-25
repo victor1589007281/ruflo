@@ -253,6 +253,12 @@ func classifyNativeOutcomeV1(budgetCtx, runCtx context.Context, localReason stri
 	} else if out.CancelReason != "" {
 		out.CancelSource = termreason.SourceOf(budgetCtx, runCtx, termreason.Code(out.CancelReason))
 	}
+	if base.CancelSource != "" && base.CancelReason == out.CancelReason && (budgetCtx == nil || budgetCtx.Err() == nil) {
+		out.CancelSource = base.CancelSource
+		if base.ErrText != "" {
+			msg = base.ErrText
+		}
+	}
 	if msg == "" {
 		msg = base.ErrText
 		if msg == "" && err != nil {
