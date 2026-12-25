@@ -48,6 +48,7 @@ func (e *scheduleBotExecutor) Execute(ctx context.Context, task schedule.Task, r
 		MaxTurns:      task.Policy.MaxTurns,
 		MaxTokens:     task.Policy.MaxTokens,
 		TimeoutSec:    task.Policy.TimeoutSec,
+		Budget:        task.Policy.Budget,
 		SessionPolicy: task.Policy.SessionPolicy,
 		ReportMode:    task.Target.ReportMode,
 		ExternalID:    firstNonEmpty(task.ExternalID, task.ID),

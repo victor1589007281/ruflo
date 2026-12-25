@@ -205,11 +205,12 @@ func classifyRunErrorWithReason(ctx context.Context, err error, exec sessionapi.
 	switch code {
 	case termreason.UserCancel, termreason.ShutdownDrain, termreason.ParentCancel:
 		finalState = botcontract.RunStateCancelled
-	case termreason.TurnTimeout, termreason.WallTimeout:
+	case termreason.TurnTimeout:
 		if cancelStrictStatusMapEnabled() {
 			finalState = botcontract.RunStateFailed
 		} else {
-			// 兼容窗口期：保留 cancelled 状态习惯但写 cancel_reason='turn_timeout'（§3.6.2）。
+			// 兼容窗口期：仅 turn_timeout 保留 cancelled 状态习惯但写 cancel_reason='turn_timeout'（§3.6.2）；
+			// wall_timeout 与其余超时按 D2 直接落 failed，与 webapp statusForCancelReason 保持一致。
 			finalState = botcontract.RunStateCancelled
 		}
 	default:

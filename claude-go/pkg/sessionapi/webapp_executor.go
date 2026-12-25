@@ -712,17 +712,17 @@ func (w *WebappExecutor) cancelRemote(turnID, reason, source string, timeoutSec 
 	if source == "" && termreason.IsValidCode(reason) {
 		source = termreason.DefaultSource(termreason.Code(reason))
 	}
-	if timeoutSec < 0 {
-		timeoutSec = 0
-	}
 	attemptTimeout, totalBudget, interval := w.cancelTimings()
 	totalCtx, cancelTotal := context.WithTimeout(context.Background(), totalBudget)
 	defer cancelTotal()
 
 	body := map[string]any{
-		"reason":     reason,
-		"source":     source,
-		"timeoutSec": timeoutSec,
+		"reason": reason,
+		"source": source,
+	}
+	// webapp /cancel 对 timeoutSec<=0 返回 400 invalid_timeout_sec；无超时时必须省略该字段。
+	if timeoutSec > 0 {
+		body["timeoutSec"] = timeoutSec
 	}
 	path := "/internal/claude-agent-sessions/turns/" + url.PathEscape(turnID) + "/cancel"
 	var lastErr error
