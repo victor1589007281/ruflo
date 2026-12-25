@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/api"
+	"github.com/anthropic/claude-go/pkg/termreason"
 )
 
 // supervisor.go — detached supervisor 子进程主循环（--session/--kind/--state-dir/...）。
@@ -69,6 +70,9 @@ type supervisorCommand struct {
 	MessageID  string         `json:"messageId,omitempty"`
 	Text       string         `json:"text,omitempty"`
 	AllowRules []AllowRule    `json:"allowRules,omitempty"`
+	Reason     string         `json:"reason,omitempty"`
+	Source     string         `json:"source,omitempty"`
+	TimeoutSec int            `json:"timeoutSec,omitempty"`
 }
 
 type supervisorTurnJob struct {
@@ -98,7 +102,7 @@ type supervisorRuntime struct {
 	queuedOrRun   map[string]bool
 	recent        map[string]supervisorRecentResult
 	recentOrder   []string
-	activeCancel  context.CancelFunc
+	activeCancel  context.CancelCauseFunc
 	activeItemID  string
 	activeTurnID  string
 	nextTurnSeq   uint64
@@ -695,17 +699,38 @@ func (r *supervisorRuntime) dispatchCommand(cmd supervisorCommand) {
 		}
 		r.handleTurnCommand(cmd)
 	case "interrupt":
+		rawReason := strings.TrimSpace(cmd.Reason)
+		if rawReason == "" {
+			rawReason = string(termreason.UserCancel)
+		}
+		code := termreason.UserCancel
+		if termreason.IsValidCode(rawReason) {
+			code = termreason.Code(rawReason)
+		}
+		source := strings.TrimSpace(cmd.Source)
+		if source == "" {
+			source = termreason.DefaultSource(code)
+		}
+		limit := ""
+		if cmd.TimeoutSec > 0 && (code == termreason.TurnTimeout || code == termreason.WallTimeout) {
+			limit = fmt.Sprintf("%ds", cmd.TimeoutSec)
+		}
+		cause := &termreason.Cause{Code: code, Source: source, Limit: limit}
 		r.mu.Lock()
 		cancel := r.activeCancel
 		r.mu.Unlock()
 		if cancel != nil {
-			cancel()
+			cancel(cause)
+		}
+		mode := cmd.Mode
+		if mode == "" {
+			mode = "stop"
 		}
 		if r.cs != nil {
-			go func(mode string) { _ = r.cs.Interrupt(context.Background(), mode) }(cmd.Mode)
+			go func(m string) { _ = r.cs.Interrupt(context.Background(), m) }(mode)
 		}
 		if r.nh != nil {
-			r.nh.Interrupt()
+			_ = r.nh.InterruptWithCause(context.Background(), cause)
 		}
 	case "inject":
 		if r.cs != nil {
@@ -848,7 +873,7 @@ func (r *supervisorRuntime) turnWorkerLoop() {
 }
 
 func (r *supervisorRuntime) executeTurn(job supervisorTurnJob) {
-	turnCtx, turnCancel := context.WithCancel(r.ctx)
+	turnCtx, turnCancel := context.WithCancelCause(r.ctx)
 	r.mu.Lock()
 	r.activeCancel = turnCancel
 	r.activeItemID = job.item.ItemID
@@ -879,6 +904,25 @@ func (r *supervisorRuntime) executeTurn(job supervisorTurnJob) {
 		if err != nil && res.Status == "" {
 			res = TurnRunResult{Status: "failed", NumTurns: 0, ErrText: cliSanitizeLogLine(err.Error())}
 		}
+		if cancelReasonV1Enabled() && res.Status != "completed" {
+			// claude-cli 轨道同样走统一归因（itemCtx/turnCtx cause 优先于文本猜测）。
+			st, code, src, msg := termreason.ClassifyTurnEnd(turnCtx, err, termreason.TerminalInfo{
+				Status: res.Status, CancelReason: res.CancelReason, ErrText: res.ErrText,
+			})
+			if st != "" {
+				res.Status = st
+			}
+			if code != "" {
+				res.CancelReason = string(code)
+			}
+			if src != "" {
+				res.CancelSource = src
+			}
+			if msg != "" {
+				res.ErrText = cliSanitizeLogLine(msg)
+			}
+			res.TimedOut = code == termreason.TurnTimeout || code == termreason.WallTimeout
+		}
 	} else if r.nh != nil {
 		getURL := func() string { return r.currentBridgeURL() }
 		getTok := func() string { return r.getToken() }
@@ -888,7 +932,7 @@ func (r *supervisorRuntime) executeTurn(job supervisorTurnJob) {
 		res = TurnRunResult{Status: "failed", NumTurns: 0, ErrText: "supervisor engine unavailable"}
 	}
 
-	turnCancel()
+	turnCancel(context.Canceled)
 	r.mu.Lock()
 	r.activeCancel = nil
 	r.activeItemID = ""
@@ -920,6 +964,7 @@ func (r *supervisorRuntime) executeTurn(job supervisorTurnJob) {
 		"status":   res.Status,
 		"error":    res.ErrText,
 	}
+	supervisorAttachAttributionFields(frame, res, cancelReasonV1Enabled())
 	tk, ik := supervisorTurnKeys(job.item)
 	r.mu.Lock()
 	for _, k := range []string{tk, ik} {
@@ -963,6 +1008,22 @@ func (r *supervisorRuntime) executeTurn(job supervisorTurnJob) {
 	r.enqueueControlBatch(frame)
 }
 
+// supervisorAttachAttributionFields 把归因字段写入 __rc_turn_result 帧（空值不写字段保持紧凑）。
+func supervisorAttachAttributionFields(frame map[string]any, res TurnRunResult, flagOn bool) {
+	if frame == nil {
+		return
+	}
+	if res.CancelReason != "" && (flagOn || res.CancelReason != CancelReasonUserInterrupt) {
+		frame["cancelReason"] = res.CancelReason
+	}
+	if res.CancelSource != "" {
+		frame["cancelSource"] = res.CancelSource
+	}
+	if res.TimedOut {
+		frame["timedOut"] = true
+	}
+}
+
 func (r *supervisorRuntime) recoverLastResult() {
 	p := filepath.Join(r.opts.stateDir, r.opts.sessionID+".last_result.json")
 	b, err := os.ReadFile(p)
@@ -989,6 +1050,7 @@ func (r *supervisorRuntime) recoverLastResult() {
 		"status":   lr.Result.Status,
 		"error":    lr.Result.ErrText,
 	}
+	supervisorAttachAttributionFields(frame, lr.Result, cancelReasonV1Enabled())
 	tk, ik := supervisorTurnKeys(OutboxItem{TurnID: lr.TurnID, ItemID: lr.ItemID})
 	r.mu.Lock()
 	if tk != "" {

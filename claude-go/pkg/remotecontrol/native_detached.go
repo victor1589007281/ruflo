@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/api"
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/engine"
 	"github.com/anthropic/claude-go/pkg/feishu"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
 	"github.com/anthropic/claude-go/pkg/statestore"
+	"github.com/anthropic/claude-go/pkg/termreason"
 	"github.com/anthropic/claude-go/pkg/tool"
 	"github.com/anthropic/claude-go/pkg/types"
 )
@@ -229,15 +231,16 @@ type detachedNativeHost struct {
 	clientFactory func(baseURL, apiKey, model string) *api.Client
 	logf          func(string, ...any)
 
-	mu          sync.Mutex
-	sm          *feishu.SessionManager
-	botCfg      *feishu.BotConfig
-	model       string
-	permMode    string
-	initDone    bool
-	activeTurn  string
-	activeRunID string
-	cancelTurn  context.CancelFunc
+	mu                sync.Mutex
+	sm                *feishu.SessionManager
+	botCfg            *feishu.BotConfig
+	model             string
+	permMode          string
+	initDone          bool
+	activeTurn        string
+	activeRunID       string
+	cancelTurn        context.CancelCauseFunc
+	cancelLocalReason string // 本地 Interrupt 触发的 legacy 原因码（mu 保护）
 }
 
 func detachedNewNativeHost(opts detachedNativeHostOpts) *detachedNativeHost {
@@ -432,9 +435,10 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 		}
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancelCause(ctx)
 	h.mu.Lock()
 	h.cancelTurn = cancel
+	h.cancelLocalReason = ""
 	h.activeTurn = item.TurnID
 	if h.botCfg != nil {
 		h.botCfg.PermissionMode = permMode
@@ -444,9 +448,10 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	defer func() {
 		h.mu.Lock()
 		h.cancelTurn = nil
+		h.cancelLocalReason = ""
 		h.activeTurn = ""
 		h.mu.Unlock()
-		cancel()
+		cancel(context.Canceled)
 	}()
 
 	if ownerApp != "" {
@@ -456,11 +461,25 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 		runCtx = types.WithOwner(runCtx, ownerKey)
 	}
 
+	// 本回合预算合并（BUDGET_CONTRACT_V1 开启时 item.Budget 优先于 cfg.Budget）。
+	turnBudget, berr := resolveTurnBudget(item.Budget, cfg)
+	if berr != nil {
+		return TurnRunResult{Status: "failed", NumTurns: 1, ErrText: cliSanitizeLogLine(berr.Error())}
+	}
+
 	ov := engine.RunOverrides{
 		Model:                   model,
 		AllowSubagentInteractor: cfg.SubagentApprovalOn(),
 	}
-	if cfg.MaxTurns > 0 {
+	runMaxTokens := cfg.MaxTokens
+	if budget.Enabled() && turnBudget != nil {
+		runTokens := applyBudgetRunOverrides(&ov, turnBudget)
+		if turnBudget.MaxTokens.Mode == budget.ModeBounded && turnBudget.MaxTokens.Value != nil {
+			runMaxTokens = runTokens
+		} else if turnBudget.MaxTokens.Mode == budget.ModeUnlimited {
+			runMaxTokens = 0
+		}
+	} else if cfg.MaxTurns > 0 {
 		ov.MaxTurns = cfg.MaxTurns
 	}
 	if interactor != nil {
@@ -474,6 +493,24 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	}
 	ov.PermModeOverride = &pm
 	runCtx = engine.WithRunOverrides(runCtx, ov)
+
+	// 预算墙钟（wallTimeoutSec）通过 WithTimeoutCause 传导，归因 turn_timeout。
+	budgetCtx := runCtx
+	cancelBudgetTimeout := func() {}
+	if dur, tc := nativeBudgetWallTimeout(turnBudget); dur > 0 {
+		budgetCtx, cancelBudgetTimeout = context.WithTimeoutCause(runCtx, dur, tc)
+	}
+	defer cancelBudgetTimeout()
+
+	// run 级累计 token 预算闸门（不写引擎单次输出 maxTokens）。
+	var budgetProbe runBudgetProbe
+	restoreBudget := func() {}
+	if runMaxTokens > 0 && sm != nil {
+		if sess := sm.Get(h.sessionID); sess != nil && sess.Engine != nil {
+			restoreBudget, budgetProbe = installNativeRunBudget(sess.Engine, runMaxTokens)
+		}
+	}
+	defer restoreBudget()
 
 	blocks, promptText := nativeBuildPromptBlocks(item)
 	var replyTextDelta strings.Builder
@@ -528,16 +565,16 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	busyBackoff := 200 * time.Millisecond
 	busyDeadline := time.Now().Add(60 * time.Second)
 	for {
-		replyStr, _, err = sm.ReserveAndRunStream(runCtx, h.sessionID, blocks, promptText, emitFn)
+		replyStr, _, err = sm.ReserveAndRunStream(budgetCtx, h.sessionID, blocks, promptText, emitFn)
 		if !errors.Is(err, feishu.ErrSessionBusy) {
 			break
 		}
-		if time.Now().After(busyDeadline) || runCtx.Err() != nil {
+		if time.Now().After(busyDeadline) || budgetCtx.Err() != nil {
 			break
 		}
 		t := time.NewTimer(busyBackoff)
 		select {
-		case <-runCtx.Done():
+		case <-budgetCtx.Done():
 			t.Stop()
 			break
 		case <-t.C:
@@ -557,6 +594,38 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	reply := replyStr
 	if strings.TrimSpace(reply) == "" {
 		reply = replyTextDelta.String()
+	}
+	if cancelReasonV1Enabled() {
+		h.mu.Lock()
+		localReason := h.cancelLocalReason
+		h.mu.Unlock()
+		budgetExceeded := budgetProbe != nil && budgetProbe.Exhausted()
+		if err != nil {
+			es := err.Error()
+			if strings.Contains(es, "budget_exhausted") || strings.Contains(es, "max_tokens_exhausted") || strings.Contains(es, "run token budget exhausted") {
+				budgetExceeded = true
+			}
+		}
+		budgetLimit := runMaxTokens
+		if budgetProbe != nil {
+			budgetLimit = budgetProbe.Limit()
+		}
+		baseStatus := ""
+		if err == nil {
+			baseStatus = "completed"
+		}
+		out := classifyNativeOutcomeV1(budgetCtx, runCtx, localReason, err, TurnRunResult{
+			Reply:    reply,
+			NumTurns: numTurns,
+			Status:   baseStatus,
+		}, budgetExceeded, budgetLimit, budgetProbeSpent(budgetProbe))
+		if out.ErrText != "" {
+			out.ErrText = cliSanitizeLogLine(out.ErrText)
+		}
+		if out.Status == "completed" && strings.TrimSpace(out.Reply) == "" {
+			out.Reply = "(无回复内容)"
+		}
+		return out
 	}
 	if ctx.Err() != nil || runCtx.Err() != nil || errors.Is(err, context.Canceled) {
 		return TurnRunResult{
@@ -597,10 +666,29 @@ func (h *detachedNativeHost) Inject(messageID, text string) bool {
 func (h *detachedNativeHost) Interrupt() {
 	h.mu.Lock()
 	cancel := h.cancelTurn
+	if cancel != nil {
+		h.cancelLocalReason = CancelReasonUserInterrupt
+	}
 	h.mu.Unlock()
 	if cancel != nil {
-		cancel()
+		cancel(&termreason.Cause{Code: termreason.UserCancel, Source: termreason.DefaultSource(termreason.UserCancel)})
 	}
+}
+
+// InterruptWithCause 实现 InterruptCauseRunner（detachedNativeHost 内部句柄）。
+func (h *detachedNativeHost) InterruptWithCause(ctx context.Context, cause *termreason.Cause) error {
+	if !cancelReasonV1Enabled() || cause == nil || cause.Code == termreason.UserCancel {
+		h.Interrupt()
+		return nil
+	}
+	h.mu.Lock()
+	cancel := h.cancelTurn
+	h.cancelLocalReason = ""
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel(cause)
+	}
+	return nil
 }
 
 func (h *detachedNativeHost) Dispose(ctx context.Context) {

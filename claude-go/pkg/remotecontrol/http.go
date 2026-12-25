@@ -2,12 +2,16 @@ package remotecontrol
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/anthropic/claude-go/pkg/budget"
+	"github.com/anthropic/claude-go/pkg/termreason"
 )
 
 // http.go — HandleRC 对外 /api/sessions/{id}/rc/* HTTP 控制面路由。
@@ -39,6 +43,10 @@ func httpWriteSentinelErr(w http.ResponseWriter, err error) {
 	if errors.Is(err, ErrNotFound) {
 		msg = "not found"
 		code = "not_found"
+	}
+	if errors.Is(err, ErrInvalidCancelReason) {
+		msg = "invalid_cancel_reason"
+		code = "invalid_cancel_reason"
 	}
 	httpWriteJSON(w, status, map[string]any{"error": msg, "code": code})
 }
@@ -88,7 +96,7 @@ func httpRawMessageNonNull(raw json.RawMessage) json.RawMessage {
 func httpPatchEmpty(p ConfigPatch) bool {
 	return p.Model == nil && p.PermMode == nil && p.RunnerMode == nil && p.Executor == nil &&
 		p.SubagentApproval == nil && p.AgentInterop == nil && p.Cwd == nil && !p.ClearAllowRules &&
-		p.MaxTurns == nil && p.MaxTokens == nil && p.AutoPlan == nil
+		p.MaxTurns == nil && p.MaxTokens == nil && p.AutoPlan == nil && p.Budget == nil
 }
 
 // HandleRC 实现 sessionapi.RCHost。
@@ -193,7 +201,7 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 	}
 	if ownerTrack != TrackClaudeGo {
 		switch action {
-		case "state", "events", "interrupted":
+		case "state", "events", "interrupted", "health":
 		case "acl":
 			// GET 已在上方确认方法。
 		case "handoff":
@@ -202,6 +210,19 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 			httpWriteErr(w, http.StatusConflict, "handoff_in_progress", "handoff_in_progress")
 			return
 		}
+	}
+
+	if action == "health" {
+		if !httpRequireMethod(w, r, http.MethodGet) {
+			return
+		}
+		httpWriteJSON(w, http.StatusOK, map[string]any{
+			"ok":                true,
+			"rcContractVersion": RCContractVersion,
+			"budgetContract":    budget.Enabled(),
+			"cancelReasonV1":    cancelReasonV1Enabled(),
+		})
+		return
 	}
 
 	// 7. 首次路由前懒 Ensure（每 entry 至多一次；中断/交接会话不自动 Ensure）。
@@ -219,6 +240,12 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 			return
 		}
 		snap := entry.te.Snapshot()
+		if snap == nil {
+			snap = DefaultPersistedState(sessionID)
+		}
+		if snap.RCContractVersion < RCContractVersion {
+			snap.RCContractVersion = RCContractVersion
+		}
 		if snap.Pending == nil {
 			snap.Pending = []PendingItem{}
 		}
@@ -274,9 +301,13 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 			return
 		}
 		var body struct {
-			Mode    string `json:"mode"`
-			Text    string `json:"text"`
-			TurnKey string `json:"turnKey"`
+			Mode           string `json:"mode"`
+			Text           string `json:"text"`
+			TurnKey        string `json:"turnKey"`
+			Reason         string `json:"reason"`
+			Source         string `json:"source"`
+			TimeoutSec     int    `json:"timeoutSec"`
+			ExpectedTurnID string `json:"expectedTurnId"`
 		}
 		if !httpDecodeBody(w, r, &body, true) {
 			return
@@ -289,11 +320,79 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 			httpWriteErr(w, http.StatusBadRequest, "invalid interrupt mode", "invalid_input")
 			return
 		}
-		// WP3 Interrupt 内部已调 CancelAll；PendingBroker.CancelAll 对空 active 立即返回，幂等无重复广播。
+		code, _, nerr := normalizeInterruptReason(InterruptRequest{Reason: body.Reason, Source: body.Source})
+		if nerr != nil {
+			httpWriteErr(w, http.StatusBadRequest, "invalid_cancel_reason", "invalid_cancel_reason")
+			return
+		}
+		if mode == "interrupt-and-send" && code != termreason.UserCancel {
+			httpWriteErr(w, http.StatusBadRequest, "interrupt-and-send requires user_cancel reason", "invalid_input")
+			return
+		}
+		if body.TimeoutSec < 0 {
+			httpWriteErr(w, http.StatusBadRequest, "timeoutSec must be >= 0", "invalid_input")
+			return
+		}
+		// 浏览器刷新/导航/关闭页面断开连接时，取消请求必须仍然执行完成。
+		execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+		defer cancelExec()
+
+		if ir, ok := entry.te.(InterruptReasonEngine); ok {
+			res, ierr := ir.InterruptWithReason(execCtx, InterruptRequest{
+				Mode:           mode,
+				Text:           body.Text,
+				TurnKey:        body.TurnKey,
+				Reason:         body.Reason,
+				Source:         body.Source,
+				TimeoutSec:     body.TimeoutSec,
+				ExpectedTurnID: body.ExpectedTurnID,
+			})
+			if ierr != nil {
+				switch {
+				case errors.Is(ierr, ErrInvalidCancelReason):
+					httpWriteErr(w, http.StatusBadRequest, "invalid_cancel_reason", "invalid_cancel_reason")
+				case errors.Is(ierr, ErrTurnMismatch):
+					expected := body.ExpectedTurnID
+					actual := ""
+					busy := false
+					var tm *TurnMismatchError
+					if errors.As(ierr, &tm) && tm != nil {
+						expected = tm.Expected
+						actual = tm.Actual
+						busy = tm.Busy
+					}
+					httpWriteJSON(w, http.StatusConflict, map[string]any{
+						"error":          "turn_mismatch",
+						"code":           "turn_mismatch",
+						"expectedTurnId": expected,
+						"actualTurnId":   actual,
+						"busy":           busy,
+					})
+				default:
+					httpWriteSentinelErr(w, ierr)
+				}
+				return
+			}
+			reasonOut := res.Reason
+			if reasonOut == "" {
+				reasonOut = string(code)
+			}
+			httpWriteJSON(w, http.StatusOK, map[string]any{
+				"ok":          true,
+				"mode":        mode,
+				"acked":       res.Acked,
+				"alreadyIdle": res.AlreadyIdle,
+				"turnId":      res.TurnID,
+				"reason":      reasonOut,
+			})
+			return
+		}
+
+		// 兼容未实现 InterruptReasonEngine 的旧 TurnEngine stub：保持原调用路径。
 		if entry.broker != nil {
 			entry.broker.CancelAll("用户打断", true)
 		}
-		if err := entry.te.Interrupt(r.Context(), mode, body.Text, body.TurnKey); err != nil {
+		if err := entry.te.Interrupt(execCtx, mode, body.Text, body.TurnKey); err != nil {
 			httpWriteSentinelErr(w, err)
 			return
 		}
@@ -538,10 +637,11 @@ func httpHandleMessages(w http.ResponseWriter, r *http.Request, m *Manager, entr
 		return
 	}
 	var body struct {
-		Text        string       `json:"text"`
-		TurnKey     string       `json:"turnKey"`
-		Attachments []Attachment `json:"attachments"`
-		PreApprove  []AllowRule  `json:"preApprove"`
+		Text        string           `json:"text"`
+		TurnKey     string           `json:"turnKey"`
+		Attachments []Attachment     `json:"attachments"`
+		PreApprove  []AllowRule      `json:"preApprove"`
+		Budget      *budget.Contract `json:"budget"`
 	}
 	if !httpDecodeBody(w, r, &body, false) {
 		return
@@ -554,7 +654,29 @@ func httpHandleMessages(w http.ResponseWriter, r *http.Request, m *Manager, entr
 		httpWriteErr(w, http.StatusBadRequest, "text or attachments required", "invalid_input")
 		return
 	}
-	res, err := entry.te.PostMessage(r.Context(), body.Text, body.TurnKey, body.Attachments, body.PreApprove)
+	// 预算契约无论开关状态都先做强校验（schemaVersion/source/bound 范围），非法一律 400。
+	if body.Budget != nil {
+		if berr := budget.Validate(body.Budget); berr != nil {
+			httpWriteErr(w, http.StatusBadRequest, "invalid budget: "+berr.Error(), "invalid_input")
+			return
+		}
+	}
+	var (
+		res *PostMessageResult
+		err error
+	)
+	if body.Budget != nil && budget.Enabled() {
+		if bpe, ok := entry.te.(BudgetPostMessageEngine); ok {
+			res, err = bpe.PostMessageWithBudget(r.Context(), body.Text, body.TurnKey, body.Attachments, body.PreApprove, body.Budget)
+		} else {
+			res, err = entry.te.PostMessage(r.Context(), body.Text, body.TurnKey, body.Attachments, body.PreApprove)
+		}
+	} else {
+		if body.Budget != nil && !budget.Enabled() {
+			m.logf("remotecontrol: budget_ignored_by_flag session=%s", entry.sid)
+		}
+		res, err = entry.te.PostMessage(r.Context(), body.Text, body.TurnKey, body.Attachments, body.PreApprove)
+	}
 	if err != nil {
 		httpWriteSentinelErr(w, err)
 		return
