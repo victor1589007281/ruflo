@@ -490,5 +490,6 @@ func (s *MCPServerV2) Close() error {
 		}
 	}
 	s.asyncMu.Unlock()
+	closeAllSemanticBackgroundBuilds()
 	return nil
 }
