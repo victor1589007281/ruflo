@@ -129,6 +129,9 @@ func wp2StateNormalizePersisted(st *PersistedState, sessionID string) {
 	if st.Version == 0 {
 		st.Version = StateVersion
 	}
+	if st.RCContractVersion < RCContractVersion {
+		st.RCContractVersion = RCContractVersion
+	}
 	if st.SessionID == "" {
 		st.SessionID = sessionID
 	}

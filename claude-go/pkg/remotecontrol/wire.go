@@ -182,6 +182,8 @@ func HTTPStatusForError(err error) (status int, code string, ok bool) {
 		return 403, "forbidden", true
 	case errors.Is(err, ErrInvalidInput):
 		return 400, "invalid_input", true
+	case errors.Is(err, ErrTurnMismatch):
+		return 409, "turn_mismatch", true
 	case errors.Is(err, ErrNotPending), errors.Is(err, ErrConflict), errors.Is(err, ErrRunnerActive):
 		return 409, "conflict", true
 	case errors.Is(err, ErrHandoffInProgress):

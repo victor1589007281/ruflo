@@ -11,8 +11,10 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/engine"
 	"github.com/anthropic/claude-go/pkg/feishu"
+	"github.com/anthropic/claude-go/pkg/termreason"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -142,7 +144,8 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	}
 	// 用 WithCancelCause 保留取消原因链：本地 Interrupt 传 nativeRunCancelCause，
 	// 父 ctx 超时/取消则由 context.Cause(runCtx) 透传 context.DeadlineExceeded / context.Canceled。
-	// runCtx 自身不另起墙钟定时器，回合墙钟超时由父 ctx 的 deadline（如调度 timeoutSec）传导。
+	// runCtx 自身不另起墙钟定时器，回合墙钟超时由父 ctx 的 deadline（如调度 timeoutSec）传导；
+	// 当本回合 BudgetContract 显式携带 wallTimeoutSec 时，在其下再包一层 budgetCtx（WithTimeoutCause）。
 	runCtx, cancelRun := context.WithCancelCause(ctx)
 	r.cancel = cancelRun
 	r.cancelReason = ""
@@ -162,6 +165,12 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	cfg := r.cfg
 	r.mu.Unlock()
 
+	// 本回合预算合并（BUDGET_CONTRACT_V1 关闭时返回 nil，后续全部走 legacy 分支）。
+	turnBudget, berr := resolveTurnBudget(item.Budget, cfg)
+	if berr != nil {
+		return TurnRunResult{Status: "failed", NumTurns: 1, ErrText: berr.Error()}, nil
+	}
+
 	// 1. RunOverrides：在已有覆盖基础上填 Interactor / Confirmation / 子代理审批 / 模型覆盖。
 	ov, _ := engine.RunOverridesFromContext(runCtx)
 	if r.deps.Broker != nil {
@@ -171,7 +180,15 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 		}
 	}
 	ov.AllowSubagentInteractor = cfg.SubagentApprovalOn()
-	if cfg.MaxTurns > 0 {
+	runMaxTokens := cfg.MaxTokens
+	if budget.Enabled() && turnBudget != nil {
+		runTokens := applyBudgetRunOverrides(&ov, turnBudget)
+		if turnBudget.MaxTokens.Mode == budget.ModeBounded && turnBudget.MaxTokens.Value != nil {
+			runMaxTokens = runTokens
+		} else if turnBudget.MaxTokens.Mode == budget.ModeUnlimited {
+			runMaxTokens = 0
+		}
+	} else if cfg.MaxTurns > 0 {
 		ov.MaxTurns = cfg.MaxTurns
 	}
 	if cfg.Model != "" {
@@ -190,13 +207,21 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 		runCtx = engine.WithAutoPlanDisabled(runCtx)
 	}
 
+	// 预算墙钟：基于本回合生效预算 wallTimeoutSec 包 WithTimeoutCause（Kind=turn_timeout）。
+	budgetCtx := runCtx
+	cancelBudgetTimeout := func() {}
+	if dur, tc := nativeBudgetWallTimeout(turnBudget); dur > 0 {
+		budgetCtx, cancelBudgetTimeout = context.WithTimeoutCause(runCtx, dur, tc)
+	}
+	defer cancelBudgetTimeout()
+
 	// run 级累计 token 预算：在底层引擎上挂一个独立的 RunBudgetGate（本轮结束后还原），
 	// 引擎在轮次边界耗尽时以 budget_exhausted 终态停止，绝不伪造 completed。
 	var budgetProbe runBudgetProbe
 	restoreBudget := func() {}
-	if cfg.MaxTokens > 0 && r.deps.SM != nil {
+	if runMaxTokens > 0 && r.deps.SM != nil {
 		if sess := r.deps.SM.Get(r.deps.SessionID); sess != nil && sess.Engine != nil {
-			restoreBudget, budgetProbe = installNativeRunBudget(sess.Engine, cfg.MaxTokens)
+			restoreBudget, budgetProbe = installNativeRunBudget(sess.Engine, runMaxTokens)
 		}
 	}
 	defer restoreBudget()
@@ -256,7 +281,7 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 		}
 	}
 
-	reply, runID, err := r.streamer.ReserveAndRunStream(runCtx, r.deps.SessionID, blocks, promptText, emitFn)
+	reply, runID, err := r.streamer.ReserveAndRunStream(budgetCtx, r.deps.SessionID, blocks, promptText, emitFn)
 	numTurns := nativeNumTurns(r.streamer, r.deps.SessionID)
 	// 用本轮 runID（= 轨迹桶 TraceID）从轨迹底座累加真实 token 用量；采不到时保持 0（omitempty 不下发假非零值）。
 	var usageIn, usageOut int
@@ -272,6 +297,34 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	r.mu.Lock()
 	localReason := r.cancelReason
 	r.mu.Unlock()
+	budgetExceeded := budgetProbe != nil && budgetProbe.Exhausted()
+	if err != nil {
+		es := err.Error()
+		if strings.Contains(es, "budget_exhausted") || strings.Contains(es, "max_tokens_exhausted") || strings.Contains(es, "run token budget exhausted") {
+			budgetExceeded = true
+		}
+	}
+	budgetLimit := runMaxTokens
+	if budgetProbe != nil {
+		budgetLimit = budgetProbe.Limit()
+	}
+	if cancelReasonV1Enabled() {
+		baseStatus := ""
+		if err == nil {
+			baseStatus = "completed"
+		}
+		out := classifyNativeOutcomeV1(budgetCtx, runCtx, localReason, err, TurnRunResult{
+			Reply:        reply,
+			NumTurns:     numTurns,
+			Status:       baseStatus,
+			InputTokens:  usageIn,
+			OutputTokens: usageOut,
+		}, budgetExceeded, budgetLimit, budgetProbeSpent(budgetProbe))
+		if out.Status == "completed" && strings.TrimSpace(out.Reply) == "" {
+			out.Reply = "(无回复内容)"
+		}
+		return out, nil
+	}
 	if st, errText, reason, timedOut, handled := classifyNativeTurnEnd(ctx, runCtx, localReason, err); handled {
 		// 超时返回 Status="failed" + turn_timeout: 前缀错误（非用户取消），
 		// 本地用户取消保持 Status="cancelled" + "interrupted by user"，父 ctx 取消标 parent_cancel。
@@ -285,13 +338,6 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 			CancelReason: reason,
 			TimedOut:     timedOut,
 		}, nil
-	}
-	budgetExceeded := budgetProbe != nil && budgetProbe.Exhausted()
-	if err != nil {
-		es := err.Error()
-		if strings.Contains(es, "budget_exhausted") || strings.Contains(es, "max_tokens_exhausted") || strings.Contains(es, "run token budget exhausted") {
-			budgetExceeded = true
-		}
 	}
 	if budgetExceeded {
 		limit, spent := cfg.MaxTokens, 0
@@ -355,6 +401,14 @@ func (r *NativeRunner) emit(msgType string, fields map[string]any) {
 	}
 }
 
+// budgetProbeSpent 安全读取 budgetProbe 已花费 token（nil 安全）。
+func budgetProbeSpent(p runBudgetProbe) int {
+	if p == nil {
+		return 0
+	}
+	return p.Spent()
+}
+
 // Interrupt 取消当前 RunTurn 的 ctx（引擎没有 QueryEngine.Interrupt()，取消沿 ctx
 // 传到 LLM 流、ToolContext.AbortCh 与嵌套子代理，最终让 streamCh 关闭并释放占位）。
 func (r *NativeRunner) Interrupt(ctx context.Context, mode string) error {
@@ -399,6 +453,28 @@ func (r *NativeRunner) SetAutoPlan(autoPlan *bool) {
 	}
 	v := *autoPlan
 	r.cfg.AutoPlan = &v
+}
+
+// InterruptWithCause 实现 InterruptCauseRunner：以显式 *termreason.Cause 取消当前回合。
+func (r *NativeRunner) InterruptWithCause(ctx context.Context, cause *termreason.Cause) error {
+	if !cancelReasonV1Enabled() || cause == nil || cause.Code == termreason.UserCancel {
+		return r.Interrupt(ctx, "stop")
+	}
+	r.mu.Lock()
+	cancel := r.cancel
+	r.cancelReason = ""
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel(cause)
+	}
+	return nil
+}
+
+// SetBudgetContract 热更新会话级默认预算契约（本回合 item.Budget 优先级更高）。
+func (r *NativeRunner) SetBudgetContract(b *budget.Contract) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cfg.Budget = b
 }
 
 // SetBudgetLimits 热更新执行器的 maxTurns / maxTokens 上限（<=0 表示不限）。

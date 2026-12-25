@@ -12,9 +12,11 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/feishu"
 	"github.com/anthropic/claude-go/pkg/httpauth"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
+	"github.com/anthropic/claude-go/pkg/termreason"
 	"github.com/anthropic/claude-go/pkg/tool"
 )
 
@@ -43,8 +45,10 @@ const (
 	MaxMessageBytes = 256 << 10
 	// MaxDenyMessageLen deny message 最大字符数（2000）。
 	MaxDenyMessageLen = 2000
-	// StateVersion state.json 当前版本号。
+	// StateVersion state.json 当前版本号（保持 1 兼容既有 state.json 读写方）。
 	StateVersion = 1
+	// RCContractVersion RC 线协议契约版本：>=2 表示支持 budget、cancelReason、LastTermination、expectedTurnId。
+	RCContractVersion = 2
 
 	// Phase 取值
 	PhaseIdle        = "idle"
@@ -110,7 +114,25 @@ var (
 	ErrTooManyConns      = errors.New("rc: too many sse connections")
 	ErrRateLimited       = errors.New("rc: rate limited")
 	ErrRCDisabled        = errors.New("rc: disabled")
+	ErrTurnMismatch      = errors.New("rc: turn_mismatch")
+	ErrInvalidCancelReason = errors.New("invalid_cancel_reason")
 )
+
+// TurnMismatchError 携带 expectedTurnId fencing 失败的期望/实际 turn 信息。
+type TurnMismatchError struct {
+	Expected string `json:"expectedTurnId"`
+	Actual   string `json:"actualTurnId"`
+	Busy     bool   `json:"busy"`
+}
+
+func (e *TurnMismatchError) Error() string {
+	if e == nil {
+		return ErrTurnMismatch.Error()
+	}
+	return ErrTurnMismatch.Error() + ": expected=" + e.Expected + " actual=" + e.Actual
+}
+
+func (e *TurnMismatchError) Unwrap() error { return ErrTurnMismatch }
 
 // ---------------------------------------------------------------------------
 // 线协议封装（序列化方法见 wire.go）
@@ -150,9 +172,10 @@ type SessionConfig struct {
 	Executor         string `json:"executor"`                   // "native"|"claude-cli"（默认 native）
 	SubagentApproval *bool  `json:"subagentApproval,omitempty"` // 默认 true
 	AgentInterop     bool   `json:"agentInterop"`
-	MaxTurns         int    `json:"maxTurns,omitempty"`  // 单轮最大模型轮数，<=0 不限
-	MaxTokens        int    `json:"maxTokens,omitempty"` // run 级累计 token 预算，<=0 不限（兼容 maxRunTokens 输入别名）
-	AutoPlan         *bool  `json:"autoPlan,omitempty"`  // 显式 false 时禁止复杂度自判断自动进入只读规划；nil 保持上游默认
+	MaxTurns         int              `json:"maxTurns,omitempty"`  // 单轮最大模型轮数，<=0 不限
+	MaxTokens        int              `json:"maxTokens,omitempty"` // run 级累计 token 预算，<=0 不限（兼容 maxRunTokens 输入别名）
+	AutoPlan         *bool            `json:"autoPlan,omitempty"`  // 显式 false 时禁止复杂度自判断自动进入只读规划；nil 保持上游默认
+	Budget           *budget.Contract `json:"budget,omitempty"`    // 会话级默认三态预算（BUDGET_CONTRACT_V1 开启时参与合并）
 }
 
 // UnmarshalJSON 兼容 maxRunTokens / snake_case 预算别名输入，保持零值语义向后兼容。
@@ -206,8 +229,9 @@ type OutboxItem struct {
 	TurnKey     string       `json:"turnKey,omitempty"`
 	MessageID   string       `json:"messageId,omitempty"` // steer 回收幂等键
 	Attachments []Attachment `json:"attachments,omitempty"`
-	EnqueuedAt  time.Time    `json:"enqueuedAt"`
-	Status      string       `json:"status"` // queued|running|done|cancelled
+	EnqueuedAt  time.Time        `json:"enqueuedAt"`
+	Status      string           `json:"status"` // queued|running|done|cancelled
+	Budget      *budget.Contract `json:"budget,omitempty"` // 本回合显式预算覆盖（随 detached 命令透传）
 }
 
 type TurnKeyRecord struct {
@@ -240,14 +264,31 @@ type InterruptedInfo struct {
 	TurnStartedAt time.Time `json:"turnStartedAt,omitempty"`
 	LastUserText  string    `json:"lastUserText,omitempty"`
 	Inflight      []string  `json:"inflight,omitempty"`
+	CancelReason  string    `json:"cancelReason,omitempty"`
 }
 
 type TurnInfo struct {
-	ID           string    `json:"id"`
-	RunID        string    `json:"runId,omitempty"`
-	StartedAt    time.Time `json:"startedAt"`
-	LastUserText string    `json:"lastUserText,omitempty"`
-	Runner       string    `json:"runner,omitempty"`
+	ID           string           `json:"id"`
+	RunID        string           `json:"runId,omitempty"`
+	StartedAt    time.Time        `json:"startedAt"`
+	LastUserText string           `json:"lastUserText,omitempty"`
+	Runner       string           `json:"runner,omitempty"`
+	Budget       *budget.Contract `json:"budget,omitempty"`
+}
+
+// TerminationInfo 记录最近一次回合的真实终结原因，持久化在 PersistedState 中，重启不丢。
+// 与 InterruptedInfo 的区别：InterruptedInfo 仅表达「用户主动打断、可继续对话」的 UI 状态；
+// TerminationInfo 记录一切终态（包括超时、max_turns、service_restart），不会触发「点击继续」横幅。
+type TerminationInfo struct {
+	TurnID       string           `json:"turnId"`
+	TurnKey      string           `json:"turnKey,omitempty"`
+	Status       string           `json:"status"` // completed | failed | cancelled
+	CancelReason string           `json:"cancelReason,omitempty"`
+	CancelSource string           `json:"cancelSource,omitempty"`
+	Error        string           `json:"error,omitempty"`
+	Budget       *budget.Contract `json:"budget,omitempty"`
+	NumTurns     int              `json:"numTurns,omitempty"`
+	FinishedAt   time.Time        `json:"finishedAt"`
 }
 
 type RunnerInfo struct {
@@ -319,13 +360,16 @@ type PersistedState struct {
 	RunnerOffset      uint64                   `json:"runnerOffset"` // 已提交的 runner 输出字节偏移
 	RunnerStdinOffset uint64                   `json:"runnerStdinOffset"`
 	Contract          ContractStats            `json:"contract"`
+	RCContractVersion int                      `json:"rcContractVersion"`
+	LastTermination   *TerminationInfo         `json:"lastTermination,omitempty"`
 }
 
 // DefaultPersistedState 构造初始空状态（各切片/map 非 nil，便于 JSON 输出 []/{} 而非 null）。
 func DefaultPersistedState(sessionID string) *PersistedState {
 	return &PersistedState{
-		Version:          StateVersion,
-		SessionID:        sessionID,
+		Version:           StateVersion,
+		RCContractVersion: RCContractVersion,
+		SessionID:         sessionID,
 		Phase:            PhaseIdle,
 		Pending:          []PendingItem{},
 		PendingQuestions: []PendingItem{},
@@ -362,9 +406,10 @@ type ConfigPatch struct {
 	SubagentApproval *bool   `json:"subagentApproval,omitempty"`
 	AgentInterop     *bool   `json:"agentInterop,omitempty"`
 	ClearAllowRules  bool    `json:"clearAllowRules,omitempty"`
-	MaxTurns         *int    `json:"maxTurns,omitempty"`  // <=0 表示清除上限恢复不限
-	MaxTokens        *int    `json:"maxTokens,omitempty"` // run 级累计 token 预算；<=0 恢复不限（兼容 maxRunTokens 输入别名）
-	AutoPlan         *bool   `json:"autoPlan,omitempty"`  // 显式 false 禁止自动进入只读规划，true 恢复
+	MaxTurns         *int             `json:"maxTurns,omitempty"`  // 0 表示清除覆盖恢复 inherit
+	MaxTokens        *int             `json:"maxTokens,omitempty"` // run 级累计 token 预算；<=0 恢复不限（兼容 maxRunTokens 输入别名）
+	AutoPlan         *bool            `json:"autoPlan,omitempty"`  // 显式 false 禁止自动进入只读规划，true 恢复
+	Budget           *budget.Contract `json:"budget,omitempty"`    // 会话级默认三态预算 patch
 }
 
 // UnmarshalJSON 兼容 maxRunTokens / snake_case 预算别名输入，显式 0 同样生效（用于清除上限）。
@@ -417,6 +462,27 @@ type TurnRunResult struct {
 	CancelReason string `json:"cancelReason,omitempty"`
 	// TimedOut 仅在回合因 context.DeadlineExceeded 超时结束时为 true（omitempty）。
 	TimedOut bool `json:"timedOut,omitempty"`
+	// CancelSource 标记触发取消/预算终止的来源（如 user、schedule、engine），与 cancelReason 配对。
+	CancelSource string `json:"cancelSource,omitempty"`
+}
+
+// InterruptRequest 是 /rc/interrupt 的内部结构化请求。
+type InterruptRequest struct {
+	Mode           string `json:"mode"`
+	Text           string `json:"text,omitempty"`
+	TurnKey        string `json:"turnKey,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	Source         string `json:"source,omitempty"`
+	TimeoutSec     int    `json:"timeoutSec,omitempty"`
+	ExpectedTurnID string `json:"expectedTurnId,omitempty"`
+}
+
+// InterruptResult 是 /rc/interrupt 的结构化结果。
+type InterruptResult struct {
+	Acked      bool   `json:"acked"`
+	AlreadyIdle bool  `json:"alreadyIdle"`
+	TurnID     string `json:"turnId,omitempty"`
+	Reason     string `json:"reason,omitempty"`
 }
 
 // 内部桥 DTO（独立 loopback listener 上使用）。
@@ -628,6 +694,26 @@ type TurnEngine interface {
 	// Dispose 释放会话控制面。killRunner=false（serve 优雅退出/重启）：只解除挂接，不杀 detached runner；
 	// killRunner=true（显式删除/handoff）：终止 runner。
 	Dispose(ctx context.Context, killRunner bool)
+}
+
+// InterruptReasonEngine 是 TurnEngine 的可选扩展接口（不改动 TurnEngine 以免破坏既有 stub）。
+type InterruptReasonEngine interface {
+	InterruptWithReason(ctx context.Context, req InterruptRequest) (InterruptResult, error)
+}
+
+// BudgetPostMessageEngine 是 TurnEngine 的可选扩展接口：支持携带单回合 BudgetContract 的 PostMessage。
+type BudgetPostMessageEngine interface {
+	PostMessageWithBudget(ctx context.Context, text, turnKey string, attachments []Attachment, preApprove []AllowRule, turnBudget *budget.Contract) (*PostMessageResult, error)
+}
+
+// InterruptCauseRunner 是 Runner 的可选扩展接口：以 *termreason.Cause 取消底层执行。
+type InterruptCauseRunner interface {
+	InterruptWithCause(ctx context.Context, cause *termreason.Cause) error
+}
+
+// BudgetContractSetter 是 Runner 的可选扩展接口：同步会话级预算契约。
+type BudgetContractSetter interface {
+	SetBudgetContract(b *budget.Contract)
 }
 
 // Runner 是执行器接口（WP3 NativeRunner、WP6 ClaudeCliRunner 与 detached 代理实现）。
