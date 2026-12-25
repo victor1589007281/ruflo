@@ -11,6 +11,7 @@ type RoleConfigPatch struct {
 	MaxTokens  *int    `json:"maxTokens"`
 	TimeoutSec *int    `json:"timeoutSec"`
 	ModelAlias *string `json:"modelAlias"`
+	Cwd        *string `json:"cwd"`
 }
 
 type RoleDTO struct {
@@ -25,10 +26,35 @@ type RoleDTO struct {
 	SessionPolicy     string   `json:"sessionPolicy"`
 	PermMode          string   `json:"permMode"`
 	SessionID         string   `json:"sessionId"`
+	Cwd               string   `json:"cwd"`
 	LegacySessionIDs  []string `json:"legacySessionIds"`
 	LegacySubjectKeys []string `json:"legacySubjectKeys"`
+	MergedInto        string   `json:"mergedInto,omitempty"`
 	IsScheduleDerived bool     `json:"isScheduleDerived"`
 	Archived          bool     `json:"archived"`
+}
+
+// RoleBindNativeRequest 把指定主体（含原 KindClaudeSession 常设会话投影）固定为 native 角色，
+// 并把旧派生/临时角色并入它（merged_into + archived）。纯配置落库，绝不触发模型回合。
+type RoleBindNativeRequest struct {
+	SubjectKey       string   `json:"subjectKey"`
+	Name             string   `json:"name"`
+	Role             string   `json:"role"`
+	SessionID        string   `json:"sessionId"`
+	Cwd              string   `json:"cwd"`
+	ModelAlias       string   `json:"modelAlias"`
+	PermMode         string   `json:"permMode"`
+	TimeoutSec       int      `json:"timeoutSec"`
+	MaxTurns         int      `json:"maxTurns"`
+	MaxTokens        int      `json:"maxTokens"`
+	MergeSubjectKeys []string `json:"mergeSubjectKeys"`
+}
+
+type RoleBindNativeResponse struct {
+	OK         bool     `json:"ok"`
+	Target     RoleDTO  `json:"target"`
+	MergedKeys []string `json:"mergedKeys"`
+	BackupPath string   `json:"backupPath"`
 }
 
 // RoleMigrationItem 是 migration-preview 的一条角色迁移建议。

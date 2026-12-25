@@ -180,6 +180,9 @@ func mergeRoleMetaFromDispatch(m *roleMetaRow, req botcontract.DispatchRequest, 
 	if spec.ModelAlias != "" {
 		m.ModelAlias = spec.ModelAlias
 	}
+	if strings.TrimSpace(req.Cwd) != "" {
+		m.Cwd = strings.TrimSpace(req.Cwd)
+	}
 	if !freshSession {
 		if m.SessionID != "" && m.SessionID != sessionID {
 			m.LegacySessionIDs = appendUniqueStr(m.LegacySessionIDs, m.SessionID)

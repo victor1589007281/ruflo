@@ -515,6 +515,7 @@ func (r *Runtime) handleToolListSubjects(ctx context.Context, sessionID string, 
 		SessionID string `json:"sessionId,omitempty"`
 		RunID     string `json:"runId,omitempty"`
 	}
+	subs = r.FilterMergedSubjects(ctx, userID, subs)
 	list := make([]subBrief, 0, min(len(subs), a.Limit))
 	for _, s := range subs {
 		if len(list) >= a.Limit {

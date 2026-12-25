@@ -143,6 +143,11 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 			req.ModelAlias = roleMeta.ModelAlias
 			req.ModelExplicit = true
 		}
+		// 角色持久 cwd：未显式传 Cwd 时优先沿用 bot_role_meta.cwd，避免每次定时跑回落默认 /workspace 覆盖会话目录。
+		if strings.TrimSpace(req.Cwd) == "" && strings.TrimSpace(roleMeta.Cwd) != "" {
+			cwd = strings.TrimSpace(roleMeta.Cwd)
+			req.Cwd = cwd
+		}
 	}
 
 	execType := strings.ToLower(strings.TrimSpace(req.ExecutorType))

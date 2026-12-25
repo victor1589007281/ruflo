@@ -314,7 +314,20 @@ func (r *Runtime) GetColleagueReports(ctx context.Context, userID string, args j
 	if limit > 50 {
 		limit = 50
 	}
-	runs, err := r.querySubjectReportsRuns(ctx, userID, subjectKey, since, until, hasSince, hasUntil, limit)
+	extraSubjectKeys := []string{}
+	if m, merr := r.loadRoleMeta(ctx, userID, subjectKey); merr == nil && m != nil {
+		if strings.TrimSpace(m.MergedInto) != "" {
+			canonical := strings.TrimSpace(m.MergedInto)
+			extraSubjectKeys = append(extraSubjectKeys, subjectKey)
+			subjectKey = canonical
+			if tm, terr := r.loadRoleMeta(ctx, userID, subjectKey); terr == nil && tm != nil {
+				extraSubjectKeys = append(extraSubjectKeys, tm.LegacySubjectKeys...)
+			}
+		} else {
+			extraSubjectKeys = append(extraSubjectKeys, m.LegacySubjectKeys...)
+		}
+	}
+	runs, err := r.querySubjectReportsRuns(ctx, userID, subjectKey, since, until, hasSince, hasUntil, limit, extraSubjectKeys...)
 	if err != nil {
 		return nil, err
 	}

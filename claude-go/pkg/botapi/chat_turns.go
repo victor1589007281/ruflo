@@ -437,6 +437,31 @@ func (s *Server) handlePatchRoleConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSONStatus(w, http.StatusOK, map[string]any{"ok": true, "role": dto})
 }
 
+func (s *Server) handleBindNativeRole(w http.ResponseWriter, r *http.Request) {
+	uid := userIDFromCtx(r.Context())
+	binder, ok := s.rt.(interface {
+		BindNativeRole(context.Context, string, botcontract.RoleBindNativeRequest) (*botcontract.RoleBindNativeResponse, error)
+	})
+	if !ok || s.rt == nil {
+		writeJSONStatus(w, http.StatusOK, map[string]any{"ok": false, "error": "当前运行时不支持绑定固定 native 角色"})
+		return
+	}
+	var req botcontract.RoleBindNativeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效 JSON body"})
+		return
+	}
+	out, err := binder.BindNativeRole(r.Context(), uid, req)
+	if err != nil {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if out.MergedKeys == nil {
+		out.MergedKeys = []string{}
+	}
+	writeJSONStatus(w, http.StatusOK, out)
+}
+
 func (s *Server) handleRoleMigrationPreview(w http.ResponseWriter, r *http.Request) {
 	uid := userIDFromCtx(r.Context())
 	previewer, ok := s.rt.(interface {

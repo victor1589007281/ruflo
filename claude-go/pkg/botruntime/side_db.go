@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS bot_role_meta (
     is_schedule_derived INTEGER NOT NULL DEFAULT 0,
     archived INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (user_id, subject_key)
 );
 CREATE INDEX IF NOT EXISTS idx_bot_role_meta_session ON bot_role_meta(session_id);
@@ -60,6 +61,7 @@ type roleMetaRow struct {
 	IsScheduleDerived bool
 	Archived          bool
 	UpdatedAt         string
+	Cwd               string
 }
 
 func (r *Runtime) sideDBConn(ctx context.Context) (*sql.DB, error) {
@@ -84,6 +86,13 @@ func (r *Runtime) sideDBConn(ctx context.Context) (*sql.DB, error) {
 	if _, err := db.ExecContext(cctx, botRoleMetaDDL); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	// 旧库平滑升级：为已存在的 bot_role_meta 补 cwd 列（重复列报错忽略）。
+	if _, err := db.ExecContext(cctx, `ALTER TABLE bot_role_meta ADD COLUMN cwd TEXT NOT NULL DEFAULT ''`); err != nil {
+		if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 	r.sideDB = db
 	return db, nil
@@ -119,7 +128,7 @@ func scanRoleMetaRow(sc interface{ Scan(...any) error }) (roleMetaRow, error) {
 	var isSched, arch int
 	err := sc.Scan(&m.UserID, &m.SubjectKey, &m.ExecutorType, &m.AgentName, &m.ModelAlias,
 		&m.MaxTurns, &m.MaxTokens, &m.TimeoutSec, &m.SessionPolicy, &m.PermMode, &m.ToolProfile,
-		&toolsJ, &m.SessionID, &lsessJ, &lsubjJ, &m.MergedInto, &isSched, &arch, &m.UpdatedAt)
+		&toolsJ, &m.SessionID, &lsessJ, &lsubjJ, &m.MergedInto, &isSched, &arch, &m.UpdatedAt, &m.Cwd)
 	if err != nil {
 		return m, err
 	}
@@ -133,7 +142,7 @@ func scanRoleMetaRow(sc interface{ Scan(...any) error }) (roleMetaRow, error) {
 	return m, nil
 }
 
-const roleMetaCols = `user_id, subject_key, executor_type, agent_name, model_alias, max_turns, max_tokens, timeout_sec, session_policy, perm_mode, tool_profile, allowed_tools_json, session_id, legacy_session_ids_json, legacy_subject_keys_json, merged_into, is_schedule_derived, archived, updated_at`
+const roleMetaCols = `user_id, subject_key, executor_type, agent_name, model_alias, max_turns, max_tokens, timeout_sec, session_policy, perm_mode, tool_profile, allowed_tools_json, session_id, legacy_session_ids_json, legacy_subject_keys_json, merged_into, is_schedule_derived, archived, updated_at, cwd`
 
 func (r *Runtime) loadRoleMeta(ctx context.Context, userID, subjectKey string) (*roleMetaRow, error) {
 	db, err := r.sideDBConn(ctx)
@@ -180,7 +189,7 @@ func (r *Runtime) upsertRoleMeta(ctx context.Context, m roleMetaRow) error {
 	if m.UpdatedAt == "" {
 		m.UpdatedAt = nowStr()
 	}
-	_, err = db.ExecContext(ctx, `INSERT INTO bot_role_meta (`+roleMetaCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err = db.ExecContext(ctx, `INSERT INTO bot_role_meta (`+roleMetaCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(user_id, subject_key) DO UPDATE SET
   executor_type=excluded.executor_type,
   agent_name=excluded.agent_name,
@@ -198,11 +207,12 @@ ON CONFLICT(user_id, subject_key) DO UPDATE SET
   merged_into=excluded.merged_into,
   is_schedule_derived=excluded.is_schedule_derived,
   archived=excluded.archived,
-  updated_at=excluded.updated_at`,
+  updated_at=excluded.updated_at,
+  cwd=excluded.cwd`,
 		m.UserID, m.SubjectKey, m.ExecutorType, m.AgentName, m.ModelAlias,
 		m.MaxTurns, m.MaxTokens, m.TimeoutSec, m.SessionPolicy, m.PermMode, m.ToolProfile,
 		m.allowedToolsJSON(), m.SessionID, m.legacySessionIDsJSON(), m.legacySubjectKeysJSON(),
-		m.MergedInto, boolToInt(m.IsScheduleDerived), boolToInt(m.Archived), m.UpdatedAt)
+		m.MergedInto, boolToInt(m.IsScheduleDerived), boolToInt(m.Archived), m.UpdatedAt, m.Cwd)
 	return err
 }
 
@@ -321,12 +331,20 @@ func parseRunTime(s string) (time.Time, bool) {
 }
 
 // querySubjectReportsRuns 返回 subject 在 [since, until] 内的 run（按时间倒序，limit 上限 50）。
-func (r *Runtime) querySubjectReportsRuns(ctx context.Context, userID, subjectKey string, since, until time.Time, hasSince, hasUntil bool, limit int) ([]botcontract.Run, error) {
+func (r *Runtime) querySubjectReportsRuns(ctx context.Context, userID, subjectKey string, since, until time.Time, hasSince, hasUntil bool, limit int, extraSubjectKeys ...string) ([]botcontract.Run, error) {
 	db, err := r.sideDBConn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT id, created_at, started_at FROM runs WHERE user_id = ? AND subject_key = ? ORDER BY rowid DESC LIMIT 2000`, userID, subjectKey)
+	keys := appendUniqueStr([]string{subjectKey}, extraSubjectKeys...)
+	ph := make([]string, 0, len(keys))
+	args := make([]any, 0, len(keys)+1)
+	args = append(args, userID)
+	for _, k := range keys {
+		ph = append(ph, "?")
+		args = append(args, k)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT id, created_at, started_at FROM runs WHERE user_id = ? AND subject_key IN (`+strings.Join(ph, ",")+`) ORDER BY rowid DESC LIMIT 2000`, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -191,6 +191,9 @@ func (r *Runtime) UpdateRoleConfig(ctx context.Context, userID, subjectKey strin
 	if patch.ModelAlias != nil {
 		m.ModelAlias = strings.TrimSpace(*patch.ModelAlias)
 	}
+	if patch.Cwd != nil {
+		m.Cwd = strings.TrimSpace(*patch.Cwd)
+	}
 	m.UpdatedAt = nowStr()
 	if err := r.upsertRoleMeta(ctx, m); err != nil {
 		return nil, err
@@ -204,11 +207,213 @@ func (r *Runtime) UpdateRoleConfig(ctx context.Context, userID, subjectKey strin
 	return &dto, nil
 }
 
+// FilterMergedSubjects 从桌面/bootstrap/subjects 投影中剔除已 merged_into 并入主角色的旧主体；
+// 只过滤展示与工具列表，绝不删除 subjects 行或 runs 历史（runs 历史通过 LegacySubjectKeys 继续可查）。
+func (r *Runtime) FilterMergedSubjects(ctx context.Context, userID string, subs []botcontract.Subject) []botcontract.Subject {
+	if len(subs) == 0 || strings.TrimSpace(userID) == "" {
+		return subs
+	}
+	metaMap, err := r.listRoleMeta(ctx, userID)
+	if err != nil || len(metaMap) == 0 {
+		return subs
+	}
+	merged := make(map[string]bool)
+	for k, m := range metaMap {
+		if strings.TrimSpace(m.MergedInto) != "" {
+			merged[k] = true
+		}
+	}
+	if len(merged) == 0 {
+		return subs
+	}
+	out := make([]botcontract.Subject, 0, len(subs))
+	for _, s := range subs {
+		if !merged[s.Key] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// BindNativeRole 把目标主体（含原 KindClaudeSession 常设会话）落库为固定 claude_native 角色，
+// 并把 mergeSubjectKeys 指定的旧派生/临时角色合并进它（bot_role_meta.merged_into + archived）。
+// 全程只做 VACUUM INTO 备份 + 元数据/投影写库，绝不触发任何模型回合，也不会新建 subj_sched_* 派生卡。
+func (r *Runtime) BindNativeRole(ctx context.Context, userID string, req botcontract.RoleBindNativeRequest) (*botcontract.RoleBindNativeResponse, error) {
+	targetKey := strings.TrimSpace(req.SubjectKey)
+	if targetKey == "" {
+		return nil, fmt.Errorf("%w: subjectKey 不能为空", botcontract.ErrInvalidInput)
+	}
+	if targetKey == botcontract.SuperBotSubjectKey {
+		return nil, fmt.Errorf("%w: 不能把 Super Bot 自身绑定为普通角色", botcontract.ErrInvalidInput)
+	}
+	sessionID := strings.TrimSpace(req.SessionID)
+	if sessionID == "" || isLegacyBotSessionID(sessionID) || sessionID == botcontract.SuperBotSessionID {
+		return nil, fmt.Errorf("%w: sessionId 必须是有效的真实 webapp 会话 ID", botcontract.ErrInvalidInput)
+	}
+	permMode := strings.TrimSpace(req.PermMode)
+	if permMode == "" {
+		permMode = "bypass"
+	}
+	switch permMode {
+	case "default", "dontAsk", "bypass", "acceptEdits", "plan":
+	default:
+		return nil, fmt.Errorf("非法 permMode %q（仅支持 default/dontAsk/bypass/acceptEdits/plan）", permMode)
+	}
+	if req.TimeoutSec < 0 || req.TimeoutSec > 86400 {
+		return nil, fmt.Errorf("timeoutSec 必须在 0..86400 之间")
+	}
+	if req.MaxTurns < 0 || req.MaxTokens < 0 {
+		return nil, fmt.Errorf("maxTurns/maxTokens 必须 >= 0")
+	}
+
+	uid := r.resolveScheduleUserID(ctx, userID, targetKey)
+	mergeKeys := make([]string, 0, len(req.MergeSubjectKeys))
+	for _, k := range req.MergeSubjectKeys {
+		k = strings.TrimSpace(k)
+		if k != "" && k != targetKey {
+			mergeKeys = appendUniqueStr(mergeKeys, k)
+		}
+	}
+
+	// 1. 先备份再写库：备份失败直接中止，绝不带伤写入。
+	backupPath, err := r.backupBeforeRoleMigration(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	existingSub, hasSub, err := r.findSubject(ctx, uid, targetKey)
+	if err != nil {
+		return nil, err
+	}
+	tm := roleMetaRow{UserID: uid, SubjectKey: targetKey, LegacySessionIDs: []string{}, LegacySubjectKeys: []string{}}
+	if cur, merr := r.loadRoleMeta(ctx, uid, targetKey); merr == nil && cur != nil {
+		tm = *cur
+	}
+	tm.UserID = uid
+	tm.SubjectKey = targetKey
+	tm.ExecutorType = "claude_native"
+	tm.SessionID = sessionID
+	tm.PermMode = permMode
+	tm.SessionPolicy = "reuse_role_session"
+	tm.IsScheduleDerived = false
+	tm.Archived = false
+	tm.MergedInto = ""
+	if strings.TrimSpace(req.Cwd) != "" {
+		tm.Cwd = strings.TrimSpace(req.Cwd)
+	}
+	if strings.TrimSpace(req.ModelAlias) != "" {
+		tm.ModelAlias = strings.TrimSpace(req.ModelAlias)
+	}
+	if req.TimeoutSec > 0 {
+		tm.TimeoutSec = req.TimeoutSec
+	} else if tm.TimeoutSec <= 0 {
+		tm.TimeoutSec = 1800
+	}
+	if req.MaxTurns > 0 {
+		tm.MaxTurns = req.MaxTurns
+	}
+	if req.MaxTokens > 0 {
+		tm.MaxTokens = req.MaxTokens
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" && hasSub {
+		name = strings.TrimSpace(existingSub.Name)
+	}
+	if name == "" {
+		name = targetKey
+	}
+	roleName := strings.TrimSpace(req.Role)
+	if roleName == "" && hasSub && strings.TrimSpace(existingSub.Role) != "" && existingSub.Role != "webapp 会话" {
+		roleName = strings.TrimSpace(existingSub.Role)
+	}
+	if roleName == "" {
+		roleName = name
+	}
+
+	// 2. 收集被合并主体的历史会话与 key，挂到主角色 legacy 列表以便追溯。
+	for _, mk := range mergeKeys {
+		sm, _ := r.loadRoleMeta(ctx, uid, mk)
+		sub, ok, _ := r.findSubject(ctx, uid, mk)
+		srcSid := ""
+		if sm != nil {
+			srcSid = strings.TrimSpace(sm.SessionID)
+		}
+		if srcSid == "" && ok {
+			srcSid = strings.TrimSpace(sub.SessionID)
+		}
+		if srcSid != "" && srcSid != sessionID && !isLegacyBotSessionID(srcSid) {
+			tm.LegacySessionIDs = appendUniqueStr(tm.LegacySessionIDs, srcSid)
+		}
+		tm.LegacySubjectKeys = appendUniqueStr(tm.LegacySubjectKeys, mk)
+	}
+	tm.LegacySessionIDs = appendUniqueStr(tm.LegacySessionIDs)
+	tm.LegacySubjectKeys = appendUniqueStr(tm.LegacySubjectKeys)
+	tm.UpdatedAt = nowStr()
+
+	// 3. 写目标主体投影（UpsertSubjectSpec 保留既有 State/Bubble/Progress，绝不重置运行状态）。
+	host := ""
+	if hasSub {
+		host = strings.TrimSpace(existingSub.Host)
+	}
+	if host == "" || host == "webapp" {
+		host = "local"
+	}
+	targetSub := botcontract.Subject{
+		Key:       targetKey,
+		Kind:      botcontract.KindBot,
+		Name:      name,
+		Role:      roleName,
+		Host:      host,
+		SessionID: sessionID,
+	}
+	if err := r.st.UpsertSubjectSpec(ctx, uid, targetSub); err != nil {
+		return nil, err
+	}
+	if err := r.upsertRoleMeta(ctx, tm); err != nil {
+		return nil, err
+	}
+
+	// 4. 写源角色 meta：merged_into + archived，保留原 SessionID 与历史 runs（不删 subjects/runs 行）。
+	for _, mk := range mergeKeys {
+		sm := roleMetaRow{UserID: uid, SubjectKey: mk, LegacySessionIDs: []string{}, LegacySubjectKeys: []string{}}
+		if cur, merr := r.loadRoleMeta(ctx, uid, mk); merr == nil && cur != nil {
+			sm = *cur
+		}
+		sm.UserID = uid
+		sm.SubjectKey = mk
+		if sm.SessionID == "" {
+			if srcSub, ok, _ := r.findSubject(ctx, uid, mk); ok {
+				sm.SessionID = strings.TrimSpace(srcSub.SessionID)
+			}
+		}
+		sm.MergedInto = targetKey
+		sm.Archived = true
+		sm.UpdatedAt = nowStr()
+		if err := r.upsertRoleMeta(ctx, sm); err != nil {
+			return nil, err
+		}
+	}
+
+	subAfter, ok, _ := r.findSubject(ctx, uid, targetKey)
+	if !ok {
+		subAfter = targetSub
+	}
+	dto := roleDTOFrom(subAfter, &tm)
+	return &botcontract.RoleBindNativeResponse{
+		OK:         true,
+		Target:     dto,
+		MergedKeys: mergeKeys,
+		BackupPath: backupPath,
+	}, nil
+}
+
 func roleDTOFrom(sub botcontract.Subject, m *roleMetaRow) botcontract.RoleDTO {
 	execType := normalizeExecutorTypeForRole(m)
 	timeoutSec := 1800
 	sessionPolicy := "reuse_role_session"
 	agentName, modelAlias, permMode, sessionID := "", "", "", sub.SessionID
+	cwd, mergedInto := "", ""
 	maxTurns, maxTokens := 0, 0
 	legacySess := []string{}
 	legacySubj := []string{}
@@ -218,6 +423,8 @@ func roleDTOFrom(sub botcontract.Subject, m *roleMetaRow) botcontract.RoleDTO {
 		agentName = m.AgentName
 		modelAlias = m.ModelAlias
 		permMode = m.PermMode
+		cwd = m.Cwd
+		mergedInto = strings.TrimSpace(m.MergedInto)
 		maxTurns = m.MaxTurns
 		maxTokens = m.MaxTokens
 		if m.TimeoutSec > 0 {
@@ -246,8 +453,10 @@ func roleDTOFrom(sub botcontract.Subject, m *roleMetaRow) botcontract.RoleDTO {
 		SessionPolicy:     sessionPolicy,
 		PermMode:          permMode,
 		SessionID:         sessionID,
+		Cwd:               cwd,
 		LegacySessionIDs:  appendUniqueStr(legacySess),
 		LegacySubjectKeys: appendUniqueStr(legacySubj),
+		MergedInto:        mergedInto,
 		IsScheduleDerived: isSched,
 		Archived:          archived,
 	}

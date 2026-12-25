@@ -26,6 +26,7 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("GET /api/bot/runs/{runId}/report", s.handleRunReport)
 	mux.HandleFunc("GET /api/bot/roles", s.handleListRoles)
 	mux.HandleFunc("PATCH /api/bot/roles/{subjectKey}", s.handlePatchRoleConfig)
+	mux.HandleFunc("POST /api/bot/roles/bind-native", s.handleBindNativeRole)
 	mux.HandleFunc("POST /api/bot/roles/migration-preview", s.handleRoleMigrationPreview)
 	mux.HandleFunc("POST /api/bot/roles/migrate", s.handleRoleMigrate)
 
@@ -52,6 +53,9 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSONStatus(w, http.StatusInternalServerError, botcontract.ErrorResponse{Error: err.Error()})
 		return
+	}
+	if data != nil {
+		data.Subjects = s.filterMergedSubjects(ctx, uid, data.Subjects)
 	}
 	writeJSONStatus(w, http.StatusOK, map[string]any{"seq": seq, "data": data})
 }
@@ -194,7 +198,20 @@ func (s *Server) handleSubjects(w http.ResponseWriter, r *http.Request) {
 	if subs == nil {
 		subs = []botcontract.Subject{}
 	}
+	subs = s.filterMergedSubjects(ctx, uid, subs)
 	writeJSONStatus(w, http.StatusOK, map[string]any{"subjects": subs})
+}
+
+func (s *Server) filterMergedSubjects(ctx context.Context, uid string, subs []botcontract.Subject) []botcontract.Subject {
+	if s.rt == nil {
+		return subs
+	}
+	if f, ok := s.rt.(interface {
+		FilterMergedSubjects(context.Context, string, []botcontract.Subject) []botcontract.Subject
+	}); ok {
+		return f.FilterMergedSubjects(ctx, uid, subs)
+	}
+	return subs
 }
 
 func (s *Server) handleSubjectDetail(w http.ResponseWriter, r *http.Request) {
