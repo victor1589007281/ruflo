@@ -144,7 +144,10 @@ func migrateSchema(ctx context.Context, db *sql.DB) error {
 				report_markdown TEXT NOT NULL DEFAULT '',
 				input_tokens INTEGER NOT NULL DEFAULT 0,
 				output_tokens INTEGER NOT NULL DEFAULT 0,
-				error TEXT NOT NULL DEFAULT ''
+				error TEXT NOT NULL DEFAULT '',
+				cancel_reason TEXT NOT NULL DEFAULT '',
+				cancel_source TEXT NOT NULL DEFAULT '',
+				budget_json TEXT NOT NULL DEFAULT ''
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due ON scheduled_tasks(enabled, next_run_at)`,
 			`CREATE INDEX IF NOT EXISTS idx_task_runs_task_started ON task_runs(task_id, started_at)`,
@@ -160,7 +163,59 @@ func migrateSchema(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
+	// 已存在 user_version=1 的库同样需要幂等补齐新增列；新库 CREATE 已含列，此处为 no-op。
+	// 注意保持 user_version=1（服务契约测试断言为 1），升级 user_version 不属于本次变更。
+	if err := ensureTaskRunColumns(ctx, db); err != nil {
+		return err
+	}
 	return nil
+}
+
+var taskRunExtraColumns = []struct{ name, ddl string }{
+	{"cancel_reason", `ALTER TABLE task_runs ADD COLUMN cancel_reason TEXT NOT NULL DEFAULT ''`},
+	{"cancel_source", `ALTER TABLE task_runs ADD COLUMN cancel_source TEXT NOT NULL DEFAULT ''`},
+	{"budget_json", `ALTER TABLE task_runs ADD COLUMN budget_json TEXT NOT NULL DEFAULT ''`},
+}
+
+func ensureTaskRunColumns(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(task_runs)`)
+	if err != nil {
+		return fmt.Errorf("pragma table_info(task_runs): %w", err)
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	// SQLite SetMaxOpenConns(1) 下必须先关闭 rows，再在事务内执行 ALTER TABLE。
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, col := range taskRunExtraColumns {
+		if !have[col.name] {
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return fmt.Errorf("add column task_runs.%s: %w", col.name, err)
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 const taskColumns = `id, COALESCE(external_id,''), name, enabled, status, cron, timezone, once,
@@ -189,6 +244,12 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 	}
 	if err := json.Unmarshal([]byte(policyJSON), &t.Policy); err != nil {
 		return t, fmt.Errorf("decode policy_json for %s: %w", t.ID, err)
+	}
+	if t.Policy.Budget == nil {
+		// 旧 policy_json 无 budget 字段：读取时按旧平铺规则迁移出契约视图，不改写旧平铺字段与 DB JSON。
+		if b, berr := legacyPolicyBudget(t.Policy, t.Target.Kind); berr == nil {
+			t.Policy.Budget = b
+		}
 	}
 	if t.Target.DigestGroup == nil {
 		t.Target.DigestGroup = []string{}
@@ -349,19 +410,25 @@ func listDueTasksQ(ctx context.Context, q dbQuerier, nowDB string, limit int) ([
 const runColumns = `r.id, r.task_id, COALESCE(t.name,''), r.run_key,
 	COALESCE(r.scheduled_for,''), COALESCE(r.started_at,''), COALESCE(r.finished_at,''),
 	r.status, r.external_run_id, r.subject_key, r.session_id, r.verdict, r.summary,
-	r.report_markdown, r.input_tokens, r.output_tokens, r.error`
+	r.report_markdown, r.input_tokens, r.output_tokens, r.error,
+	COALESCE(r.cancel_reason,''), COALESCE(r.cancel_source,''), COALESCE(r.budget_json,'')`
 
 func scanRun(row interface{ Scan(...any) error }) (TaskRun, error) {
 	var r TaskRun
 	var sched, started, finished sql.NullString
+	var cancelReason, cancelSource, budgetJSON sql.NullString
 	err := row.Scan(
 		&r.ID, &r.TaskID, &r.TaskName, &r.RunKey, &sched, &started, &finished,
 		&r.Status, &r.ExternalRunID, &r.SubjectKey, &r.SessionID, &r.Verdict, &r.Summary,
 		&r.ReportMarkdown, &r.InputTokens, &r.OutputTokens, &r.Error,
+		&cancelReason, &cancelSource, &budgetJSON,
 	)
 	if err != nil {
 		return r, err
 	}
+	r.CancelReason = cancelReason.String
+	r.CancelSource = cancelSource.String
+	r.BudgetJSON = budgetJSON.String
 	r.ScheduledFor = dbTimeToJSON(sched)
 	r.StartedAt = dbTimeToJSON(started)
 	r.FinishedAt = dbTimeToJSON(finished)
@@ -383,11 +450,12 @@ func getRunQ(ctx context.Context, q dbQuerier, runID string) (*TaskRun, error) {
 func insertRunQ(ctx context.Context, q dbQuerier, r *TaskRun) error {
 	_, err := q.ExecContext(ctx, `INSERT INTO task_runs (
 		id, task_id, run_key, scheduled_for, started_at, finished_at, status, external_run_id,
-		subject_key, session_id, verdict, summary, report_markdown, input_tokens, output_tokens, error
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		subject_key, session_id, verdict, summary, report_markdown, input_tokens, output_tokens, error,
+		cancel_reason, cancel_source, budget_json
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ID, r.TaskID, r.RunKey, nullTimeDB(r.ScheduledFor), nullTimeDB(r.StartedAt), nullTimeDB(r.FinishedAt),
 		r.Status, r.ExternalRunID, r.SubjectKey, r.SessionID, r.Verdict, r.Summary, r.ReportMarkdown,
-		r.InputTokens, r.OutputTokens, r.Error,
+		r.InputTokens, r.OutputTokens, r.Error, r.CancelReason, r.CancelSource, r.BudgetJSON,
 	)
 	return err
 }
@@ -395,10 +463,10 @@ func insertRunQ(ctx context.Context, q dbQuerier, r *TaskRun) error {
 func updateRunResultQ(ctx context.Context, q dbQuerier, r *TaskRun) error {
 	_, err := q.ExecContext(ctx, `UPDATE task_runs SET
 		finished_at=?, status=?, external_run_id=?, subject_key=?, session_id=?, verdict=?, summary=?,
-		report_markdown=?, input_tokens=?, output_tokens=?, error=?
+		report_markdown=?, input_tokens=?, output_tokens=?, error=?, cancel_reason=?, cancel_source=?, budget_json=?
 		WHERE id=?`,
 		nullTimeDB(r.FinishedAt), r.Status, r.ExternalRunID, r.SubjectKey, r.SessionID, r.Verdict, r.Summary,
-		r.ReportMarkdown, r.InputTokens, r.OutputTokens, r.Error, r.ID,
+		r.ReportMarkdown, r.InputTokens, r.OutputTokens, r.Error, r.CancelReason, r.CancelSource, r.BudgetJSON, r.ID,
 	)
 	return err
 }

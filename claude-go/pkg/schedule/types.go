@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/anthropic/claude-go/pkg/budget"
 )
 
 const (
@@ -89,14 +91,15 @@ type Target struct {
 
 // Policy is the JSON "policy" object of TaskDTO (contract §2.3).
 type Policy struct {
-	ExecutorType  string `json:"executorType"`
-	AgentName     string `json:"agentName"`
-	ModelAlias    string `json:"modelAlias"`
-	MaxTurns      int    `json:"maxTurns"`
-	MaxTokens     int    `json:"maxTokens"`
-	TimeoutSec    int    `json:"timeoutSec"`
-	SessionPolicy string `json:"sessionPolicy"`
-	OneShot       bool   `json:"oneShot"`
+	ExecutorType  string           `json:"executorType"`
+	AgentName     string           `json:"agentName"`
+	ModelAlias    string           `json:"modelAlias"`
+	MaxTurns      int              `json:"maxTurns"`
+	MaxTokens     int              `json:"maxTokens"`
+	TimeoutSec    int              `json:"timeoutSec"`
+	SessionPolicy string           `json:"sessionPolicy"`
+	OneShot       bool             `json:"oneShot"`
+	Budget        *budget.Contract `json:"budget,omitempty"`
 }
 
 // Task is both the domain model passed to Executor and the TaskDTO JSON payload.
@@ -173,6 +176,9 @@ type TaskRun struct {
 	InputTokens    int64  `json:"inputTokens"`
 	OutputTokens   int64  `json:"outputTokens"`
 	Error          string `json:"error"`
+	CancelReason   string `json:"cancelReason,omitempty"`
+	CancelSource   string `json:"cancelSource,omitempty"`
+	BudgetJSON     string `json:"budgetJson,omitempty"`
 }
 
 // RunOutcome is returned by Executor.Execute (contract §2.5).
@@ -227,14 +233,18 @@ func normalizeTarget(t Target) (Target, error) {
 }
 
 func normalizePolicy(p Policy, kind string) Policy {
-	if p.ExecutorType == "" {
-		p.ExecutorType = "claude_native"
+	out, err := normalizePolicyChecked(p, kind)
+	if err != nil {
+		if p.ExecutorType == "" {
+			p.ExecutorType = "claude_native"
+		}
+		if p.TimeoutSec <= 0 {
+			p.TimeoutSec = defaultTimeoutForKind(kind)
+		}
+		if p.SessionPolicy == "" {
+			p.SessionPolicy = "reuse_role_session"
+		}
+		return p
 	}
-	if p.TimeoutSec <= 0 {
-		p.TimeoutSec = defaultTimeoutForKind(kind)
-	}
-	if p.SessionPolicy == "" {
-		p.SessionPolicy = "reuse_role_session"
-	}
-	return p
+	return out
 }

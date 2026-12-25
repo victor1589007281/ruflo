@@ -1,37 +1,43 @@
 package botcontract
 
+import "github.com/anthropic/claude-go/pkg/budget"
+
 // RoleDTO 是 GET /api/bot/roles 返回的角色条目（严格 camelCase）。
 // RoleConfigPatch 角色持久执行配置的局部更新（只改非 nil 字段；PermMode 传空串恢复默认）。
 // RoleConfigPatch 是 PATCH /api/bot/roles/{subjectKey} 的增量修改参数：
 // 所有字段均为指针，nil 表示保持原值不变；permMode 支持 default/dontAsk/bypass/acceptEdits/plan，
 // 无人值守定时/同事协作角色推荐 bypass（避免 dontAsk 自动拒绝 Bash 造成自锁）。
 type RoleConfigPatch struct {
-	PermMode   *string `json:"permMode"`
-	MaxTurns   *int    `json:"maxTurns"`
-	MaxTokens  *int    `json:"maxTokens"`
-	TimeoutSec *int    `json:"timeoutSec"`
-	ModelAlias *string `json:"modelAlias"`
-	Cwd        *string `json:"cwd"`
+	PermMode          *string          `json:"permMode"`
+	MaxTurns          *int             `json:"maxTurns"`
+	MaxTokens         *int             `json:"maxTokens"`
+	TimeoutSec        *int             `json:"timeoutSec"`
+	ModelAlias        *string          `json:"modelAlias"`
+	Cwd               *string          `json:"cwd"`
+	Budget            *budget.Contract `json:"budget,omitempty"`
+	MaxTurnsUnlimited *bool            `json:"maxTurnsUnlimited,omitempty"`
 }
 
 type RoleDTO struct {
-	SubjectKey        string   `json:"subjectKey"`
-	Name              string   `json:"name"`
-	ExecutorType      string   `json:"executorType"`
-	AgentName         string   `json:"agentName"`
-	ModelAlias        string   `json:"modelAlias"`
-	MaxTurns          int      `json:"maxTurns"`
-	MaxTokens         int      `json:"maxTokens"`
-	TimeoutSec        int      `json:"timeoutSec"`
-	SessionPolicy     string   `json:"sessionPolicy"`
-	PermMode          string   `json:"permMode"`
-	SessionID         string   `json:"sessionId"`
-	Cwd               string   `json:"cwd"`
-	LegacySessionIDs  []string `json:"legacySessionIds"`
-	LegacySubjectKeys []string `json:"legacySubjectKeys"`
-	MergedInto        string   `json:"mergedInto,omitempty"`
-	IsScheduleDerived bool     `json:"isScheduleDerived"`
-	Archived          bool     `json:"archived"`
+	SubjectKey        string           `json:"subjectKey"`
+	Name              string           `json:"name"`
+	ExecutorType      string           `json:"executorType"`
+	AgentName         string           `json:"agentName"`
+	ModelAlias        string           `json:"modelAlias"`
+	MaxTurns          int              `json:"maxTurns"`
+	MaxTokens         int              `json:"maxTokens"`
+	TimeoutSec        int              `json:"timeoutSec"`
+	SessionPolicy     string           `json:"sessionPolicy"`
+	PermMode          string           `json:"permMode"`
+	SessionID         string           `json:"sessionId"`
+	Cwd               string           `json:"cwd"`
+	LegacySessionIDs  []string         `json:"legacySessionIds"`
+	LegacySubjectKeys []string         `json:"legacySubjectKeys"`
+	MergedInto        string           `json:"mergedInto,omitempty"`
+	IsScheduleDerived bool             `json:"isScheduleDerived"`
+	Archived          bool             `json:"archived"`
+	Budget            *budget.Contract `json:"budget,omitempty"`
+	MaxTurnsUnlimited bool             `json:"maxTurnsUnlimited,omitempty"`
 }
 
 // RoleBindNativeRequest 把指定主体（含原 KindClaudeSession 常设会话投影）固定为 native 角色，

@@ -74,9 +74,9 @@ type Runtime struct {
 	boundRcBots       sync.Map // 已在本进程完成 webapp ensure 的 bot RC 会话缓存
 	rcSlotWaitTimeout time.Duration
 
-	sideDBMu sync.Mutex
-	sideDB   *sql.DB
-	rcTurnTimeout     time.Duration
+	sideDBMu      sync.Mutex
+	sideDB        *sql.DB
+	rcTurnTimeout time.Duration
 
 	l1Sem        chan struct{} // L1 业务并发信号量
 	activeRuns   atomic.Int64  // 当前占用 L1 的 run 数
@@ -99,6 +99,15 @@ type Runtime struct {
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
+
+	// P1-1 租约续期、统一取消协同与孤儿回收远端忙探测（均可在测试中注入覆盖）。
+	leaseRenewInterval time.Duration
+	cancelGracePeriod  time.Duration
+	runCancels         sync.Map // runID -> *runCancelRegistration
+	runCancelIntents   sync.Map // runID -> runCancelIntent
+
+	remoteBusyProbe func(ctx context.Context, sessionID string) (busy bool, ok bool)
+	remoteBusyCache sync.Map // sessionID -> remoteBusyCacheEntry
 
 	lifecycleMu sync.RWMutex
 	stopped     bool
@@ -162,20 +171,22 @@ func New(st *botstore.Store, exec sessionapi.SessionExecutor, cfg Config) (*Runt
 		wsClient = sessionapi.NewWebappSessionClient()
 	}
 	r := &Runtime{
-		st:                st,
-		exec:              exec,
-		botWorkerExec:     cfg.WorkerExecutor,
-		webappSessions:    wsClient,
-		cfg:               cfg,
-		adm:               adm,
-		l1Sem:             make(chan struct{}, cfg.MaxConcurrentRuns),
-		slotWaitTimeout:   3 * time.Minute,
-		turnTimeout:       8 * time.Minute,
-		rcSlotWaitTimeout: rcSlotWait,
-		rcTurnTimeout:     cfg.RcTurnTimeout,
-		colleagueTrack:    cfg.ColleagueExecutionTrack,
-		bgCtx:             bgCtx,
-		bgCancel:          bgCancel,
+		st:                 st,
+		exec:               exec,
+		botWorkerExec:      cfg.WorkerExecutor,
+		webappSessions:     wsClient,
+		cfg:                cfg,
+		adm:                adm,
+		l1Sem:              make(chan struct{}, cfg.MaxConcurrentRuns),
+		slotWaitTimeout:    3 * time.Minute,
+		turnTimeout:        8 * time.Minute,
+		rcSlotWaitTimeout:  rcSlotWait,
+		rcTurnTimeout:      cfg.RcTurnTimeout,
+		colleagueTrack:     cfg.ColleagueExecutionTrack,
+		bgCtx:              bgCtx,
+		bgCancel:           bgCancel,
+		leaseRenewInterval: 2 * time.Minute,
+		cancelGracePeriod:  15 * time.Second,
 	}
 	builtin.SetBotBridgeHandler(r)
 	defaultRuntime.Store(r)

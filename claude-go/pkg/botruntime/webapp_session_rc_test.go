@@ -225,9 +225,23 @@ func TestColleagueBotUsesRCWorkerExecutorAndOptionalModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitCond(t, 3*time.Second, "run2 completed", func() bool {
+	waitCond(t, 3*time.Second, "run2 completed and both auto receipts persisted", func() bool {
 		rn, _ := st.GetRun(ctx, "u1", run2.ID)
-		return rn != nil && rn.State == botcontract.RunStateCompleted
+		if rn == nil || rn.State != botcontract.RunStateCompleted || rn.ResultCard == nil {
+			return false
+		}
+		// 自动卡与 AppendChat 回执在终态落库并释放并发槽之后写入，轮询需等回执就绪。
+		msgs, lerr := st.ListChat(ctx, "u1", 50, 0)
+		if lerr != nil {
+			return false
+		}
+		n := 0
+		for _, m := range msgs {
+			if m.ResultCard != nil && m.SubjectKey == sub1.Key {
+				n++
+			}
+		}
+		return n >= 2
 	})
 	sp2, _ := rcFake.Get(ctx, sub1.SessionID)
 	if sp2.ModelAlias != "claude:sonnet-4" {
@@ -319,9 +333,10 @@ func TestMaxTurnsFailureKeepsPartialReplyAndNeverFlipsCompleted(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got *botcontract.Run
-	waitCond(t, 3*time.Second, "run failed", func() bool {
+	waitCond(t, 3*time.Second, "run failed with auto result card", func() bool {
 		rn, _ := st.GetRun(ctx, "u1", run.ID)
-		if rn != nil && rn.State == botcontract.RunStateFailed {
+		// ResultCard 在 failed 落库、释放槽位后由 ensureAutoResultReceipt 写入，需一并等待。
+		if rn != nil && rn.State == botcontract.RunStateFailed && rn.ResultCard != nil {
 			got = rn
 			return true
 		}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +15,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/anthropic/claude-go/pkg/budget"
+	"github.com/anthropic/claude-go/pkg/termreason"
 )
 
 // WebappExecutor 把会话节点接到 webapp 拥有的真实 Claude harness 会话服务。
@@ -41,6 +45,22 @@ type WebappExecutor struct {
 	bindingSession map[string]string
 	roleSessions   map[string]string
 	turnUsage      map[string]*Usage // 本地 Reserve runID → 远端回合回报的 token 用量（若有）
+
+	sessionBudget    map[string]*budget.Contract // session/binding key → 规范化预算副本（供 /turns 携带）
+	runTurnID        map[string]string           // 本地 runID → 活跃远端 turnID
+	sessionTurnID    map[string]string           // session/binding key → 活跃远端 turnID
+	pendingRunCancel map[string]cancelTurnSpec   // runID → 提前到达的取消请求（POST /turns 尚未返回时）
+
+	// 取消请求超时/重试参数：零值取默认（单次 10s / 总预算 15s / 重试间隔 500ms），测试可覆写。
+	cancelAttemptTimeout time.Duration
+	cancelTotalBudget    time.Duration
+	cancelRetryInterval  time.Duration
+}
+
+type cancelTurnSpec struct {
+	reason     string
+	source     string
+	timeoutSec int
 }
 
 // NewWebappExecutorWith 允许显式指定 webapp baseURL / service token / http.Client（测试与自定义网关用）。
@@ -62,6 +82,10 @@ func NewWebappExecutorWith(baseURL, token string, httpClient *http.Client) *Weba
 func (w *WebappExecutor) SessionIDFor(id string) string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.sessionIDForLocked(id)
+}
+
+func (w *WebappExecutor) sessionIDForLocked(id string) string {
 	if v := w.bindingSession[strings.TrimSpace(id)]; v != "" {
 		return v
 	}
@@ -270,12 +294,7 @@ func (w *WebappExecutor) Get(ctx context.Context, id string) (Spec, error) {
 func (w *WebappExecutor) sessionIDFor(id string) string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.bindingSession != nil {
-		if v := w.bindingSession[strings.TrimSpace(id)]; v != "" {
-			return v
-		}
-	}
-	return id
+	return w.sessionIDForLocked(id)
 }
 
 func (w *WebappExecutor) rememberBinding(origID, bindingKey, roleKey string, reuseRole bool, sessionID string) {
@@ -367,12 +386,21 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 	} else if et := strings.TrimSpace(spec.ExecutionTrack); et != "" {
 		body["executionTrack"] = et
 	}
+	if spec.Budget != nil {
+		spec.MaxTurns = spec.Budget.LegacyMaxTurns()
+		spec.MaxTokens = spec.Budget.LegacyMaxTokens()
+	}
 	if spec.MaxTurns > 0 {
 		body["maxTurns"] = spec.MaxTurns
 	}
 	if spec.MaxTokens > 0 {
 		body["maxTokens"] = spec.MaxTokens
 		body["maxRunTokens"] = spec.MaxTokens
+	}
+	if spec.Budget != nil && budget.Enabled() {
+		nb := normalizeBudgetCopy(spec.Budget)
+		body["budget"] = nb
+		body["budgetMode"] = true
 	}
 	if roleKey != "" {
 		body["roleKey"] = roleKey
@@ -400,6 +428,7 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 		resolvedSID = bindingKey
 	}
 	w.rememberBinding(origID, bindingKey, roleKey, strings.TrimSpace(spec.SessionPolicy) != "fresh_session", resolvedSID)
+	w.storeSessionBudget(spec.Budget, origID, bindingKey, resolvedSID)
 	if out.TemplateHash == "" && strings.TrimSpace(out.SessionID) == "" {
 		return fmt.Errorf("webapp_session_ensure_empty_hash: binding=%s", bindingKey)
 	}
@@ -430,6 +459,37 @@ func (w *WebappExecutor) Reserve(_ context.Context, id string) (string, error) {
 	return runID, nil
 }
 
+func (w *WebappExecutor) storeSessionBudget(b *budget.Contract, keys ...string) {
+	if b == nil {
+		return
+	}
+	nb := cloneBudgetContract(b)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.sessionBudget == nil {
+		w.sessionBudget = map[string]*budget.Contract{}
+	}
+	for _, k := range keys {
+		if k = strings.TrimSpace(k); k != "" {
+			w.sessionBudget[k] = cloneBudgetContract(nb)
+		}
+	}
+}
+
+func (w *WebappExecutor) sessionBudgetFor(id, bindingID string) *budget.Contract {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.sessionBudget == nil {
+		return nil
+	}
+	for _, k := range []string{id, bindingID} {
+		if b := w.sessionBudget[k]; b != nil {
+			return cloneBudgetContract(b)
+		}
+	}
+	return nil
+}
+
 type webappTurnResp struct {
 	OK        bool   `json:"ok"`
 	ID        string `json:"id"`
@@ -439,6 +499,11 @@ type webappTurnResp struct {
 	Reply     string `json:"reply"`
 	Error     string `json:"error"`
 	SessionID string `json:"session_id"`
+
+	CancelReason      string `json:"cancelReason"`
+	CancelReasonSnake string `json:"cancel_reason"`
+	CancelSource      string `json:"cancelSource"`
+	CancelSourceSnake string `json:"cancel_source"`
 
 	InputTokens       int `json:"input_tokens"`
 	InputTokensCamel  int `json:"inputTokens"`
@@ -492,6 +557,12 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 		"turnKey": key,
 		"prompt":  text,
 	}
+	if strings.TrimSpace(runID) != "" {
+		body["clientRunId"] = runID
+	}
+	if b := w.sessionBudgetFor(id, bindingID); b != nil && budget.Enabled() {
+		body["budget"] = b
+	}
 	err := w.doJSON(ctx, http.MethodPost, "/internal/claude-agent-sessions/bindings/"+url.PathEscape(bindingID)+"/turns", body, &created)
 	if err != nil {
 		return "", err
@@ -504,11 +575,9 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 		return "", fmt.Errorf("webapp_session_turn_id_missing: binding=%s", id)
 	}
 
-	cancelRemote := func() {
-		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = w.doJSON(cctx, http.MethodPost, "/internal/claude-agent-sessions/turns/"+url.PathEscape(turnID)+"/cancel", map[string]any{}, nil)
-		cancel()
-	}
+	sessKeys := activeSessionKeys(id, bindingID, created.SessionID)
+	w.trackActiveTurn(runID, sessKeys, turnID)
+	defer w.clearActiveTurn(runID, sessKeys, turnID)
 
 	interval := 700 * time.Millisecond
 	if v := strings.TrimSpace(os.Getenv("CLAUDE_GO_WEBAPP_TURN_POLL_MS")); v != "" {
@@ -523,17 +592,28 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 			w.recordTurnUsage(runID, u)
 		}
 	}
+	// 本地 ctx 取消/超时：发带 reason/source/timeoutSec 的远端取消，并返回保留 reason 与 ctx.Err() 的 typed error。
+	cancelOnLocalCtx := func() (string, error) {
+		re, timeoutSec := localContextReasonError(ctx)
+		if cerr := w.cancelRemote(turnID, string(re.Code), re.Source, timeoutSec); cerr != nil {
+			re.Msg = fmt.Sprintf("%s (remote_cancel_err=%s)", re.Msg, cerr.Error())
+		}
+		return lastReply, re
+	}
+	if pending, ok := w.takePendingRunCancel(runID); ok && ctx.Err() == nil {
+		if cerr := w.cancelRemote(turnID, pending.reason, pending.source, pending.timeoutSec); cerr != nil {
+			log.Printf("[sessionapi] WARN pending run cancel failed run_id=%s turn_id=%s err=%v", runID, turnID, cerr)
+		}
+	}
 	for {
 		if ctx.Err() != nil {
-			cancelRemote()
-			return lastReply, ctx.Err()
+			return cancelOnLocalCtx()
 		}
 		var view webappTurnResp
 		err := w.doJSON(ctx, http.MethodGet, "/internal/claude-agent-sessions/turns/"+url.PathEscape(turnID), nil, &view)
 		if err != nil {
 			if ctx.Err() != nil {
-				cancelRemote()
-				return lastReply, ctx.Err()
+				return cancelOnLocalCtx()
 			}
 			consecutiveErrs++
 			if consecutiveErrs >= 5 {
@@ -550,6 +630,9 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 			case "succeeded", "completed":
 				return view.Reply, nil
 			case "failed":
+				if re := remoteTerminalReasonError(turnID, "failed", view); re != nil {
+					return view.Reply, re
+				}
 				msg := strings.TrimSpace(view.Error)
 				if msg == "" {
 					msg = strings.TrimSpace(view.Reply)
@@ -559,6 +642,9 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 				}
 				return view.Reply, fmt.Errorf("webapp session run failed: %s", msg)
 			case "cancelled":
+				if re := remoteTerminalReasonError(turnID, "cancelled", view); re != nil {
+					return view.Reply, re
+				}
 				return view.Reply, fmt.Errorf("%w: turn_id=%s", ErrRunCancelled, turnID)
 			}
 		}
@@ -566,11 +652,213 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			cancelRemote()
-			return lastReply, ctx.Err()
+			return cancelOnLocalCtx()
 		case <-t.C:
 		}
 	}
+}
+
+type webappCancelResp struct {
+	OK                   bool   `json:"ok"`
+	Status               string `json:"status"`
+	CancelReason         string `json:"cancelReason"`
+	CancelReasonSnake    string `json:"cancel_reason"`
+	InterruptAcked       *bool  `json:"interruptAcked"`
+	InterruptAckedSnake  *bool  `json:"interrupt_acked"`
+	AlreadyTerminal      bool   `json:"alreadyTerminal"`
+	AlreadyTerminalSnake bool   `json:"already_terminal"`
+}
+
+func envDurationMs(key string, def time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	if n, err := time.ParseDuration(v + "ms"); err == nil && n > 0 {
+		return n
+	}
+	return def
+}
+
+func (w *WebappExecutor) cancelTimings() (attempt, total, interval time.Duration) {
+	attempt = w.cancelAttemptTimeout
+	if attempt <= 0 {
+		attempt = envDurationMs("CLAUDE_GO_CANCEL_HTTP_TIMEOUT_MS", 10*time.Second)
+	}
+	total = w.cancelTotalBudget
+	if total <= 0 {
+		total = envDurationMs("CLAUDE_GO_CANCEL_TOTAL_BUDGET_MS", 15*time.Second)
+	}
+	interval = w.cancelRetryInterval
+	if interval <= 0 {
+		interval = envDurationMs("CLAUDE_GO_CANCEL_RETRY_INTERVAL_MS", 500*time.Millisecond)
+	}
+	return attempt, total, interval
+}
+
+// cancelRemote 向 webapp 发送远端回合取消请求（§3.3/G7）。
+// 使用脱离调用方 ctx 的 context.Background()（总预算默认 15s），确保调用方 ctx 已取消后仍能送达。
+// 单次 HTTP 默认 10s；网络错误 / 5xx / 408 最多重试 1 次（间隔默认 500ms）；400/404 等 4xx 不重试。
+// 非 2xx、ok=false、interruptAcked=false（且非 alreadyTerminal）均记结构化 warn 并返回 error，绝不吞掉。
+func (w *WebappExecutor) cancelRemote(turnID, reason, source string, timeoutSec int) error {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return errors.New("webapp_session_cancel_turn_id_empty")
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = string(termreason.UserCancel)
+	}
+	if source == "" && termreason.IsValidCode(reason) {
+		source = termreason.DefaultSource(termreason.Code(reason))
+	}
+	if timeoutSec < 0 {
+		timeoutSec = 0
+	}
+	attemptTimeout, totalBudget, interval := w.cancelTimings()
+	totalCtx, cancelTotal := context.WithTimeout(context.Background(), totalBudget)
+	defer cancelTotal()
+
+	body := map[string]any{
+		"reason":     reason,
+		"source":     source,
+		"timeoutSec": timeoutSec,
+	}
+	path := "/internal/claude-agent-sessions/turns/" + url.PathEscape(turnID) + "/cancel"
+	var lastErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		attemptCtx, cancelAttempt := context.WithTimeout(totalCtx, attemptTimeout)
+		var out webappCancelResp
+		err := w.doJSON(attemptCtx, http.MethodPost, path, body, &out)
+		cancelAttempt()
+		if err == nil {
+			acked := out.InterruptAcked
+			if acked == nil {
+				acked = out.InterruptAckedSnake
+			}
+			already := out.AlreadyTerminal || out.AlreadyTerminalSnake
+			switch {
+			case !out.OK:
+				err = fmt.Errorf("webapp_session_cancel_not_ok: status=%s cancelReason=%s", out.Status, out.CancelReason)
+			case acked != nil && !*acked && !already:
+				err = fmt.Errorf("webapp_session_cancel_unacked: status=%s", out.Status)
+			default:
+				return nil
+			}
+			// HTTP 2xx 上的 !ok / unacked 与 4xx 同类，不做重试直接报错。
+			log.Printf("[sessionapi] WARN remote turn cancel rejected turn_id=%s reason=%s source=%s attempt=%d err=%v", turnID, reason, source, attempt, err)
+			return err
+		}
+		lastErr = err
+		st := httpStatusOf(err)
+		retryable := st == 0 || st >= 500 || st == http.StatusRequestTimeout
+		log.Printf("[sessionapi] WARN remote turn cancel attempt failed turn_id=%s reason=%s source=%s attempt=%d status=%d retryable=%v err=%v", turnID, reason, source, attempt, st, retryable, err)
+		if !retryable || attempt == 2 {
+			return err
+		}
+		t := time.NewTimer(interval)
+		select {
+		case <-totalCtx.Done():
+			t.Stop()
+			return lastErr
+		case <-t.C:
+		}
+	}
+	return lastErr
+}
+
+// CancelRemoteTurn 暴露给 botruntime 等上层按远端 turnID 发起取消（不受调用方已取消 ctx 影响）。
+func (w *WebappExecutor) CancelRemoteTurn(_ context.Context, turnID, reason, source string, timeoutSec int) error {
+	return w.cancelRemote(turnID, reason, source, timeoutSec)
+}
+
+// CancelRun 按本地 runID（或 sessionID）找到活跃远端 turnID 并发送取消。
+// 若 POST /turns 尚在途、本地还未登记 turnID，则记录取消意图，待 turnID 返回后立即补发。
+func (w *WebappExecutor) CancelRun(_ context.Context, sessionID, runID, reason, source string) error {
+	runID = strings.TrimSpace(runID)
+	sessionID = strings.TrimSpace(sessionID)
+	w.mu.Lock()
+	turnID := ""
+	if runID != "" {
+		turnID = w.runTurnID[runID]
+	}
+	if turnID == "" && sessionID != "" {
+		if t := w.sessionTurnID[w.sessionIDForLocked(sessionID)]; t != "" {
+			turnID = t
+		} else {
+			turnID = w.sessionTurnID[sessionID]
+		}
+	}
+	if turnID == "" {
+		if runID == "" {
+			w.mu.Unlock()
+			return fmt.Errorf("webapp_session_cancel_turn_not_found: session=%s run=%s", sessionID, runID)
+		}
+		if w.pendingRunCancel == nil {
+			w.pendingRunCancel = map[string]cancelTurnSpec{}
+		}
+		w.pendingRunCancel[runID] = cancelTurnSpec{reason: reason, source: source}
+		w.mu.Unlock()
+		return nil
+	}
+	w.mu.Unlock()
+	return w.cancelRemote(turnID, reason, source, 0)
+}
+
+func activeSessionKeys(ids ...string) []string {
+	out := make([]string, 0, len(ids))
+	seen := map[string]bool{}
+	for _, s := range ids {
+		s = strings.TrimSpace(s)
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (w *WebappExecutor) trackActiveTurn(runID string, sessKeys []string, turnID string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.runTurnID == nil {
+		w.runTurnID = map[string]string{}
+	}
+	if w.sessionTurnID == nil {
+		w.sessionTurnID = map[string]string{}
+	}
+	if strings.TrimSpace(runID) != "" {
+		w.runTurnID[runID] = turnID
+	}
+	for _, k := range sessKeys {
+		w.sessionTurnID[k] = turnID
+	}
+}
+
+func (w *WebappExecutor) clearActiveTurn(runID string, sessKeys []string, turnID string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.runTurnID != nil && runID != "" && w.runTurnID[runID] == turnID {
+		delete(w.runTurnID, runID)
+	}
+	for _, k := range sessKeys {
+		if w.sessionTurnID[k] == turnID {
+			delete(w.sessionTurnID, k)
+		}
+	}
+}
+
+func (w *WebappExecutor) takePendingRunCancel(runID string) (cancelTurnSpec, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pendingRunCancel == nil || runID == "" {
+		return cancelTurnSpec{}, false
+	}
+	spec, ok := w.pendingRunCancel[runID]
+	if ok {
+		delete(w.pendingRunCancel, runID)
+	}
+	return spec, ok
 }
 
 func (w *WebappExecutor) Tokens(_ context.Context, runID string) (*Usage, error) {

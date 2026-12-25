@@ -16,6 +16,9 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/anthropic/claude-go/pkg/budget"
+	"github.com/anthropic/claude-go/pkg/termreason"
 )
 
 // Service is the unified scheduling kernel. Safe for concurrent use.
@@ -255,6 +258,10 @@ func (s *Service) Tick(ctx context.Context) error {
 			}
 		}
 
+		projPolicy, frozenBudget, berr := buildRunBudgetAndProjection(task.Policy, task.Target.Kind, nil)
+		if berr == nil {
+			task.Policy = projPolicy
+		}
 		run := TaskRun{
 			ID:           newID("trun"),
 			TaskID:       task.ID,
@@ -264,6 +271,7 @@ func (s *Service) Tick(ctx context.Context) error {
 			StartedAt:    formatJSONTime(now),
 			Status:       RunStatusRunning,
 			SubjectKey:   task.Target.SubjectKey,
+			BudgetJSON:   marshalBudgetJSON(frozenBudget),
 		}
 		if err := insertRunQ(ctx, s.db, &run); err != nil {
 			s.clearLease(ctx, task.ID)
@@ -339,8 +347,18 @@ func (s *Service) RunNow(ctx context.Context, id string, override ...TaskInput) 
 	if err != nil {
 		return "", err
 	}
+	var runBudget *budget.Contract
 	if len(override) > 0 {
 		ov := override[0]
+		// 入口先校验负平铺与显式 Budget（400），必须在插入 task_runs 之前失败，避免产生孤儿 run 行。
+		if err := validateFlatPolicyNonNegative(ov.Policy); err != nil {
+			return "", err
+		}
+		if ov.Policy.Budget != nil {
+			if _, err := validateBudgetInput(ov.Policy.Budget, budget.SourceScheduleOverride); err != nil {
+				return "", badRequestf("invalid budget: %v", err)
+			}
+		}
 		if ov.Target.Kind != "" {
 			task.Target.Kind = ov.Target.Kind
 		}
@@ -365,9 +383,19 @@ func (s *Service) RunNow(ctx context.Context, id string, override ...TaskInput) 
 		if ov.Target.ReportMode != "" {
 			task.Target.ReportMode = ov.Target.ReportMode
 		}
-		if ov.Policy.TimeoutSec > 0 {
-			task.Policy.TimeoutSec = ov.Policy.TimeoutSec
+		mergedPolicy, fb, merr := buildRunBudgetAndProjection(task.Policy, task.Target.Kind, &ov.Policy)
+		if merr != nil {
+			return "", merr
 		}
+		task.Policy = mergedPolicy
+		runBudget = fb
+	} else {
+		projPolicy, fb, berr := buildRunBudgetAndProjection(task.Policy, task.Target.Kind, nil)
+		if berr != nil {
+			return "", berr
+		}
+		task.Policy = projPolicy
+		runBudget = fb
 	}
 
 	now := time.Now().UTC()
@@ -413,6 +441,7 @@ func (s *Service) RunNow(ctx context.Context, id string, override ...TaskInput) 
 		StartedAt:    formatJSONTime(now),
 		Status:       RunStatusRunning,
 		SubjectKey:   task.Target.SubjectKey,
+		BudgetJSON:   marshalBudgetJSON(runBudget),
 	}
 	if err := insertRunQ(ctx, s.db, &run); err != nil {
 		s.mu.Unlock()
@@ -467,7 +496,30 @@ func (s *Service) executeRun(task Task, run TaskRun) {
 	if timeoutSec <= 0 {
 		timeoutSec = defaultTimeoutForKind(task.Target.Kind)
 	}
-	execCtx, cancel := context.WithTimeout(s.ctx, time.Duration(timeoutSec)*time.Second)
+	budgetSrc := budget.SourceSchedulePolicy
+	wallUnlimited := false
+	if task.Policy.Budget != nil {
+		if task.Policy.Budget.Source != "" {
+			budgetSrc = task.Policy.Budget.Source
+		}
+		if budget.Enabled() && task.Policy.Budget.WallTimeoutSec.Mode == budget.ModeUnlimited {
+			wallUnlimited = true
+		}
+	}
+	if run.BudgetJSON == "" && task.Policy.Budget != nil {
+		run.BudgetJSON = marshalBudgetJSON(task.Policy.Budget)
+	}
+	var execCtx context.Context
+	var cancel context.CancelFunc
+	if wallUnlimited {
+		execCtx, cancel = context.WithCancel(s.ctx)
+	} else {
+		execCtx, cancel = context.WithTimeoutCause(s.ctx, time.Duration(timeoutSec)*time.Second, &budget.TimeoutCause{
+			Kind:     budget.TimeoutKindTurn,
+			LimitSec: float64(timeoutSec),
+			Source:   budgetSrc,
+		})
+	}
 	defer cancel()
 
 	outcome, execErr := s.invokeExecutor(execCtx, task, run)
@@ -511,6 +563,7 @@ func (s *Service) executeRun(task Task, run TaskRun) {
 	run.InputTokens = outcome.InputTokens
 	run.OutputTokens = outcome.OutputTokens
 	run.Error = errText
+	run.CancelReason, run.CancelSource = runCancelFields(execCtx, timedOut, execErr)
 
 	ctx, cancelDB := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelDB()
@@ -651,7 +704,10 @@ func (s *Service) buildNewTask(in TaskInput, raw map[string]json.RawMessage) (Ta
 	if err != nil {
 		return Task{}, "", "", err
 	}
-	policy := normalizePolicy(in.Policy, target.Kind)
+	policy, err := normalizePolicyChecked(in.Policy, target.Kind)
+	if err != nil {
+		return Task{}, "", "", err
+	}
 
 	cronStr, once, runAtStr, nextRunTime, err := resolveScheduleSpec(in, raw, loc)
 	if err != nil {
@@ -903,7 +959,18 @@ func (s *Service) updateTask(ctx context.Context, id string, in TaskInput, raw m
 			if err := json.Unmarshal(raw["policy"], &cur.Policy); err != nil {
 				return nil, badRequestf("invalid policy object: %v", err)
 			}
-			cur.Policy = normalizePolicy(cur.Policy, cur.Target.Kind)
+			// 若本次 patch 未显式携带 budget 子对象，允许新的平铺 maxTurns/maxTokens/timeoutSec 重建契约，
+			// 避免历史 cur.Policy.Budget 里的旧 bounded 值反向覆盖刚改的平铺字段。
+			var polMap map[string]json.RawMessage
+			_ = json.Unmarshal(raw["policy"], &polMap)
+			if _, hasPolBudget := polMap["budget"]; !hasPolBudget {
+				cur.Policy.Budget = nil
+			}
+			pol, err := normalizePolicyChecked(cur.Policy, cur.Target.Kind)
+			if err != nil {
+				return nil, err
+			}
+			cur.Policy = pol
 		}
 		if _, ok := raw["enabled"]; ok {
 			cur.Enabled = in.Enabled
@@ -943,8 +1010,20 @@ func (s *Service) updateTask(ctx context.Context, id string, in TaskInput, raw m
 			}
 			cur.Target = t
 		}
+		if err := validateFlatPolicyNonNegative(in.Policy); err != nil {
+			return nil, err
+		}
+		if in.Policy.Budget != nil {
+			if _, err := validateBudgetInput(in.Policy.Budget, budget.SourceSchedulePolicy); err != nil {
+				return nil, badRequestf("invalid budget: %v", err)
+			}
+		}
 		if hasNonEmptyPolicy(in.Policy) {
-			cur.Policy = normalizePolicy(in.Policy, cur.Target.Kind)
+			pol, err := normalizePolicyChecked(in.Policy, cur.Target.Kind)
+			if err != nil {
+				return nil, err
+			}
+			cur.Policy = pol
 		}
 		if in.OverlapPolicy != "" {
 			if in.OverlapPolicy != OverlapSkip && in.OverlapPolicy != OverlapAllow {
@@ -1063,7 +1142,45 @@ func hasNonEmptyTarget(t Target) bool {
 }
 
 func hasNonEmptyPolicy(p Policy) bool {
-	return p.ExecutorType != "" || p.AgentName != "" || p.ModelAlias != "" || p.MaxTurns != 0 || p.MaxTokens != 0 || p.TimeoutSec != 0 || p.SessionPolicy != "" || p.OneShot
+	return p.ExecutorType != "" || p.AgentName != "" || p.ModelAlias != "" || p.MaxTurns != 0 || p.MaxTokens != 0 || p.TimeoutSec != 0 || p.SessionPolicy != "" || p.OneShot || p.Budget != nil
+}
+
+// runCancelFields 计算 task_runs.cancel_reason / cancel_source。
+// 规则（§3.3/§3.6.2）：超时 → turn_timeout + schedule；ctx 取消/自定义 cause → 对应原因码；
+// 显式 typed ReasonError / ReasonCode 接口 → 其 Code；普通业务失败一律留空 ""，绝不伪造原因。
+func runCancelFields(execCtx context.Context, timedOut bool, execErr error) (string, string) {
+	if timedOut || errors.Is(execErr, context.DeadlineExceeded) {
+		return string(termreason.TurnTimeout), "schedule"
+	}
+	if execCtx != nil && execCtx.Err() != nil {
+		code := termreason.FromContext(execCtx)
+		if code == "" {
+			if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+				code = termreason.TurnTimeout
+			} else {
+				code = termreason.ParentCancel
+			}
+		}
+		return string(code), termreason.SourceOf(execCtx, nil, code)
+	}
+	if execErr != nil {
+		var re *termreason.ReasonError
+		if errors.As(execErr, &re) && re != nil && re.Code != "" && termreason.IsValidCode(string(re.Code)) {
+			src := re.Source
+			if src == "" {
+				src = termreason.DefaultSource(re.Code)
+			}
+			return string(re.Code), src
+		}
+		var coder interface{ ReasonCode() termreason.Code }
+		if errors.As(execErr, &coder) {
+			code := coder.ReasonCode()
+			if code != "" && termreason.IsValidCode(string(code)) {
+				return string(code), termreason.DefaultSource(code)
+			}
+		}
+	}
+	return "", ""
 }
 
 // Delete soft-archives a task (status='archived', enabled=false).

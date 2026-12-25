@@ -4,25 +4,30 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/admission"
 	"github.com/anthropic/claude-go/pkg/botcontract"
 	"github.com/anthropic/claude-go/pkg/botstore"
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
+	"github.com/anthropic/claude-go/pkg/termreason"
 )
 
 type collectorCtxKey struct{}
 
 type workerTurnParams struct {
-	userID          string
-	runID           string
-	sessionID       string
-	subjectKey      string
-	prompt          string
-	expectedInputID string // 非空时：若该 queued run_input 已被前序轮次消费，则不再重复跑一轮
-	timeoutSec      int    // >0 时覆盖单轮 turn 超时（秒）
+	userID           string
+	runID            string
+	sessionID        string
+	subjectKey       string
+	prompt           string
+	expectedInputID  string // 非空时：若该 queued run_input 已被前序轮次消费，则不再重复跑一轮
+	timeoutSec       int    // >0 时覆盖单轮 turn 超时（秒）
+	budgetSource     string // 预算来源（用于 TimeoutCause.Source 标识预算层）
+	timeoutUnlimited bool   // 显式 wallTimeoutSec=unlimited，不做本地墙钟截断
 }
 
 // Dispatch 同步创建会话、subject 身份与 queued run 行，然后异步起 worker turn。
@@ -36,6 +41,25 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 	}
 	if promptText == "" {
 		return nil, botcontract.Subject{}, fmt.Errorf("%w: prompt 不能为空", botcontract.ErrInvalidInput)
+	}
+	// 平铺预算字段：负数非法（0 表示继承，绝不把负数当默认或无限）；显式 Budget 契约走严格校验。
+	origMaxTurns, origMaxTokens, origTimeoutSec := req.MaxTurns, req.MaxTokens, req.TimeoutSec
+	if req.MaxTurns < 0 {
+		return nil, botcontract.Subject{}, fmt.Errorf("%w: maxTurns 必须 >= 0（got %d，0 表示继承，负数非法）", botcontract.ErrInvalidInput, req.MaxTurns)
+	}
+	if req.MaxTokens < 0 {
+		return nil, botcontract.Subject{}, fmt.Errorf("%w: maxTokens 必须 >= 0（got %d，0 表示继承，负数非法）", botcontract.ErrInvalidInput, req.MaxTokens)
+	}
+	if req.TimeoutSec < 0 {
+		return nil, botcontract.Subject{}, fmt.Errorf("%w: timeoutSec 必须 >= 0（got %d，0 表示继承，负数非法）", botcontract.ErrInvalidInput, req.TimeoutSec)
+	}
+	var reqBudgetInput *budget.Contract
+	if req.Budget != nil {
+		nb, err := validateExplicitBudgetInput(req.Budget, budget.SourceAPIRequest)
+		if err != nil {
+			return nil, botcontract.Subject{}, fmt.Errorf("%w: invalid budget: %v", botcontract.ErrInvalidInput, err)
+		}
+		reqBudgetInput = nb
 	}
 	r.noteUser(userID)
 
@@ -190,8 +214,83 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 	isOneShot := req.IsOneShot() || execType == "oneshot_agent"
 	isNativeRole := execType == "claude_native" || execType == "native" || isOneShot
 	isWebappClaudeRole := execType == "webapp_claude"
+
+	// 合并角色预算层（roleMeta.Budget / 角色平铺预算）与当次请求预算层（req.Budget / 请求平铺字段）：
+	// 请求层优先级高于角色层，逐字段 MergePriority。Budget 为 nil 的旧平铺调用仍保持原有提示词与行为。
+	var roleLayer *budget.Contract
+	if roleMeta != nil {
+		if roleMeta.Budget != nil {
+			roleLayer = cloneBudgetContract(roleMeta.Budget)
+			if roleMeta.MaxTurnsUnlimited {
+				roleLayer.MaxTurns = budget.Unlimited()
+			}
+		} else if roleMeta.MaxTurns != 0 || roleMeta.TimeoutSec != 0 || roleMeta.MaxTokens != 0 || roleMeta.MaxTurnsUnlimited {
+			if rb, err := looseFlatBudget(roleMeta.MaxTurns, roleMeta.TimeoutSec, roleMeta.MaxTokens, roleMeta.MaxTurnsUnlimited, budget.SourceRoleMeta); err == nil {
+				roleLayer = rb
+			}
+		}
+	}
+	var reqLayer *budget.Contract
+	if reqBudgetInput != nil {
+		reqLayer = cloneBudgetContract(reqBudgetInput)
+	} else if origMaxTurns > 0 || origMaxTokens > 0 || origTimeoutSec > 0 || req.MaxTurnsUnlimited {
+		if rb, err := looseFlatBudget(origMaxTurns, origTimeoutSec, origMaxTokens, req.MaxTurnsUnlimited, budget.SourceAPIRequest); err == nil {
+			reqLayer = rb
+		}
+	}
+	if reqLayer != nil {
+		// 显式平铺值覆盖 reqBudget 对应维度（兼容同请求同时带 budget 与显式平铺字段的调用方）。
+		if origMaxTurns > 0 {
+			reqLayer.MaxTurns = budget.Bounded(origMaxTurns)
+		}
+		if req.MaxTurnsUnlimited && origMaxTurns == 0 {
+			reqLayer.MaxTurns = budget.Unlimited()
+		}
+		if origMaxTokens > 0 {
+			reqLayer.MaxTokens = budget.Bounded(origMaxTokens)
+		}
+		if origTimeoutSec > 0 {
+			reqLayer.WallTimeoutSec = budget.Bounded(origTimeoutSec)
+		}
+	}
+
+	wallUnlimited := false
+	budgetSrc := ""
+	if reqLayer != nil || roleLayer != nil {
+		merged := mergeBudgetPriority(reqLayer, roleLayer)
+		if merged != nil {
+			switch merged.MaxTurns.Mode {
+			case budget.ModeBounded:
+				req.MaxTurns = merged.LegacyMaxTurns()
+				req.MaxTurnsUnlimited = false
+			case budget.ModeUnlimited:
+				req.MaxTurns = 0
+				req.MaxTurnsUnlimited = true
+			}
+			switch merged.MaxTokens.Mode {
+			case budget.ModeBounded:
+				req.MaxTokens = merged.LegacyMaxTokens()
+			case budget.ModeUnlimited:
+				req.MaxTokens = 0
+			}
+			if merged.WallTimeoutSec.Mode == budget.ModeBounded {
+				if ws := merged.LegacyTimeoutSec(); ws > 0 {
+					req.TimeoutSec = ws
+				}
+			} else if merged.WallTimeoutSec.Mode == budget.ModeUnlimited {
+				wallUnlimited = true
+			}
+			req.Budget = merged.FreezeEffective()
+			budgetSrc = merged.Source
+		}
+	}
+
 	turnTimeoutSec := 0
-	if isNativeRole || isWebappClaudeRole {
+	if wallUnlimited {
+		turnTimeoutSec = 0
+	} else if req.Budget != nil && req.Budget.WallTimeoutSec.Mode == budget.ModeBounded {
+		turnTimeoutSec = req.Budget.LegacyTimeoutSec()
+	} else if isNativeRole || isWebappClaudeRole {
 		turnTimeoutSec = req.TimeoutSec
 		if turnTimeoutSec <= 0 {
 			turnTimeoutSec = 1800
@@ -350,6 +449,7 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 		ModelAlias: modelAlias,
 		Attempt:    1,
 		FenceToken: 1,
+		BudgetJSON: budgetJSONString(req.Budget),
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}
@@ -404,7 +504,7 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 		r.executeWorkerTurn(bgCtx, workerTurnParams{
 			userID: userID, runID: runID, sessionID: sessionID,
 			subjectKey: subjectKey, prompt: promptText,
-			timeoutSec: turnTimeoutSec,
+			timeoutSec: turnTimeoutSec, budgetSource: budgetSrc, timeoutUnlimited: wallUnlimited,
 		})
 	})
 	if !started {
@@ -854,7 +954,19 @@ func (r *Runtime) RunSuperBotTurn(ctx context.Context, userID, userText string, 
 	col := &turnCollector{userID: userID, runID: runID, subjectKey: botcontract.SuperBotSubjectKey, contextKeys: contextKeys}
 	r.toolCollectors.Store(sessionID, col)
 	defer r.toolCollectors.Delete(sessionID)
-	runCtx := context.WithValue(ctx, collectorCtxKey{}, col)
+
+	// 原子 lease 初始续期 + 周期续期（仅 running 状态生效，不覆盖 ResultCard），Runtime.Stop 时随 bgCtx 停止。
+	r.touchRunLease(userID, runID)
+	stopRenew := r.startLeaseRenewal(userID, runID)
+	defer stopRenew()
+
+	baseCtx, cancelCause := context.WithCancelCause(ctx)
+	unregisterCancel := r.registerRunCancel(runID, userID, sessionID, cancelCause)
+	defer func() {
+		unregisterCancel()
+		cancelCause(context.Canceled)
+	}()
+	runCtx := context.WithValue(baseCtx, collectorCtxKey{}, col)
 
 	reply, runErr := safeExecRun(runCtx, r.exec, hostRunID, sessionID, userText)
 
@@ -867,12 +979,12 @@ func (r *Runtime) RunSuperBotTurn(ctx context.Context, userID, userText string, 
 	if runErr == nil {
 		_, _ = r.st.UpdateRunState(dbCtx, userID, runID, botcontract.RunStateRunning, botcontract.RunStateCompleted, reply, "")
 	} else {
-		state, lReply, errText := classifyRunError(runErr, r.exec, sessionID, hostRunID)
+		state, lReply, errText, reason, reasonSrc := classifyRunErrorWithReason(runCtx, runErr, r.exec, sessionID, hostRunID)
 		persistReply := reply
 		if lReply != "" {
 			persistReply = lReply
 		}
-		_, _ = r.st.UpdateRunState(dbCtx, userID, runID, botcontract.RunStateRunning, state, persistReply, errText)
+		r.finishRunWithReason(dbCtx, userID, runID, botcontract.RunStateRunning, state, persistReply, errText, reason, reasonSrc)
 	}
 
 	ids, itemMap, receipts := col.snapshot()
@@ -952,13 +1064,20 @@ func (r *Runtime) executeWorkerTurnInner(ctx context.Context, p workerTurnParams
 
 	exec := r.execForSession(p.sessionID)
 	slotWait := r.slotWaitTimeout
-	turnTimeout := r.turnTimeout
+	defaultTimeout := r.turnTimeout
 	if r.isRCSession(p.sessionID) {
 		slotWait = r.rcSlotWaitTimeout
-		turnTimeout = r.rcTurnTimeout
+		defaultTimeout = r.rcTurnTimeout
 	}
-	if p.timeoutSec > 0 {
+	// 超时优先级：显式 p.timeoutSec（角色/请求预算 timeoutSec） > 显式 unlimited（0 截断） > RC/全局默认超时。
+	turnTimeout := defaultTimeout
+	if p.timeoutUnlimited {
+		turnTimeout = 0
+	} else if p.timeoutSec > 0 {
 		turnTimeout = time.Duration(p.timeoutSec) * time.Second
+		if turnTimeout != defaultTimeout {
+			log.Printf("[botruntime] turn timeout effective=%s (explicit timeoutSec=%d overrides default=%s) run=%s", turnTimeout, p.timeoutSec, defaultTimeout, p.runID)
+		}
 	}
 
 	bunnySess := r.isBunnyBotSession(p.sessionID)
@@ -1024,9 +1143,11 @@ func (r *Runtime) executeWorkerTurnInner(ctx context.Context, p workerTurnParams
 		}()
 	}
 
-	// lease_until 一次性设置为较宽裕窗口（10min）；对账器回收前还会检查会话是否 busy，
-	// 因此无需周期心跳覆写 runs 行（避免与桥接工具写 ResultCard / waiting_human 竞争）。
+	// 原子设置 lease_until 并启动周期续期（默认 2min）：TouchRunLease 只 UPDATE running 行的 lease_until/updated_at，
+	// 不会覆盖桥接工具并发写入的 ResultCard / Reply；turn 结束或 Runtime.Stop 时自动停止。
 	r.touchRunLease(p.userID, p.runID)
+	stopRenew := r.startLeaseRenewal(p.userID, p.runID)
+	defer stopRenew()
 
 	promptText := r.composePromptWithInputs(ctx, p.userID, p.sessionID, p.prompt)
 
@@ -1037,17 +1158,38 @@ func (r *Runtime) executeWorkerTurnInner(ctx context.Context, p workerTurnParams
 		defer r.toolCollectors.Delete(p.sessionID)
 	}
 
+	// 用 WithCancelCause 承载主动取消原因（requestCancelRun），用 WithTimeoutCause 承载墙钟超时原因。
+	// 绝不能在 classifyRunErrorWithReason 之前调用 turnCancel()/cancelCause，否则 ctx 被取消会污染归因。
+	baseCtx, cancelCause := context.WithCancelCause(ctx)
+	unregisterCancel := r.registerRunCancel(p.runID, p.userID, p.sessionID, cancelCause)
+	defer func() {
+		unregisterCancel()
+		cancelCause(context.Canceled)
+	}()
+
 	var turnCtx context.Context
-	var turnCancel context.CancelFunc
+	var timeoutCancel context.CancelFunc
 	if turnTimeout > 0 {
-		turnCtx, turnCancel = context.WithTimeout(ctx, turnTimeout)
+		budgetSrc := p.budgetSource
+		if budgetSrc == "" {
+			budgetSrc = "botruntime"
+		}
+		turnCtx, timeoutCancel = context.WithTimeoutCause(baseCtx, turnTimeout, &budget.TimeoutCause{
+			Kind:     budget.TimeoutKindTurn,
+			LimitSec: turnTimeout.Seconds(),
+			Source:   budgetSrc,
+		})
 	} else {
-		// RC 会话默认不设单轮超时（BOT_RC_TURN_TIMEOUT 可配），不做隐式 MaxTurns/时间截断。
-		turnCtx, turnCancel = context.WithCancel(ctx)
+		// 显式 unlimited 或未配置超时时，仅跟随父 ctx / 主动取消 cause。
+		turnCtx = baseCtx
 	}
+	defer func() {
+		if timeoutCancel != nil {
+			timeoutCancel()
+		}
+	}()
 	turnCtx = context.WithValue(turnCtx, collectorCtxKey{}, col)
 	reply, runErr := safeExecRun(turnCtx, exec, hostRunID, p.sessionID, promptText)
-	turnCancel()
 
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer dbCancel()
@@ -1078,14 +1220,14 @@ func (r *Runtime) executeWorkerTurnInner(ctx context.Context, p workerTurnParams
 	}
 
 	if runErr != nil {
-		state, lookedUpReply, errText := classifyRunError(runErr, exec, p.sessionID, hostRunID)
+		state, lookedUpReply, errText, reason, reasonSrc := classifyRunErrorWithReason(turnCtx, runErr, exec, p.sessionID, hostRunID)
 		if lookedUpReply != "" {
 			reply = lookedUpReply
 		}
-		if state == botcontract.RunStateFailed {
+		if state == botcontract.RunStateFailed && (reason == "" || reason == string(termreason.MaxTurns)) {
 			errText = withIncompletePrefix(errText)
 		}
-		r.finishRun(dbCtx, p.userID, p.runID, curState, state, reply, errText)
+		r.finishRunWithReason(dbCtx, p.userID, p.runID, curState, state, reply, errText, reason, reasonSrc)
 		return
 	}
 	r.finishRun(dbCtx, p.userID, p.runID, curState, botcontract.RunStateCompleted, reply, "")
@@ -1202,8 +1344,19 @@ func safeExecRun(ctx context.Context, exec sessionapi.SessionExecutor, hostRunID
 }
 
 func (r *Runtime) finishRun(ctx context.Context, userID, runID, fromState, toState, reply, errText string) {
-	// UpdateRunState 对终态会自动写 FinishedAt，无需预先 UpdateRun。
-	ok, err := r.st.UpdateRunState(ctx, userID, runID, fromState, toState, reply, errText)
+	r.finishRunWithReason(ctx, userID, runID, fromState, toState, reply, errText, "", "")
+}
+
+// finishRunWithReason 携带 cancel_reason / cancel_source 做终态 CAS；reason 为空时沿用 UpdateRunState
+// （保留外部已写入的非 completed 原因；completed 一律清空原因）。绝不覆盖 waiting_human 或已有终态。
+func (r *Runtime) finishRunWithReason(ctx context.Context, userID, runID, fromState, toState, reply, errText, reason, source string) {
+	var ok bool
+	var err error
+	if reason != "" {
+		ok, err = r.st.TransitionRunTerminal(ctx, userID, runID, fromState, toState, reply, errText, reason, source)
+	} else {
+		ok, err = r.st.UpdateRunState(ctx, userID, runID, fromState, toState, reply, errText)
+	}
 	if err == nil && ok {
 		return
 	}
@@ -1220,7 +1373,11 @@ func (r *Runtime) finishRun(ctx context.Context, userID, runID, fromState, toSta
 	case botcontract.RunStateCompleted, botcontract.RunStateFailed, botcontract.RunStateCancelled, botcontract.RunStateAmbiguous:
 		return
 	}
-	_, _ = r.st.UpdateRunState(ctx, userID, runID, cur.State, toState, reply, errText)
+	if reason != "" {
+		_, _ = r.st.TransitionRunTerminal(ctx, userID, runID, cur.State, toState, reply, errText, reason, source)
+	} else {
+		_, _ = r.st.UpdateRunState(ctx, userID, runID, cur.State, toState, reply, errText)
+	}
 }
 
 func (r *Runtime) writeReplyKeepState(ctx context.Context, userID, runID, state, reply string) {

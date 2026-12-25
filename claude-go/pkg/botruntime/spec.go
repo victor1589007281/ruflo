@@ -173,6 +173,7 @@ func buildWorkerSpec(sessionID string, req botcontract.DispatchRequest, subjectK
 		ToolProfile:  toolProfile,
 		App:          "internal:botdesk",
 		AppRef:       subjectKey,
+		Budget:       cloneBudgetContract(req.Budget),
 	}
 }
 
@@ -241,8 +242,8 @@ func buildRcWorkerSpec(sessionID string, req botcontract.DispatchRequest, subjec
 1. 直接动手完成用户交办的任务，需要读代码/查资料/跑命令就用你的工具去完成。
 2. 最终结论、关键证据、改动文件与验证结果请清楚写在**最终文本回复**里——桌面会把你最终回复作为结果展示给用户。
 3. 本环境没有 bot_report_result / bot_request_decision 桥接工具，不要尝试调用它们。若确实需要人类拍板或补充信息，直接在回复里写明问题与候选方案并结束本轮等待答复。`, role, name)
-	prompt += "\n运行预算约束：" + roleBudgetConstraintText(req.MaxTurns, req.TimeoutSec) + "请在该预算内合理规划检索与工具调用，临近上限时优先输出完整报告。"
-	return sessionapi.Spec{
+	prompt += "\n运行预算约束：" + budgetPromptText(req) + "请在该预算内合理规划检索与工具调用，临近上限时优先输出完整报告。"
+	spec := sessionapi.Spec{
 		ID:           sessionID,
 		Name:         name,
 		SystemPrompt: prompt,
@@ -255,6 +256,19 @@ func buildRcWorkerSpec(sessionID string, req botcontract.DispatchRequest, subjec
 		AppRef:       subjectKey,
 		MaxTurns:     req.MaxTurns,
 	}
+	if req.Budget != nil {
+		spec.Budget = cloneBudgetContract(req.Budget)
+		spec.MaxTurns = req.Budget.LegacyMaxTurns()
+		spec.MaxTokens = req.Budget.LegacyMaxTokens()
+	}
+	return spec
+}
+
+func budgetPromptText(req botcontract.DispatchRequest) string {
+	if req.Budget != nil {
+		return roleBudgetConstraintTextForBudget(req.Budget)
+	}
+	return roleBudgetConstraintText(req.MaxTurns, req.TimeoutSec)
 }
 
 const BotRcTemplate = "desk.bot-rc"

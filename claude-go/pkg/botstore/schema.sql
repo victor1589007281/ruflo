@@ -69,7 +69,10 @@ CREATE TABLE IF NOT EXISTS runs (
     created_at TEXT NOT NULL,
     started_at TEXT NOT NULL DEFAULT '',
     finished_at TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    cancel_reason TEXT NOT NULL DEFAULT '',
+    cancel_source TEXT NOT NULL DEFAULT '',
+    budget_json TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_runs_user_subject_state ON runs(user_id, subject_key, state);
 CREATE INDEX IF NOT EXISTS idx_runs_session_state ON runs(session_id, state);

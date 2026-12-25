@@ -34,6 +34,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/budget"
+
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
 	"github.com/anthropic/claude-go/pkg/types"
 )
@@ -111,6 +113,9 @@ type Spec struct {
 	AgentName     string `json:"agentName,omitempty"`     // 指定 agent / 人设名
 	RoleKey       string `json:"roleKey,omitempty"`       // 固定角色 key（通常等于 subjectKey），供复用 session 查找
 	SessionPolicy string `json:"sessionPolicy,omitempty"` // reuse_role_session | fresh_session
+	// Budget 三态预算契约（§3.2.2/G6）：仅透传给外部执行器，不参与 SpecHash（§3.2.5）。
+	// 显式给出时同步 LegacyMaxTurns/LegacyMaxTokens 投影；nil 表示沿用旧平铺字段。
+	Budget *budget.Contract `json:"budget,omitempty"`
 }
 
 // ToolsAllow 是构造"只允许这些工具"的白名单的便捷写法。
@@ -985,9 +990,10 @@ func (s *Server) postCancel(w http.ResponseWriter, h Host, sessionID, runID stri
 	}
 	s.mu.Lock()
 	cancel := run.cancel
+	status := run.Status
 	s.mu.Unlock()
 	if cancel == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"cancelled": false, "status": run.Status})
+		writeJSON(w, http.StatusOK, map[string]any{"cancelled": false, "status": status})
 		return
 	}
 	cancel()
@@ -1110,11 +1116,12 @@ func (s *Server) runView(h Host, run *Run) map[string]any {
 		out["endedAt"] = run.EndedAt
 		out["elapsedMs"] = run.EndedAt.Sub(run.StartedAt).Milliseconds()
 	}
+	status := run.Status
 	s.mu.RUnlock()
 
 	// token 是**独立**读的 (读轨迹底座), 不在锁里 —— 它是 I/O, 不该占着运行表的锁。
 	// 只给终态: 还在跑的时候 token 是半截数, 报出去会被当成最终值。
-	if run.Status != RunRunning {
+	if status != RunRunning {
 		if u, err := h.Tokens(run.ID); err == nil && u != nil {
 			out["tokens"] = u
 		}

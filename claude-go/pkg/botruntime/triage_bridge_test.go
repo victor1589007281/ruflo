@@ -52,8 +52,13 @@ func TestWorkerDecisionAndReportEnterTriagingAndSweepFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitCond(t, 5*time.Second, "run waiting_human", func() bool {
-		return getRunState(st, "u_tb", run1.ID) == botcontract.RunStateWaitingHuman
+	waitCond(t, 5*time.Second, "run waiting_human and triage items ready", func() bool {
+		if getRunState(st, "u_tb", run1.ID) != botcontract.RunStateWaitingHuman {
+			return false
+		}
+		// run 进入 waiting_human 后 hook 仍会继续 ReportResult 第二张卡，须等两张 triaging 都落库。
+		tris, err := st.ListTriagingItems(ctx, "u_tb")
+		return err == nil && len(tris) == 2
 	})
 	_ = decItemID
 

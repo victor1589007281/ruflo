@@ -5,6 +5,8 @@
 // 或 JSON tag。缺字段时在使用方包内定义本地扩展结构，并在交付说明里提出。
 package botcontract
 
+import "github.com/anthropic/claude-go/pkg/budget"
+
 // ── 枚举值（JSON 字符串，与前端 deskTypes.ts 一一对应） ────────────────────────
 
 const (
@@ -177,6 +179,9 @@ type Run struct {
 	StartedAt    string      `json:"startedAt,omitempty"`
 	FinishedAt   string      `json:"finishedAt,omitempty"`
 	UpdatedAt    string      `json:"updatedAt"`
+	CancelReason string      `json:"cancelReason,omitempty"`
+	CancelSource string      `json:"cancelSource,omitempty"`
+	BudgetJSON   string      `json:"budgetJson,omitempty"`
 }
 
 // RunPatch 由 runtime 按需更新 Run 的非状态字段。
@@ -188,6 +193,9 @@ type RunPatch struct {
 	OutputTokens *int        `json:"outputTokens,omitempty"`
 	StartedAt    *string     `json:"startedAt,omitempty"`
 	FinishedAt   *string     `json:"finishedAt,omitempty"`
+	CancelReason *string     `json:"cancelReason,omitempty"`
+	CancelSource *string     `json:"cancelSource,omitempty"`
+	BudgetJSON   *string     `json:"budgetJson,omitempty"`
 }
 
 // ResultCard schema（bot_report_result 工具与结果卡消息共用）。
@@ -374,14 +382,16 @@ type DispatchRequest struct {
 	SessionID     string   `json:"sessionId,omitempty"`
 
 	// 角色执行配置扩展（camelCase 为主 JSON tag，UnmarshalJSON 同时接受 snake_case）。
-	ExecutorType  string         `json:"executorType,omitempty"`  // claude_native | webapp_claude | oneshot_agent
-	AgentName     string         `json:"agentName,omitempty"`     // 自定义 agent / 人设名
-	MaxTurns      int            `json:"maxTurns,omitempty"`      // 单轮最大模型轮数，<=0 未单独指定（按执行器默认预算，默认上限 40 轮）
-	MaxTokens     int            `json:"maxTokens,omitempty"`     // 单轮 run 级累计 token 预算，<=0 不限
-	TimeoutSec    int            `json:"timeoutSec,omitempty"`    // 单次执行超时秒数
-	SessionPolicy string         `json:"sessionPolicy,omitempty"` // reuse_role_session | fresh_session
-	PermMode      string         `json:"permMode,omitempty"`      // default | dontAsk | bypass | acceptEdits | auto | plan
-	OneShot       OneShotConfig  `json:"oneShot,omitempty"`       // 一次性执行配置（或布尔 true）
+	ExecutorType      string           `json:"executorType,omitempty"`      // claude_native | webapp_claude | oneshot_agent
+	AgentName         string           `json:"agentName,omitempty"`         // 自定义 agent / 人设名
+	MaxTurns          int              `json:"maxTurns,omitempty"`          // 单轮最大模型轮数，<=0 未单独指定（按执行器默认预算，默认上限 40 轮）
+	MaxTokens         int              `json:"maxTokens,omitempty"`         // 单轮 run 级累计 token 预算，<=0 不限
+	TimeoutSec        int              `json:"timeoutSec,omitempty"`        // 单次执行超时秒数
+	SessionPolicy     string           `json:"sessionPolicy,omitempty"`     // reuse_role_session | fresh_session
+	PermMode          string           `json:"permMode,omitempty"`          // default | dontAsk | bypass | acceptEdits | auto | plan
+	OneShot           OneShotConfig    `json:"oneShot,omitempty"`           // 一次性执行配置（或布尔 true）
+	Budget            *budget.Contract `json:"budget,omitempty"`            // 三态预算契约（优先级高于平铺字段）
+	MaxTurnsUnlimited bool             `json:"maxTurnsUnlimited,omitempty"` // 显式无限轮数便捷键（仅 maxTurns==0 时生效）
 }
 
 type ActionRequest struct {

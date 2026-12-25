@@ -154,6 +154,7 @@ func (r *Runtime) askColleague(ctx context.Context, userID, subjectKey, message 
 }
 
 func (r *Runtime) waitRunTerminal(ctx context.Context, userID, runID string, timeoutSec int, start time.Time) map[string]any {
+	r.noteUser(userID)
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -164,26 +165,28 @@ func (r *Runtime) waitRunTerminal(ctx context.Context, userID, runID string, tim
 			return r.colleagueResultMap(cur, start)
 		}
 		if ctx.Err() != nil {
-			// 超时：如实把仍在跑的 run 标 failed 并写清原因（用脱离取消的 ctx 写库）。
-			msg := formatTimeoutErr(timeoutSec)
-			if errors.Is(ctx.Err(), context.Canceled) {
-				msg = "调用已取消: context canceled"
+			// 超时/取消：统一走 requestCancelRun（本地 turn ctx 带 cause 取消 + 执行器 CancelRun + 宽限等终态），
+			// 绝不裸 SQL 把 run CAS 成 failed（避免把已完成的 turn 覆盖或制造假失败终态）。
+			reason, source, msg := cancelEndInfo(ctx, timeoutSec, "botruntime")
+			if reason == "" {
+				reason = "turn_timeout"
+				source = "botruntime"
+				msg = formatTimeoutErr(timeoutSec)
 			}
-			fctx, fcancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, _ = r.st.UpdateRunState(fctx, userID, runID, botcontract.RunStateQueued, botcontract.RunStateFailed, "", msg)
-			_, _ = r.st.UpdateRunState(fctx, userID, runID, botcontract.RunStateRunning, botcontract.RunStateFailed, "", msg)
-			fcancel()
+			_ = r.requestCancelRun(runID, reason, source)
+
 			fctx2, fcancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 			cur, _ = r.st.GetRun(fctx2, userID, runID)
 			fcancel2()
 			if cur == nil {
-				cur = &botcontract.Run{ID: runID, UserID: userID, State: botcontract.RunStateFailed, Error: msg}
-			}
-			if cur.Error == "" {
-				cur.Error = msg
+				cur = &botcontract.Run{ID: runID, UserID: userID, State: botcontract.RunStateRunning, CancelReason: reason, CancelSource: source}
 			}
 			out := r.colleagueResultMap(cur, start)
-			out["status"] = "timeout"
+			if cur.State == botcontract.RunStateCancelled {
+				out["status"] = "cancelled"
+			} else {
+				out["status"] = "timeout"
+			}
 			out["ok"] = false
 			out["error"] = msg
 			return out
