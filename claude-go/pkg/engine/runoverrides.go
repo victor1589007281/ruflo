@@ -12,6 +12,7 @@ package engine
 import (
 	"context"
 
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/engine/internal_hook"
 	"github.com/anthropic/claude-go/pkg/tool"
 	"github.com/anthropic/claude-go/pkg/types"
@@ -28,6 +29,17 @@ type RunOverrides struct {
 	MaxTurns int
 	// MaxTokens 覆盖单次请求的输出上限。<=0 = 用 Config.MaxTokens。
 	MaxTokens int
+	// MaxTurnsOverride 显式指针轮数覆盖（§3.2.5），优先级高于 MaxTurns 与 Config.MaxTurns：
+	//   - 非 nil 且 *p > 0：maxTurns = *p
+	//   - 非 nil 且 *p == 0：强制无限（maxTurns = 0，绕过 Config.MaxTurns 与模型级 25/40 上限）
+	//   - nil：完全走旧 MaxTurns 逻辑，未设置时行为与改造前逐字节相同。
+	MaxTurnsOverride *int
+	// MaxTokensOverride 显式指针 token 上限覆盖（§3.2.5）：非 nil 时优先于 MaxTokens；
+	// 显式 *p == 0 表示取消本回合 token 上限覆盖（maxTokens = 0）。
+	MaxTokensOverride *int
+	// Budget 可选的回合级三态预算契约（§3.2）。仅在 BUDGET_CONTRACT_V1=true/1 时参与解析，
+	// flag=false（默认）时忽略此字段，保持旧行为完全不变（§3.6.2）。
+	Budget *budget.Contract
 	// MaxToolCalls 是本 run 允许的工具调用次数上限（0 = 不设限）。
 	//
 	// 必须是引擎侧判据而不是只在外层数事件：外层的取消只在下一个轮次边界生效，
@@ -87,6 +99,7 @@ type RunOverrides struct {
 // "建成未通电"反复出现的那一类缺陷，所以判据必须与字段同步增长。
 func (o RunOverrides) IsZero() bool {
 	return o.Model == "" && o.MaxTurns <= 0 && o.MaxTokens <= 0 && o.MaxToolCalls <= 0 &&
+		o.MaxTurnsOverride == nil && o.MaxTokensOverride == nil && o.Budget == nil &&
 		o.AllowedTools == nil && o.Confirmation == nil && o.Idempotency == nil && o.Fixture == "" && o.PermModeOverride == nil &&
 		o.Interactor == nil && !o.AllowSubagentInteractor
 }

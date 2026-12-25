@@ -32,6 +32,7 @@ import (
 
 	"github.com/anthropic/claude-go/pkg/agentdbsemantic"
 	"github.com/anthropic/claude-go/pkg/api"
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/compact"
 	"github.com/anthropic/claude-go/pkg/edg"
 	"github.com/anthropic/claude-go/pkg/engine/internal_hook"
@@ -43,6 +44,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/permissions"
 	"github.com/anthropic/claude-go/pkg/prompt"
 	"github.com/anthropic/claude-go/pkg/sandbox"
+	"github.com/anthropic/claude-go/pkg/termreason"
 	"github.com/anthropic/claude-go/pkg/tool"
 	"github.com/anthropic/claude-go/pkg/tool/builtin"
 	"github.com/anthropic/claude-go/pkg/trace"
@@ -299,9 +301,9 @@ type Config struct {
 	FallbackModel  string
 	// AutoFallbackEnabled 是否允许模型请求失败时自动切到 FallbackModel (P1-5 默认 false: 模型不改)。
 	AutoFallbackEnabled bool
-	MaxTokens      int
-	MaxTurns       int // queryLoop 最大迭代次数 (0 = 无限)
-	ContextWindow  int // 模型上下文窗口 (tokens, 0 = 默认 200000)
+	MaxTokens           int
+	MaxTurns            int // queryLoop 最大迭代次数 (0 = 无限)
+	ContextWindow       int // 模型上下文窗口 (tokens, 0 = 默认 200000)
 
 	// MaxRunTokens 一个 run 的 token 消耗上限 (0 = 不设限; 也可经
 	// CLAUDE_GO_MAX_RUN_TOKENS 配置)。超过即终止, 终态 Reason = "budget_exhausted"。
@@ -1630,6 +1632,53 @@ func (e *QueryEngine) injectHookContext(messages []types.Message, hookOut *types
 	})
 }
 
+// budgetContractV1Enabled 读取 BUDGET_CONTRACT_V1（§3.6.2：默认 false）。
+func budgetContractV1Enabled() bool {
+	v := os.Getenv("BUDGET_CONTRACT_V1")
+	return v == "true" || v == "1"
+}
+
+// resolveTurnLimits 计算本回合在 queryLoop 内统一使用的局部 maxTurns / maxTokens（§3.2.5 / G12 / §6.3.3）。
+// 后续所有轮数判断（含 P1-5 近限收口 if maxTurns > 0 守卫与 max_turns 终止）共用这一个 resolved maxTurns：
+//   - MaxTurnsOverride / MaxTokensOverride 为 nil 且 flag=false 时，与旧逻辑逐字节一致；
+//   - 显式指针值 0 → maxTurns = 0（强制无限，maxTurns > 0 守卫天然不触发轮数收口与截断）；
+//   - ov.Budget 仅在 BUDGET_CONTRACT_V1=true/1 时叠加解析（bounded → value，unlimited → 0，inherit → 保留已解析值）。
+func resolveTurnLimits(cfgMaxTurns, cfgMaxTokens int, ov RunOverrides) (int, int) {
+	maxTurns := cfgMaxTurns
+	if ov.MaxTurns > 0 {
+		maxTurns = ov.MaxTurns
+	}
+	maxTokens := cfgMaxTokens
+	if ov.MaxTokens > 0 {
+		maxTokens = ov.MaxTokens
+	}
+	if ov.MaxTurnsOverride != nil {
+		maxTurns = *ov.MaxTurnsOverride
+		if maxTurns < 0 {
+			maxTurns = 0
+		}
+	}
+	if ov.MaxTokensOverride != nil {
+		maxTokens = *ov.MaxTokensOverride
+		if maxTokens < 0 {
+			maxTokens = 0
+		}
+	}
+	if ov.Budget != nil && budgetContractV1Enabled() {
+		if b := ov.Budget.MaxTurns; b.Mode == budget.ModeBounded && b.Value != nil && *b.Value > 0 {
+			maxTurns = *b.Value
+		} else if b.Mode == budget.ModeUnlimited {
+			maxTurns = 0
+		}
+		if b := ov.Budget.MaxTokens; b.Mode == budget.ModeBounded && b.Value != nil && *b.Value > 0 {
+			maxTokens = *b.Value
+		} else if b.Mode == budget.ModeUnlimited {
+			maxTokens = 0
+		}
+	}
+	return maxTurns, maxTokens
+}
+
 // queryLoop 是引擎的主回合循环: 组装请求 → 流式取回 → 执行工具 → 收敛判定, 直到某个终态。
 //
 // 算法解读：
@@ -1684,14 +1733,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 	if ov.Model != "" {
 		baseModel = ov.Model
 	}
-	maxTurns := e.Config.MaxTurns
-	if ov.MaxTurns > 0 {
-		maxTurns = ov.MaxTurns
-	}
-	maxTokens := e.Config.MaxTokens
-	if ov.MaxTokens > 0 {
-		maxTokens = ov.MaxTokens
-	}
+	maxTurns, maxTokens := resolveTurnLimits(e.Config.MaxTurns, e.Config.MaxTokens, ov)
 	if ov.Model != "" {
 		// 不允许静默换模型（R-H17）：路由变化必须留痕，否则"抽取走了便宜模型"
 		// 这件事在事后不可查，成本归集也就无从核对。
@@ -1844,7 +1886,8 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 				e.HookRunner.ExecuteStopFailureHooks(messages)
 			}
 			e.firePhasePostTurn(ctx, messages, turnCount, currentModel, "aborted", nil, turnToolSigs, turnUserIntent, turnPlanMsgs, turnStart, true)
-			return messages, types.Terminal{Reason: "aborted"}
+			// §3.3.3/G12：Reason 协议字符串保持 "aborted" 不变，仅新增结构化 CancelReason。
+			return messages, types.Terminal{Reason: "aborted", CancelReason: string(termreason.FromContext(ctx))}
 		}
 
 		// ============================================================
@@ -2529,7 +2572,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 								e.HookRunner.ExecuteStopFailureHooks(messages)
 							}
 							e.firePhasePostTurn(ctx, messages, turnCount, currentModel, "aborted", assistantBlocks, turnToolSigs, turnUserIntent, turnPlanMsgs, turnStart, true)
-							return messages, types.Terminal{Reason: "aborted"}
+							return messages, types.Terminal{Reason: "aborted", CancelReason: string(termreason.FromContext(ctx))}
 						}
 					}
 					if errorResult.InjectContinue {
@@ -2615,7 +2658,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 				e.HookRunner.ExecuteStopFailureHooks(messages)
 			}
 			e.firePhasePostTurn(ctx, messages, turnCount, currentModel, "aborted_streaming", assistantBlocks, turnToolSigs, turnUserIntent, turnPlanMsgs, turnStart, true)
-			return messages, types.Terminal{Reason: "aborted_streaming"}
+			return messages, types.Terminal{Reason: "aborted_streaming", CancelReason: string(termreason.FromContext(ctx))}
 		}
 
 		// PhasePostRequest: XML 风格工具调用回退解析
@@ -2996,7 +3039,8 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 				e.HookRunner.ExecutePostTurnHooks(messages, turnCount)
 			}
 			e.firePhasePostTurn(ctx, messages, turnCount, currentModel, "max_turns", assistantBlocks, turnToolSigs, turnUserIntent, turnPlanMsgs, turnStart, false)
-			return messages, types.Terminal{Reason: "max_turns"}
+			// §3.2.5：上报本次循环实际生效的 maxTurns，避免上层误读 Config.MaxTurns。
+			return messages, types.Terminal{Reason: "max_turns", CancelReason: string(termreason.MaxTurns), MaxTurnsLimit: maxTurns}
 		}
 
 		// 动态 Plan Mode 与 EDG 共用同一个权限判据。
