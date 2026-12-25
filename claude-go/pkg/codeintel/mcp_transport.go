@@ -575,13 +575,13 @@ func (s *MCPServerV2) toolsList() []mcpTool {
 		},
 		{
 			Name:        "code_intel_query",
-			Description: "Query the code intelligence graph via GitNexus or Graphify CLI. Query types: navigate, impact, find_refs, path, explain, communities, god_nodes, surprises, cross_shard, semantic.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"repo_path":{"type":"string","description":"Absolute path to the indexed repository."},"query_type":{"type":"string","enum":["navigate","impact","find_refs","communities","god_nodes","path","surprises","cross_shard","query","explain","semantic"],"description":"Query type. semantic: natural-language symbol search (symbol field carries the query text); returns candidates that must be verified via navigate/find_refs before use as evidence."},"shard":{"type":"string"},"symbol":{"type":"string"},"file_path":{"type":"string"},"depth":{"type":"integer"},"top_n":{"type":"integer"},"target_shard":{"type":"string"},"target_symbol":{"type":"string"}},"required":["repo_path","query_type"]}`),
+			Description: "Query code intelligence (GitNexus/Graphify/Native fallback). find_refs returns GitNexus graph context (symbol/incoming/outgoing) PLUS textMatches (source text references, file/line/text); on graph miss it returns native_references with isFallback=true and a warning. impact takes target (a SYMBOL NAME such as buildEngine, or legacy file_path alias), passes depth via --depth, and never returns a silent 0-impact risk=UNKNOWN success (misses return isFallback=true native fallback with hint and found flag). god_nodes computes real graph degrees from graphify-out/graph.json (top_nodes with file/path/degree/inDegree/outDegree, filtered by shard/language), never a natural-language BFS.",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"repo_path":{"type":"string","description":"Absolute path to the indexed repository."},"query_type":{"type":"string","enum":["navigate","impact","find_refs","communities","god_nodes","path","surprises","cross_shard","query","explain","semantic"],"description":"Query type. find_refs: graph call context + textMatches source text references. impact: blast radius of a symbol (use target=symbol name, depth optional). god_nodes: highest-degree graph nodes from graphify-out/graph.json (shard filters path prefix or language). semantic: natural-language symbol search (symbol field carries the query text); returns candidates that must be verified via navigate/find_refs before use as evidence."},"target":{"type":"string","description":"` + queryParamTargetDesc + `"},"shard":{"type":"string","description":"` + queryParamShardDesc + `"},"symbol":{"type":"string","description":"` + queryParamSymbolDesc + `"},"file_path":{"type":"string","description":"` + queryParamFilePathDesc + `"},"depth":{"type":"integer","description":"` + queryParamDepthDesc + `"},"language":{"type":"string","description":"` + queryParamLanguageDesc + `"},"top_n":{"type":"integer"},"target_shard":{"type":"string"},"target_symbol":{"type":"string"}},"required":["repo_path","query_type"]}`),
 		},
 		{
 			Name:        "code_intel_branch",
-			Description: "Branch management for code intelligence: detect_changes, status, reindex.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"repo_path":{"type":"string","description":"Absolute path to the indexed repository."},"action":{"type":"string","enum":["switch","detect_changes","status","reindex"],"description":"Action to perform."},"branch_name":{"type":"string"}},"required":["repo_path","action"]}`),
+			Description: "Branch management for code intelligence: switch, detect_changes, status, reindex. status and detect_changes are read-only. switch does NOT execute git checkout — it only returns the suggested git_checkout command string and a note that GitNexus/Graphify indexes are not branch-isolated. reindex rebuilds indexes (write action).",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"repo_path":{"type":"string","description":"Absolute path to the indexed repository."},"action":{"type":"string","enum":["switch","detect_changes","status","reindex"],"description":"Action to perform: status/detect_changes are read-only queries; switch only returns a suggested git checkout command and does NOT checkout or modify the working tree; reindex rebuilds indexes."},"branch_name":{"type":"string","description":"Branch name used by action=switch (required only for switch)."}},"required":["repo_path","action"]}`),
 		},
 	}
 }
@@ -833,9 +833,11 @@ func (s *MCPServerV2) toolQuery(args json.RawMessage) (string, bool) {
 		QueryType    string `json:"query_type"`
 		Shard        string `json:"shard,omitempty"`
 		Symbol       string `json:"symbol,omitempty"`
+		Target       string `json:"target,omitempty"`
 		FilePath     string `json:"file_path,omitempty"`
 		Depth        int    `json:"depth,omitempty"`
 		TopN         int    `json:"top_n,omitempty"`
+		Language     string `json:"language,omitempty"`
 		TargetShard  string `json:"target_shard,omitempty"`
 		TargetSymbol string `json:"target_symbol,omitempty"`
 	}
@@ -845,7 +847,7 @@ func (s *MCPServerV2) toolQuery(args json.RawMessage) (string, bool) {
 	// 空目标必须在这里拒绝：否则 find_refs 会退化成 `rg -w ''` 返回全仓 21100 行，
 	// navigate/explain 会走 native_fallback 给出与查询词无关的定义。调用方把一个
 	// 拼错的参数名（query vs symbol）当成了"查到了"。
-	if err := ValidateQueryTarget(in.QueryType, in.Symbol, in.FilePath, in.TargetSymbol); err != nil {
+	if err := ValidateQueryTargetExt(in.QueryType, in.Symbol, in.FilePath, in.TargetSymbol, in.Target); err != nil {
 		return fmt.Sprintf("query error: %v", err), true
 	}
 
@@ -857,13 +859,13 @@ func (s *MCPServerV2) toolQuery(args json.RawMessage) (string, bool) {
 	case "navigate":
 		qr, err = engine.Navigate("main", NavigateQuery{Symbol: in.Symbol, FilePath: in.FilePath, Depth: in.Depth, Shard: in.Shard})
 	case "impact":
-		qr, err = engine.Impact("main", ImpactQuery{FilePath: in.FilePath, Depth: in.Depth})
+		qr, err = engine.Impact("main", ImpactQuery{Target: in.Target, FilePath: in.FilePath, Depth: in.Depth})
 	case "find_refs":
 		qr, err = engine.FindRefs("main", NavigateQuery{Symbol: in.Symbol, FilePath: in.FilePath, Shard: in.Shard})
 	case "communities":
 		qr, err = engine.Communities("main", CommunityQuery{Shard: in.Shard, TopN: in.TopN})
 	case "god_nodes":
-		qr, err = engine.GodNodes("main", in.Shard, in.TopN)
+		qr, err = engine.GodNodesWithScope("main", in.Shard, in.Language, in.TopN)
 	case "path":
 		qr, err = engine.Path("main", in.Symbol, in.TargetSymbol)
 	case "surprises":
@@ -896,8 +898,15 @@ func (s *MCPServerV2) toolQuery(args json.RawMessage) (string, bool) {
 	if err != nil {
 		return fmt.Sprintf("query error: %v", err), true
 	}
-	out, _ := json.MarshalIndent(qr.Results, "", "  ")
-	return string(out), false
+	out := MarshalQueryResultsForTool(qr)
+	// impact / 兜底显式给出 found=false 时标 isError=true，但仍把完整 JSON 提示回给调用方，
+	// 避免把"未找到符号 + 空文本匹配"误读成"0 影响的成功分析"。
+	if m, ok := qr.Results.(map[string]interface{}); ok {
+		if found, hasFound := m["found"].(bool); hasFound && !found {
+			return out, true
+		}
+	}
+	return out, false
 }
 
 // toolBranch 处理分支相关动作: switch / detect_changes / status / reindex。

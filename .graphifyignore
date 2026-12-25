@@ -1,0 +1,13 @@
+# Graphify extraction ignore rules (.graphifyignore uses gitignore semantics)
+# Large bundled plugin/runtime trees and test fixtures that otherwise dominate graph.json degree stats.
+v3/**
+**/__tests__/**
+*.test.ts
+*.test.tsx
+*.test.js
+*.test.jsx
+*.spec.ts
+*.spec.tsx
+dist/
+build/
+node_modules/

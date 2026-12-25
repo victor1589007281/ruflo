@@ -1,12 +1,17 @@
 // graphify_nollm.go — Graphify 纯算法查询（零 LLM）。
 //
 // 职责: 直接读取 graphify-out/graph.json，在 Go 中实现 BFS/DFS/最短路径，
-//       完全不调用 graphify query/path/explain（这些命令内部使用 LLM 生成摘要）。
+//
+//	完全不调用 graphify query/path/explain（这些命令内部使用 LLM 生成摘要）。
+//
 // 存储: 使用 DiskGraphIndex 按需磁盘加载 + LRU 缓存，避免全量载入内存。
 // 适用场景: 用户明确要求"构建零 LLM"时的查询兜底，或作为 graphify CLI 的加速缓存。
 package codeintel
 
 import (
+	"encoding/json"
+	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -24,6 +29,34 @@ type GraphNode struct {
 	SourceFile     string `json:"source_file"`
 	SourceLocation string `json:"source_location"`
 	Community      string `json:"community,omitempty"`
+}
+
+// UnmarshalJSON 兼容 graphify graph.json 里 community 为整数 ID 或字符串两种形态。
+// 真实 graphify 产物（如 ruflo/claude-go）的 community 是 int（如 184），标准库直接
+// 反序列化到 string 会报错，导致 readNodeAt 全部失败、GetNode 恒返回 false。
+func (n *GraphNode) UnmarshalJSON(data []byte) error {
+	type plain GraphNode
+	aux := struct {
+		*plain
+		Community json.RawMessage `json:"community"`
+	}{plain: (*plain)(n)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if len(aux.Community) > 0 {
+		var s string
+		if err := json.Unmarshal(aux.Community, &s); err == nil {
+			n.Community = s
+		} else {
+			var num json.Number
+			if err := json.Unmarshal(aux.Community, &num); err == nil {
+				n.Community = num.String()
+			} else {
+				n.Community = ""
+			}
+		}
+	}
+	return nil
 }
 
 // GraphLink 图谱边。
@@ -300,47 +333,163 @@ func (g *GraphifyNoLLM) Communities(topN int) (*QueryResult, error) {
 	return wrapResult("graphify_communities_nollm", mustJSON(result), start), nil
 }
 
-// GodNodes 高度数节点（零 LLM）。
+// GodNodes 高度数节点（零 LLM，按总度数降序）。
 func (g *GraphifyNoLLM) GodNodes(topN int) (*QueryResult, error) {
+	return g.GodNodesWithFilter(topN, "", "")
+}
+
+// GodNodesWithFilter 按真实图谱度数统计 Top-N 节点（零 LLM、不走自然语言 BFS 查询），
+// 支持 shard（路径前缀/子串，或直接写语言名如 go/ts/py）与 language 过滤后再截取 topN。
+//
+// 返回的每个节点直接带 file/path/source_file、degree、inDegree、outDegree 等字段，
+// 顶层带 shard / shardScope 说明本次统计范围。找不到图或读图失败返回明确 error。
+func (g *GraphifyNoLLM) GodNodesWithFilter(topN int, shard, language string) (*QueryResult, error) {
 	start := time.Now()
+	shard = strings.TrimSpace(shard)
+	language = strings.TrimSpace(language)
+	if topN <= 0 {
+		topN = defaultGodNodesTopN
+	}
+	if topN > maxGodNodesTopN {
+		topN = maxGodNodesTopN
+	}
 	disk, err := g.ensureDisk()
 	if err != nil {
 		return nil, err
 	}
 
-	// 利用内存中的索引计数，无需读取边内容
-	degree := make(map[string]int)
+	type godItem struct {
+		node *GraphNode
+		deg  int
+		inD  int
+		outD int
+	}
+	items := make([]godItem, 0, 1024)
 	for _, id := range disk.GetAllNodeIDs() {
-		// out-degree + in-degree，直接从索引条目计数
-		deg := disk.NodeDegree(id)
-		if deg > 0 {
-			degree[id] = deg
+		inD, outD := len(disk.idx.EdgesByTarget[id]), len(disk.idx.EdgesBySource[id])
+		deg := inD + outD
+		if deg == 0 {
+			continue
 		}
-	}
-
-	type nodeDegree struct {
-		Node   *GraphNode `json:"node"`
-		Degree int        `json:"degree"`
-	}
-	var list []nodeDegree
-	for id, d := range degree {
-		if n, ok := disk.GetNode(id); ok {
-			list = append(list, nodeDegree{Node: n, Degree: d})
+		n, ok := disk.GetNode(id)
+		if !ok || n == nil {
+			continue
 		}
+		if !matchGodNodeScope(n.SourceFile, shard, language) {
+			continue
+		}
+		items = append(items, godItem{node: n, deg: deg, inD: inD, outD: outD})
 	}
-	sort.Slice(list, func(i, j int) bool {
-		return list[i].Degree > list[j].Degree
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].deg != items[j].deg {
+			return items[i].deg > items[j].deg
+		}
+		return items[i].node.ID < items[j].node.ID
 	})
-	if topN > 0 && len(list) > topN {
-		list = list[:topN]
+	if len(items) > topN {
+		items = items[:topN]
 	}
 
+	list := make([]map[string]interface{}, 0, len(items))
+	for _, it := range items {
+		m := map[string]interface{}{
+			"id":          it.node.ID,
+			"label":       it.node.Label,
+			"name":        it.node.Label,
+			"file":        it.node.SourceFile,
+			"path":        it.node.SourceFile,
+			"source_file": it.node.SourceFile,
+			"degree":      it.deg,
+			"inDegree":    it.inD,
+			"outDegree":   it.outD,
+		}
+		if it.node.Community != "" {
+			m["community"] = it.node.Community
+		}
+		list = append(list, m)
+	}
+
+	shardLabel := shard
+	if shardLabel == "" {
+		shardLabel = "all"
+	}
+	scopeDesc := "全仓图谱按总度数(入度+出度)排序"
+	if shard != "" || language != "" {
+		scopeDesc = "按 shard/language 过滤后按总度数(入度+出度)排序"
+	}
 	result := map[string]interface{}{
 		"top_nodes":  list,
+		"nodes":      list,
+		"count":      len(list),
+		"shard":      shardLabel,
+		"shardScope": fmt.Sprintf("repo=%s shard=%s language=%s (%s)", g.RepoPath, shardLabel, language, scopeDesc),
+		"repo_path":  g.RepoPath,
+		"graph_file": filepath.Join(g.RepoPath, "graphify-out", "graph.json"),
 		"engine":     "graphify_nollm",
 		"llm_tokens": 0,
 	}
-	return wrapResult("graphify_god_nodes_nollm", mustJSON(result), start), nil
+	if language != "" {
+		result["language"] = language
+	}
+	return &QueryResult{
+		QueryType: "graphify_god_nodes_nollm",
+		Results:   result,
+		Tokens:    len(mustJSON(result)) / 4,
+		LatencyMs: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+const (
+	defaultGodNodesTopN = 20
+	maxGodNodesTopN     = 200
+)
+
+// languageExtMatch 判断 sourceFile 是否属于给定语言标签（go/ts/py/rs 等）。
+func languageExtMatch(sourceFile, language string) bool {
+	ext := strings.ToLower(filepath.Ext(sourceFile))
+	switch strings.ToLower(strings.TrimSpace(language)) {
+	case "go", "golang":
+		return ext == ".go"
+	case "ts", "tsx", "typescript":
+		return ext == ".ts" || ext == ".tsx"
+	case "js", "jsx", "javascript", "mjs":
+		return ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs"
+	case "py", "python":
+		return ext == ".py"
+	case "rs", "rust":
+		return ext == ".rs"
+	default:
+		return true
+	}
+}
+
+func isLanguageKeyword(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "go", "golang", "ts", "tsx", "typescript", "js", "jsx", "javascript", "mjs", "py", "python", "rs", "rust":
+		return true
+	default:
+		return false
+	}
+}
+
+// matchGodNodeScope 匹配 shard（路径前缀/目录段，或语言关键字）与 language 过滤。
+func matchGodNodeScope(sourceFile, shard, language string) bool {
+	file := filepath.ToSlash(strings.TrimPrefix(sourceFile, "./"))
+	if language != "" && !languageExtMatch(file, language) {
+		return false
+	}
+	if shard == "" {
+		return true
+	}
+	if isLanguageKeyword(shard) {
+		return languageExtMatch(file, shard)
+	}
+	prefix := strings.TrimSuffix(filepath.ToSlash(strings.TrimPrefix(shard, "./")), "/")
+	if strings.HasPrefix(file, prefix+"/") || file == prefix {
+		return true
+	}
+	// monorepo 图里 source_file 可能带仓库子目录前缀（如 claude-go/pkg/...），允许按目录段命中。
+	return strings.Contains(file, "/"+prefix+"/")
 }
 
 // ============================================================================

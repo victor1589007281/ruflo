@@ -45,8 +45,13 @@ type NavigateQuery struct {
 }
 
 // ImpactQuery 影响分析查询。
+//
+// Target 为推荐的符号名参数（如 buildEngine）；FilePath 为兼容旧调用的别名，
+// 优先级 Target > FilePath。两者都不应只传文件路径，传文件路径未命中图谱时会走
+// 带 isFallback 标记的文本兜底并附明确提示，不会返回 0 影响的假成功。
 type ImpactQuery struct {
-	FilePath string `json:"file_path"`
+	Target   string `json:"target,omitempty"`
+	FilePath string `json:"file_path,omitempty"`
 	Depth    int    `json:"depth,omitempty"`
 }
 
@@ -83,6 +88,7 @@ type UnifiedQuery struct {
 	QueryType    string `json:"query_type"`
 	Shard        string `json:"shard,omitempty"`
 	Symbol       string `json:"symbol,omitempty"`
+	Target       string `json:"target,omitempty"`
 	TargetSymbol string `json:"target_symbol,omitempty"`
 	FilePath     string `json:"file_path,omitempty"`
 	Depth        int    `json:"depth,omitempty"`
