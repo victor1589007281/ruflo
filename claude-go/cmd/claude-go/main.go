@@ -7152,6 +7152,7 @@ func codeintelMCPServerCmd() *cobra.Command {
 			default:
 				t = codeintel.NewStdioTransport()
 			}
+			defer func() { _ = srv.Close() }()
 			return t.Run(srv)
 		},
 	}
