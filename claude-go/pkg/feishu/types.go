@@ -143,6 +143,8 @@ type BotConfig struct {
 
 	// FallbackAliases 全局默认备用模型别名列表
 	FallbackAliases []string
+	// AutoFallbackEnabled 是否允许失败后自动切换模型 (P1-5 默认 false, 模型不改)。
+	AutoFallbackEnabled bool
 
 	// Wiki LLM Wiki 知识库配置
 	Wiki WikiConfig
@@ -192,6 +194,13 @@ type BotConfig struct {
 	// 用值类型的话这一层就把 nil 压成了 false, 于是「没配」被当成「显式关」——
 	// CLAUDE_GO_MEMORY_INDEX_MODE 这条兜底在飞书路径上会彻底失效。
 	MemoryIndexMode *bool
+
+	// DisableNearLimitWrapUp 关闭主循环默认近限收口 (engine.nearLimitWrapUpEnabled=false 时置 true)。
+	DisableNearLimitWrapUp bool
+	// NearLimitWrapUpTurns 近限收口剩余轮数阈值 (0 = 默认 2)。
+	NearLimitWrapUpTurns int
+	// NearLimitWrapUpWallSec 近限收口剩余墙钟秒数阈值 (0 = 默认 90, <0 = 关闭墙钟收口)。
+	NearLimitWrapUpWallSec int
 
 	// EDG 可执行决策图配置 (engine.edg)：总开关 + 角色范围。
 	// 零值 = 关闭; 角色列表为空 = 所有角色。
@@ -647,6 +656,14 @@ type EngineSection struct {
 	// EDG 可执行决策图 (Executable Decision Graph)。缺省 nil = 不改变启动时的
 	// 决策图配置; 显式给出 enabled 才覆盖 (热加载同样按这个语义)。
 	EDG *EDGConfigSection `json:"edg,omitempty"`
+
+	// NearLimitWrapUpEnabled P1-5 近限收口开关: nil/true = 默认开启 (剩余轮数 <=2 或
+	// 剩余墙钟 <=90s 时主动撤工具成文, 以 completed 交付结论); 显式 false = 关闭。
+	NearLimitWrapUpEnabled *bool `json:"nearLimitWrapUpEnabled,omitempty"`
+	// NearLimitWrapUpTurns 近限收口剩余轮数阈值 (0 = 默认 2)。
+	NearLimitWrapUpTurns int `json:"nearLimitWrapUpTurns,omitempty"`
+	// NearLimitWrapUpWallSec 近限收口剩余墙钟秒数阈值 (0 = 默认 90; <0 = 关闭墙钟收口维度)。
+	NearLimitWrapUpWallSec int `json:"nearLimitWrapUpWallSec,omitempty"`
 }
 
 // EDGConfigSection 是 engine.edg 的 JSON 形态。
@@ -764,6 +781,10 @@ type ProviderModelConfig struct {
 	RetryBaseSec  int   `json:"retryBaseSec,omitempty"`
 	RetryMaxSec   int   `json:"retryMaxSec,omitempty"`
 	RetryStatuses []int `json:"retryStatuses,omitempty"`
+	// RetryBudgetSec 单次逻辑 LLM 请求共享重试墙钟预算秒数 (P1-5: 0=自动 max(120s,剩余×0.15), <0=关闭)。
+	RetryBudgetSec int `json:"retryBudgetSec,omitempty"`
+	// AutoFallbackEnabled 模型级是否允许失败自动切备用模型 (默认 false, 模型不改)。
+	AutoFallbackEnabled bool `json:"autoFallbackEnabled,omitempty"`
 }
 
 // ProviderConfig 单个厂商的 API 连接参数。
@@ -788,6 +809,7 @@ type AISection struct {
 	ExecutionModel  string   `json:"executionModel,omitempty"`  // 自动相位路由的快速执行模型 (Path B, 工具消费回合); 空=关闭
 	PlanModel       string   `json:"planModel,omitempty"`       // 规划期独立模型 (plan mode 专用, 类似 advisor 独立客户端); 空=关闭
 	FallbackAliases []string `json:"fallbackAliases,omitempty"` // 全局默认备用模型别名
+	AutoFallbackEnabled bool   `json:"autoFallbackEnabled,omitempty"` // 显式 true 才允许自动切换备用模型 (P1-5 默认 false)
 	PromptCacheMode string   `json:"promptCacheMode,omitempty"` // "auto"(默认)/"on"/"off"
 	MaxTurns        int      `json:"maxTurns,omitempty"`        // 全局默认最大回合数 (0=不限); 防 agent 无界循环
 	MaxTokens       int      `json:"maxTokens,omitempty"`       // 全局默认最大输出 token (0=用引擎默认)
@@ -1080,6 +1102,8 @@ func (jc *JSONConfig) ToModelConfigJSON() modelconfig.ConfigJSON {
 					RetryBaseSec:         mc.RetryBaseSec,
 					RetryMaxSec:          mc.RetryMaxSec,
 					RetryStatuses:        mc.RetryStatuses,
+					RetryBudgetSec:       mc.RetryBudgetSec,
+					AutoFallbackEnabled:  mc.AutoFallbackEnabled,
 				}
 			}
 			out.Providers[name] = modelconfig.ProviderConfig{
@@ -1094,6 +1118,7 @@ func (jc *JSONConfig) ToModelConfigJSON() modelconfig.ConfigJSON {
 		out.AI.GlobalConfig = modelconfig.GlobalConfig{
 			DefaultModelAlias:      jc.AI.ModelAlias,
 			DefaultFallbackAliases: jc.AI.FallbackAliases,
+			AutoFallbackEnabled:    jc.AI.AutoFallbackEnabled,
 			DefaultPromptCacheMode: jc.AI.PromptCacheMode,
 			DefaultMaxTurns:        jc.AI.MaxTurns,
 			DefaultMaxTokens:       jc.AI.MaxTokens,
@@ -1172,6 +1197,7 @@ func (jc *JSONConfig) ApplyToBot(bc *BotConfig) {
 		if len(jc.AI.FallbackAliases) > 0 && len(bc.FallbackAliases) == 0 {
 			bc.FallbackAliases = jc.AI.FallbackAliases
 		}
+		bc.AutoFallbackEnabled = jc.AI.AutoFallbackEnabled
 		if len(jc.AI.Plans) > 0 {
 			bc.Plans = make(map[string]PlanModelConfig, len(jc.AI.Plans))
 			for name, pc := range jc.AI.Plans {
@@ -1321,6 +1347,11 @@ func (jc *JSONConfig) ApplyToBot(bc *BotConfig) {
 		// 直接转交指针而不是解引用: 这里唯一的作用是搬运, 解引用会把「没配」压成
 		// 「显式 false」, 而两者的区别要一路传到 engine (见字段注释)。
 		bc.MemoryIndexMode = jc.Engine.MemoryIndexMode
+		if jc.Engine.NearLimitWrapUpEnabled != nil {
+			bc.DisableNearLimitWrapUp = !*jc.Engine.NearLimitWrapUpEnabled
+		}
+		bc.NearLimitWrapUpTurns = jc.Engine.NearLimitWrapUpTurns
+		bc.NearLimitWrapUpWallSec = jc.Engine.NearLimitWrapUpWallSec
 		// EDG: 只在显式写了 enabled 时覆盖, 避免把手写/环境注入的配置抹成零值。
 		if jc.Engine.EDG != nil && jc.Engine.EDG.Enabled != nil {
 			bc.EDG = edg.Config{Enabled: *jc.Engine.EDG.Enabled, Roles: jc.Engine.EDG.Roles}

@@ -1344,6 +1344,33 @@ func finalizeNotice(last bool, remaining int, verified []string, instruction str
 	}
 }
 
+// defaultNearLimitWrapUpTurns / defaultNearLimitWrapUpWallSec / nearLimitWrapUpMinMaxTurns
+// 是 P1-5 主循环默认近限收口的默认参数 (仅 queryLoop 使用; RunIsolated 不受影响)。
+const (
+	defaultNearLimitWrapUpTurns    = 2
+	defaultNearLimitWrapUpWallSec  = 90
+	nearLimitWrapUpMinMaxTurns     = 8
+)
+
+// wallClockFinalizeNotice 构造墙钟接近 deadline 时的收口提示 (工具已撤, 立即交付)。
+func wallClockFinalizeNotice(remSeconds int, instruction string) types.Message {
+	if remSeconds < 1 {
+		remSeconds = 1
+	}
+	var text string
+	if custom := strings.TrimSpace(instruction); custom != "" {
+		text = fmt.Sprintf("【收口提醒】本次运行剩余时间预算仅约 %d 秒。立即停止一切检索与工具调用, 基于已有材料交付; 未完成的部分如实写入调用方约定的 warnings/局限字段, 不得编造。工具已经禁用, 本轮只能输出文本。\n%s", remSeconds, custom)
+	} else {
+		text = fmt.Sprintf("【收口提醒】本次运行剩余时间预算仅约 %d 秒, 工具已经禁用, 本轮只能输出文本。请立即停止一切检索与工具调用, 现在直接基于已经收集到的材料写出完整报告正文: 第一行是具体的一级标题 (# 开头), 随后是核心结论、关键发现与证据、以及局限。材料不足的部分如实写进「局限」, 不要编造来源或数字。", remSeconds)
+	}
+	return types.Message{
+		Type:      types.MessageTypeUser,
+		UUID:      internal_hook.GenerateUUID(),
+		Content:   []types.ContentBlock{{Type: types.ContentBlockText, Text: text}},
+		CreatedAt: time.Now(),
+	}
+}
+
 // maxTruncationContinuations 是单次 run 允许的截断续写次数。
 //
 // 2 次而不是无限: 续写是"补最后一段", 一次通常够; 连砍三次说明 max_tokens

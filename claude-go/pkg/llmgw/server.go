@@ -16,6 +16,7 @@ package llmgw
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/api"
@@ -69,6 +71,11 @@ type Route struct {
 	RetryBaseSec  int
 	RetryMaxSec   int
 	RetryStatuses []int
+	// FirstTokenTimeoutSec 流式首字节预算秒数 (P1-5): 0 = 默认 60s (api.DefaultFirstTokenTimeout);
+	// >0 = 显式秒数; <0 = 显式关闭首字节预算。
+	FirstTokenTimeoutSec int
+	// RetryBudgetSec 单次请求共享重试墙钟预算秒数: 0 = 自动 max(120s, ...); <0 = 关闭; >0 = 显式秒数。
+	RetryBudgetSec int
 }
 
 // AccessRecord 网关访问日志行 (access.jsonl)。
@@ -436,10 +443,43 @@ func (s *Server) handleMessagesWithPath(w http.ResponseWriter, r *http.Request, 
 	}
 
 	upstreamURL := strings.TrimRight(rt.BaseURL, "/") + upstreamPath
+	// P1-5 首字节预算与共享重试预算: 流式请求在「DoWithRetry 全部尝试 + 首个响应块预读」
+	// 阶段共用一个首字节预算 deadline (默认 60s, rt.FirstTokenTimeoutSec 覆盖, <0 关闭);
+	// 拿到首块后停止定时器, 健康长流绝不因首字节预算到期而被掐断。
+	// 非流式请求不套首字节头超时, 但尊重共享重试预算 RetryBudgetSec (>0 或自动公式)。
+	fbBudget := time.Duration(0)
+	if probe.Stream {
+		if rt.FirstTokenTimeoutSec < 0 {
+			fbBudget = 0
+		} else if rt.FirstTokenTimeoutSec > 0 {
+			fbBudget = time.Duration(rt.FirstTokenTimeoutSec) * time.Second
+		} else {
+			fbBudget = api.DefaultFirstTokenTimeout
+		}
+	}
+	reqCtx := r.Context()
+	var (
+		budgetCancel context.CancelFunc
+		fbTimer      *time.Timer
+		fbTimedOut   atomic.Bool
+	)
+	if fbBudget > 0 {
+		reqCtx, budgetCancel = context.WithCancel(r.Context())
+		defer budgetCancel() // 在 pipeStream 结束后才执行, 不会提前取消流
+		fbTimer = time.AfterFunc(fbBudget, func() {
+			fbTimedOut.Store(true)
+			budgetCancel()
+		})
+	} else if rt.RetryBudgetSec > 0 {
+		rb := time.Duration(rt.RetryBudgetSec) * time.Second
+		var cancelRB context.CancelFunc
+		reqCtx, cancelRB = context.WithTimeout(r.Context(), rb)
+		defer cancelRB()
+	}
 	// build 每次重建 request + body reader (http.Request.Body 是一次性的)。
 	// 重试发生在写任何响应头/字节之前 —— 2xx 流一旦开始回传就不再重试。
 	build := func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost,
 			upstreamURL, bytes.NewReader(outBody))
 		if err != nil {
 			return nil, err
@@ -471,7 +511,7 @@ func (s *Server) handleMessagesWithPath(w http.ResponseWriter, r *http.Request, 
 		return req, nil
 	}
 
-	resp, attempts, err := api.DoWithRetry(r.Context(), s.clientFor(rt), s.retryPolicyFor(rt), build)
+	resp, attempts, err := api.DoWithRetry(reqCtx, s.clientFor(rt), s.retryPolicyFor(rt), build)
 	rec.Attempts = attempts
 	if err != nil {
 		// 客户端已取消: 只落访问日志, 不再写第二次响应。
@@ -482,25 +522,68 @@ func (s *Server) handleMessagesWithPath(w http.ResponseWriter, r *http.Request, 
 			s.writeLog(&rec)
 			return
 		}
+		if fbTimedOut.Load() || reqCtx.Err() != nil {
+			s.failType(w, &rec, http.StatusGatewayTimeout, "upstream_first_byte_timeout",
+				fmt.Sprintf("上游 %s 在 %s 内未返回响应头 (model=%s)", rt.BaseURL, fbBudget.Round(time.Millisecond), probe.Model))
+			return
+		}
 		s.fail(w, &rec, http.StatusBadGateway, "upstream: "+err.Error())
 		return
 	}
 	defer resp.Body.Close()
-	rec.Status = resp.StatusCode
-
-	// 响应头透传
-	for k, vs := range resp.Header {
-		for _, v := range vs {
-			w.Header().Add(k, v)
-		}
-	}
 
 	// 非流式的状态行必须等读完 body 再写: 检测到退化时要把 200 改成 502,
 	// 一旦 WriteHeader 先落笔就改不了了。
 	if probe.Stream && resp.StatusCode == http.StatusOK {
+		var pending []byte
+		if fbBudget > 0 {
+			rem := time.Duration(0)
+			if deadline, ok := reqCtx.Deadline(); ok {
+				rem = time.Until(deadline)
+			} else {
+				rem = time.Until(start.Add(fbBudget))
+			}
+			if rem <= 0 {
+				rem = time.Millisecond
+			}
+			n, rerr, timedOut := readFirstStreamChunk(resp.Body, &pending, rem, budgetCancel)
+			if timedOut && r.Context().Err() == nil {
+				s.failType(w, &rec, http.StatusGatewayTimeout, "upstream_first_byte_timeout",
+					fmt.Sprintf("上游 %s 返回 200 后在首字节预算内未发出正文 (model=%s, readErr=%v)", rt.BaseURL, probe.Model, rerr))
+				return
+			}
+			if len(pending) == 0 && timedOut {
+				s.failType(w, &rec, http.StatusGatewayTimeout, "upstream_first_byte_timeout", "upstream first byte timeout")
+				return
+			}
+			if n == 0 && rerr != nil && len(pending) == 0 {
+				s.failType(w, &rec, http.StatusBadGateway, "upstream_empty_stream", "上游返回 200 但首块为空 (EOF)")
+				return
+			}
+		}
+		if fbTimer != nil {
+			fbTimer.Stop()
+		}
+		rec.Status = resp.StatusCode
+		// 响应头透传
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
 		w.WriteHeader(resp.StatusCode)
-		s.pipeStream(w, resp.Body, &rec, upstreamPath)
+		s.pipeStream(w, io.MultiReader(bytes.NewReader(pending), resp.Body), &rec, upstreamPath)
 	} else {
+		if fbTimer != nil {
+			fbTimer.Stop()
+		}
+		rec.Status = resp.StatusCode
+		// 响应头透传
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 		if resp.StatusCode == http.StatusOK && detectDegenerateResponse(respBody, &rec) {
 			rec.Status = http.StatusBadGateway
@@ -639,13 +722,51 @@ func (s *Server) pipeStream(w http.ResponseWriter, body io.Reader, rec *AccessRe
 // 落日志在写响应之前: 客户端拿到 5xx 时日志里必须已经有这条记录, 否则"请求挂了但
 // 日志里查不到"就成了排查时的第一道墙。
 func (s *Server) fail(w http.ResponseWriter, rec *AccessRecord, status int, msg string) {
+	s.failType(w, rec, status, "gateway_error", msg)
+}
+
+// failType 与 fail 同构, 允许指定 error.type (如 upstream_first_byte_timeout)。
+func (s *Server) failType(w http.ResponseWriter, rec *AccessRecord, status int, errType, msg string) {
 	rec.Status = status
 	rec.Err = msg
 	rec.DurMS = time.Since(time.UnixMilli(rec.TS)).Milliseconds()
 	s.writeLog(rec)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"type": "gateway_error", "message": msg}})
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"type": errType, "message": msg}})
+}
+
+// readFirstStreamChunk 在 budget 内预读第一块响应体。
+// 超时调用 onTimeout (取消 reqCtx) 并关闭 body 使阻塞 Read 退出; 成功后 pending 持有已读字节,
+// 调用方用 io.MultiReader(bytes.NewReader(pending), body) 继续转发, 字节零丢失。
+func readFirstStreamChunk(body io.ReadCloser, pending *[]byte, budget time.Duration, onTimeout func()) (int, error, bool) {
+	type chunkRes struct {
+		n   int
+		err error
+	}
+	ch := make(chan chunkRes, 1)
+	buf := make([]byte, 4096)
+	go func() {
+		n, err := body.Read(buf)
+		ch <- chunkRes{n: n, err: err}
+	}()
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		if r.n > 0 {
+			*pending = append(*pending, buf[:r.n]...)
+		}
+		return r.n, r.err, false
+	case <-timer.C:
+		if onTimeout != nil {
+			onTimeout()
+		}
+		_ = body.Close()
+		// 读取 goroutine 若在 timer 触发前后已投递部分字节, 尽量收回来避免丢字节;
+		// 已超时则上层直接返回 504, 不会消费 pending。
+		return 0, context.DeadlineExceeded, true
+	}
 }
 
 // writeLog 把一条访问记录以 JSONL 追加到日志文件; 未配置路径时静默跳过。

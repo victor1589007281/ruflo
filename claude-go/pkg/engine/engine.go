@@ -297,6 +297,8 @@ type Config struct {
 	// 规划/推理回合仍走 Model。留空 = 关闭自动路由, 全部回合走 Model。
 	ExecutionModel string
 	FallbackModel  string
+	// AutoFallbackEnabled 是否允许模型请求失败时自动切到 FallbackModel (P1-5 默认 false: 模型不改)。
+	AutoFallbackEnabled bool
 	MaxTokens      int
 	MaxTurns       int // queryLoop 最大迭代次数 (0 = 无限)
 	ContextWindow  int // 模型上下文窗口 (tokens, 0 = 默认 200000)
@@ -363,11 +365,25 @@ type Config struct {
 	// code_intel_* 调用, 引擎会注入一条"必须先查 codeintel"的续跑消息。
 	// 只强制一次; 工具报错时要求模型把真实错误写进 warnings 后放行。
 	RequireCodeIntel bool
-	// FinalizeTurns 最后 N 轮强制收口 (0 = 不收口), 与 RunIsolated 同一语义:
+	// FinalizeTurns 显式指定最后 N 轮强制收口, 与 RunIsolated 同一语义:
 	// 剩余轮数 <= N 时注入收口提醒, 最后一轮撤掉全部工具面, 只允许文本交付。
 	// 团队阶段走主循环, 此前只在 RunIsolated 有这条闸, 严格 JSON 阶段跑满
 	// maxTurns 仍以 tool_use 收尾, 最终产出被验证器判为"产出过短"重试耗尽。
+	//
+	// P1-5 近限收口默认值: FinalizeTurns <= 0 且未设置 DisableNearLimitWrapUp 时,
+	// 主 queryLoop 默认按 NearLimitWrapUpTurns (默认 2) 与 NearLimitWrapUpWallSec
+	// (默认 90s) 触发收口, 避免预算耗尽以 max_turns 丢弃已收集成果; 普通短任务
+	// 轮数远小于 maxTurns 且很快完成, 不会命中收口条件。小预算任务 (maxTurns < 8
+	// 且未显式设置 NearLimitWrapUpTurns) 不启用默认轮数收口, 保持小上限测试/诊断行为。
+	// 注: 此默认收口仅作用于 queryLoop, 不影响 RunIsolated (子代理隔离循环仍只看 opts.FinalizeTurns)。
 	FinalizeTurns int
+	// DisableNearLimitWrapUp 显式关闭主循环默认近限收口 (轮数与墙钟两个维度都关闭);
+	// 显式设置 FinalizeTurns > 0 时仍按显式值执行。
+	DisableNearLimitWrapUp bool
+	// NearLimitWrapUpTurns 默认近限收口的剩余轮数阈值 (0 = 默认 2; >0 = 显式阈值, 不再受 maxTurns>=8 下限保护)。
+	NearLimitWrapUpTurns int
+	// NearLimitWrapUpWallSec 剩余墙钟低于该秒数时触发近限收口 (0 = 默认 90s; <0 = 关闭墙钟收口维度)。
+	NearLimitWrapUpWallSec int
 	// FinalizeInstruction 可选的交付契约文案, 只在 FinalizeTurns>0 时生效。
 	FinalizeInstruction string
 	// EDGRole 是审计凭据的归因名，仅在 Role 为空时使用 (--edg-role)。
@@ -1652,6 +1668,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 	// (失败重试会重入循环体, 不置位会把同一条提醒重复追加进历史)。
 	finalizeReminderNoticed := false
 	finalizeLastTurnNoticed := false
+	wallWrapUpNoticed := false
 	// edgState 是本次 run 的决策图状态; nil = 没有活跃的图。图只活在一次 run 内。
 	var edgState *edg.RunState
 	// 收尾归因 accepted→armed 的缺口: 图通过了校验, 但模型在 run 结束前没有
@@ -1772,7 +1789,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			turnModel = e.Config.ExecutionModel
 		}
 		// L8: 升级优先于相位路由——已升级则本 run 剩余回合全部走 FallbackModel。
-		if escalated {
+		if escalated && e.Config.AutoFallbackEnabled && e.Config.FallbackModel != "" {
 			turnModel = e.Config.FallbackModel
 		}
 		if turnModel != client.Model {
@@ -2026,11 +2043,21 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		// 与 RunIsolated 同一语义: 到达阈值先提醒停止检索, 最后一轮由下面的
 		// apiTools=nil 把工具面撤掉, 提示词约束不到"就是不肯收口"。
 		finalizeTurns := e.Config.FinalizeTurns
+		defaultWrapUp := false
+		explicitWrapUpTurns := e.Config.NearLimitWrapUpTurns > 0
+		if finalizeTurns <= 0 && !e.Config.DisableNearLimitWrapUp {
+			finalizeTurns = e.Config.NearLimitWrapUpTurns
+			if finalizeTurns <= 0 {
+				finalizeTurns = defaultNearLimitWrapUpTurns
+			}
+			defaultWrapUp = true
+		}
 		if maxTurns > 0 && finalizeTurns > maxTurns {
 			finalizeTurns = maxTurns
 		}
 		finalTurn := false
-		if maxTurns > 0 && finalizeTurns > 0 {
+		allowTurnWrapUp := !defaultWrapUp || explicitWrapUpTurns || maxTurns >= nearLimitWrapUpMinMaxTurns
+		if maxTurns > 0 && finalizeTurns > 0 && allowTurnWrapUp {
 			remaining := maxTurns - turnCount
 			finalTurn = remaining <= 1
 			switch {
@@ -2043,6 +2070,27 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 				if !finalizeReminderNoticed {
 					messages = append(messages, finalizeNotice(false, remaining, nil, e.Config.FinalizeInstruction))
 					finalizeReminderNoticed = true
+				}
+			}
+		}
+		// P1-5 近限墙钟收口: 剩余墙钟进入阈值 (默认 90s) 且已至少跑完 1 轮工具后,
+		// 主动撤工具并提示立即成文, 让模型在父 ctx deadline 之前以 completed 交付结论。
+		if !e.Config.DisableNearLimitWrapUp && !wallWrapUpNoticed && turnCount >= 1 {
+			wallSec := e.Config.NearLimitWrapUpWallSec
+			if wallSec == 0 {
+				wallSec = defaultNearLimitWrapUpWallSec
+			}
+			if wallSec > 0 {
+				if dl, ok := ctx.Deadline(); ok {
+					rem := time.Until(dl)
+					if rem > 0 && rem <= time.Duration(wallSec)*time.Second {
+						finalTurn = true
+						if !finalizeLastTurnNoticed {
+							messages = append(messages, wallClockFinalizeNotice(int(rem/time.Second)+1, e.Config.FinalizeInstruction))
+							finalizeLastTurnNoticed = true
+						}
+						wallWrapUpNoticed = true
+					}
 				}
 			}
 		}
@@ -2399,8 +2447,8 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 				}
 			}
 
-			// 尝试 fallback model (保持原有行为, 不计入 budget)
-			if e.Config.FallbackModel != "" && currentModel != e.Config.FallbackModel {
+			// 尝试 fallback model (仅当显式开启 AutoFallbackEnabled; P1-5 默认不改模型)
+			if e.Config.AutoFallbackEnabled && e.Config.FallbackModel != "" && currentModel != e.Config.FallbackModel {
 				currentModel = e.Config.FallbackModel
 				for _, block := range toolUseBlocks {
 					messages = append(messages, types.Message{
@@ -2779,7 +2827,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 					ch <- m
 					messages = append(messages, m)
 					// L8: 检测 harness 自有 hook 的失败标记文本, 触发升级棘轮
-					if !escalated && e.Config.FallbackModel != "" {
+					if e.Config.AutoFallbackEnabled && !escalated && e.Config.FallbackModel != "" {
 						for _, b := range m.Content {
 							if b.Type != types.ContentBlockToolResult || !b.IsError {
 								continue

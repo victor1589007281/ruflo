@@ -356,7 +356,17 @@ func NewBot(config *BotConfig) (*Bot, error) {
 	aiClient.Tag = "feishu"
 	if len(defaultResolved.FallbackModels) > 0 {
 		aiClient.FallbackModels = defaultResolved.FallbackModels
-		log.Printf("[Bot] 已配置 %d 个备用模型: %v", len(defaultResolved.FallbackModels), defaultResolved.FallbackModels)
+		log.Printf("[Bot] 已配置 %d 个备用模型: %v (autoFallbackEnabled=%v)", len(defaultResolved.FallbackModels), defaultResolved.FallbackModels, defaultResolved.AutoFallbackEnabled)
+	}
+	aiClient.AutoFallbackEnabled = defaultResolved.AutoFallbackEnabled
+	if defaultResolved.RetryBudgetSec != 0 {
+		aiClient.RetryBudget = time.Duration(defaultResolved.RetryBudgetSec) * time.Second
+	}
+	if defaultResolved.FirstTokenTimeoutSec != 0 {
+		aiClient.FirstTokenTimeout = time.Duration(defaultResolved.FirstTokenTimeoutSec) * time.Second
+	}
+	if defaultResolved.CallTimeoutSec > 0 {
+		aiClient.CallTimeout = time.Duration(defaultResolved.CallTimeoutSec) * time.Second
 	}
 	if defaultResolved.FallbackBaseURL != "" {
 		aiClient.FallbackBaseURL = defaultResolved.FallbackBaseURL
@@ -577,8 +587,11 @@ func NewBot(config *BotConfig) (*Bot, error) {
 			if advResolved.CallTimeoutSec > 0 {
 				advisorClient.CallTimeout = time.Duration(advResolved.CallTimeoutSec) * time.Second
 			}
-			if advResolved.FirstTokenTimeoutSec > 0 {
+			if advResolved.FirstTokenTimeoutSec != 0 {
 				advisorClient.FirstTokenTimeout = time.Duration(advResolved.FirstTokenTimeoutSec) * time.Second
+			}
+			if advResolved.RetryBudgetSec != 0 {
+				advisorClient.RetryBudget = time.Duration(advResolved.RetryBudgetSec) * time.Second
 			}
 			// advisor 与主模型共享同一 provider 时复用限流 guard, 避免双客户端各自满额打爆 RPM
 			if advResolved.Provider == defaultResolved.Provider {
@@ -608,8 +621,11 @@ func NewBot(config *BotConfig) (*Bot, error) {
 			if planResolved.CallTimeoutSec > 0 {
 				planClient.CallTimeout = time.Duration(planResolved.CallTimeoutSec) * time.Second
 			}
-			if planResolved.FirstTokenTimeoutSec > 0 {
+			if planResolved.FirstTokenTimeoutSec != 0 {
 				planClient.FirstTokenTimeout = time.Duration(planResolved.FirstTokenTimeoutSec) * time.Second
+			}
+			if planResolved.RetryBudgetSec != 0 {
+				planClient.RetryBudget = time.Duration(planResolved.RetryBudgetSec) * time.Second
 			}
 			// plan 与主模型共享同一 provider 时复用限流 guard, 避免双客户端各自满额打爆 RPM
 			if planResolved.Provider == defaultResolved.Provider {
@@ -3809,8 +3825,11 @@ func (b *Bot) handleAdvisorCommand(ctx context.Context, messageID, text string) 
 		if resolved.CallTimeoutSec > 0 {
 			client.CallTimeout = time.Duration(resolved.CallTimeoutSec) * time.Second
 		}
-		if resolved.FirstTokenTimeoutSec > 0 {
+		if resolved.FirstTokenTimeoutSec != 0 {
 			client.FirstTokenTimeout = time.Duration(resolved.FirstTokenTimeoutSec) * time.Second
+		}
+		if resolved.RetryBudgetSec != 0 {
+			client.RetryBudget = time.Duration(resolved.RetryBudgetSec) * time.Second
 		}
 		b.sessions.SetAdvisorClient(client)
 		note := ""
@@ -4290,21 +4309,24 @@ func buildModelConfigJSON(cfg *BotConfig) modelconfig.ConfigJSON {
 		models := make(map[string]modelconfig.ModelConfig, len(p.Models))
 		for alias, mc := range p.Models {
 			models[alias] = modelconfig.ModelConfig{
-				AliasOf:         mc.AliasOf,
-				MaxTokens:       mc.MaxTokens,
-				MaxTurns:        mc.MaxTurns,
-				PromptCacheMode: mc.PromptCacheMode,
-				ContextWindow:   mc.ContextWindow,
-				Vision:          mc.Vision,
-				PDF:             mc.PDF,
-				Video:           mc.Video,
-				Protocol:        mc.Protocol,
-				GatewayProtocol: mc.GatewayProtocol,
-				UpstreamBaseURL: mc.UpstreamBaseURL,
-				// 与 Protocol 同源: 这里漏一个字段, 配置热重载后这条链路上的回传开关
-				// 就永远停在零值 —— 而零值恰好是"不回传", 于是开关看起来"没生效"而不是报错。
-				ReasoningPlayback: mc.ReasoningPlayback,
-				Proxy:             mc.Proxy,
+				AliasOf:              mc.AliasOf,
+				MaxTokens:            mc.MaxTokens,
+				MaxTurns:             mc.MaxTurns,
+				PromptCacheMode:      mc.PromptCacheMode,
+				ContextWindow:        mc.ContextWindow,
+				Vision:               mc.Vision,
+				PDF:                  mc.PDF,
+				Video:                mc.Video,
+				Protocol:             mc.Protocol,
+				GatewayProtocol:      mc.GatewayProtocol,
+				UpstreamBaseURL:      mc.UpstreamBaseURL,
+				ReasoningPlayback:    mc.ReasoningPlayback,
+				Proxy:                mc.Proxy,
+				FirstTokenTimeoutSec: mc.FirstTokenTimeoutSec,
+				CallTimeoutSec:       mc.CallTimeoutSec,
+				DeadlineRetryBaseSec: mc.DeadlineRetryBaseSec,
+				RetryBudgetSec:       mc.RetryBudgetSec,
+				AutoFallbackEnabled:  mc.AutoFallbackEnabled,
 			}
 		}
 		out.Providers[name] = modelconfig.ProviderConfig{
@@ -4318,6 +4340,7 @@ func buildModelConfigJSON(cfg *BotConfig) modelconfig.ConfigJSON {
 	out.AI.GlobalConfig = modelconfig.GlobalConfig{
 		DefaultModelAlias:      cfg.ModelAlias,
 		DefaultFallbackAliases: cfg.FallbackAliases,
+		AutoFallbackEnabled:    cfg.AutoFallbackEnabled,
 		DefaultPromptCacheMode: cfg.PromptCacheMode,
 	}
 	out.AI.Plans = make(map[string]modelconfig.PlanConfig, len(cfg.Plans))

@@ -73,7 +73,7 @@ var upstreamTimeout = flag.Duration("upstream-timeout", 30*time.Minute, "翻译�
 // 推理模型首 token 可达 7min+, 那条路径由 --upstream-timeout 兜底。
 // 模型级 firstTokenTimeoutSec 优先 (与 claude-go CLI 的 Client.FirstTokenTimeout 同口径)。
 // 0 = 关闭。
-var firstByteTimeout = flag.Duration("first-byte-timeout", 150*time.Second, "流式透传等待上游首字节上限 (0=关闭; 模型级 firstTokenTimeoutSec 优先)")
+var firstByteTimeout = flag.Duration("first-byte-timeout", api.DefaultFirstTokenTimeout, "流式透传等待上游首字节上限 (默认 60s; 0=关闭; 模型级 firstTokenTimeoutSec 优先)")
 
 // main 解析旗标、加载 config 并起热加载监视器, 构建模型解析器后注册全部路由并监听。
 // 每条路由都同时注册 /v1/* 与裸路径: 部署里的 pathfix 只改写其中一部分, 直挂本进程的
@@ -450,6 +450,14 @@ func buildClient(rc modelconfig.ResolvedConfig) *api.Client {
 	}
 
 	c.Tag = "anthropic-gateway"
+	if rc.FirstTokenTimeoutSec != 0 {
+		// 显式 firstTokenTimeoutSec 覆盖默认 (本地 Ollama 的 300s 在无模型级配置时保留)。
+		c.FirstTokenTimeout = time.Duration(rc.FirstTokenTimeoutSec) * time.Second
+	}
+	if rc.RetryBudgetSec != 0 {
+		c.RetryBudget = time.Duration(rc.RetryBudgetSec) * time.Second
+	}
+	c.AutoFallbackEnabled = rc.AutoFallbackEnabled
 	return c
 }
 
@@ -783,7 +791,10 @@ func requestWantsStream(body []byte) bool {
 // firstByteBudget 本次请求的首字节预算。模型级 firstTokenTimeoutSec 优先, 否则用
 // 旗标默认值; 非正值表示关闭 (返回 0)。
 func firstByteBudget(rc modelconfig.ResolvedConfig) time.Duration {
-	if rc.FirstTokenTimeoutSec > 0 {
+	if rc.FirstTokenTimeoutSec < 0 {
+		return 0
+	}
+	if rc.FirstTokenTimeoutSec != 0 {
 		return time.Duration(rc.FirstTokenTimeoutSec) * time.Second
 	}
 	if *firstByteTimeout <= 0 {

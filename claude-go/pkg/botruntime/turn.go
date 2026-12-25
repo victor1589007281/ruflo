@@ -307,7 +307,7 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 			_ = r.upsertRoleMeta(ctx, metaToSave)
 		}
 	} else if r.botWorkerExec != nil && subjectKind == botcontract.KindBot {
-		// 同事 bot 改走 webapp Remote Control 会话（claude-cli，无 MaxTurns 限制）。
+		// 同事 bot 改走 webapp Remote Control 会话（claude-cli，轮数上限按 req.MaxTurns / 默认预算执行）。
 		cand := strings.TrimSpace(req.SessionID)
 		if cand == "" && existingSub != nil {
 			cand = existingSub.SessionID

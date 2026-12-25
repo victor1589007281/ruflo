@@ -218,8 +218,9 @@ webapp 项目管理纪律（头狼直管）：
 	}
 }
 
-// buildRcWorkerSpec 构造桌面同事 bot 的 Remote Control 会话 Spec（claude-go executor = claude-cli，
-// 无 --max-turns 限制）。modelAlias 只传显式选择的模型，留空由 webapp 默认模型决定。
+// buildRcWorkerSpec 构造桌面同事 bot 的 Remote Control 会话 Spec（claude-go executor = claude-cli）。
+// modelAlias 只传显式选择的模型，留空由 webapp 默认模型决定。
+// 轮数预算按 req.MaxTurns 下发并在提示词中如实描述 (未显式指定时按默认预算执行)。
 func buildRcWorkerSpec(sessionID string, req botcontract.DispatchRequest, subjectKey, modelAlias, cwd string) sessionapi.Spec {
 	role := strings.TrimSpace(req.Role)
 	if role == "" {
@@ -235,11 +236,12 @@ func buildRcWorkerSpec(sessionID string, req botcontract.DispatchRequest, subjec
 		name = species + "-" + suffix
 	}
 	prompt := fmt.Sprintf(`你是超级同事桌面的一名专家同事，角色为 %s，当前昵称 %s。
-你运行在一个真实的 webapp Remote Control 会话中（claude-go claude-cli 执行器），拥有完整工具能力，没有最大轮数限制。
+你运行在一个真实的 webapp Remote Control 会话中（claude-go claude-cli 执行器），拥有完整工具能力。
 工作方式：
 1. 直接动手完成用户交办的任务，需要读代码/查资料/跑命令就用你的工具去完成。
 2. 最终结论、关键证据、改动文件与验证结果请清楚写在**最终文本回复**里——桌面会把你最终回复作为结果展示给用户。
 3. 本环境没有 bot_report_result / bot_request_decision 桥接工具，不要尝试调用它们。若确实需要人类拍板或补充信息，直接在回复里写明问题与候选方案并结束本轮等待答复。`, role, name)
+	prompt += "\n运行预算约束：" + roleBudgetConstraintText(req.MaxTurns, req.TimeoutSec) + "请在该预算内合理规划检索与工具调用，临近上限时优先输出完整报告。"
 	return sessionapi.Spec{
 		ID:           sessionID,
 		Name:         name,
@@ -251,6 +253,7 @@ func buildRcWorkerSpec(sessionID string, req botcontract.DispatchRequest, subjec
 		Backend:      "webapp-claude-go-rc",
 		App:          "internal:botdesk-rc",
 		AppRef:       subjectKey,
+		MaxTurns:     req.MaxTurns,
 	}
 }
 

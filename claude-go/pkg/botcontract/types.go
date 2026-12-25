@@ -376,7 +376,7 @@ type DispatchRequest struct {
 	// 角色执行配置扩展（camelCase 为主 JSON tag，UnmarshalJSON 同时接受 snake_case）。
 	ExecutorType  string         `json:"executorType,omitempty"`  // claude_native | webapp_claude | oneshot_agent
 	AgentName     string         `json:"agentName,omitempty"`     // 自定义 agent / 人设名
-	MaxTurns      int            `json:"maxTurns,omitempty"`      // 单轮最大模型轮数，<=0 不限
+	MaxTurns      int            `json:"maxTurns,omitempty"`      // 单轮最大模型轮数，<=0 未单独指定（按执行器默认预算，默认上限 40 轮）
 	MaxTokens     int            `json:"maxTokens,omitempty"`     // 单轮 run 级累计 token 预算，<=0 不限
 	TimeoutSec    int            `json:"timeoutSec,omitempty"`    // 单次执行超时秒数
 	SessionPolicy string         `json:"sessionPolicy,omitempty"` // reuse_role_session | fresh_session
