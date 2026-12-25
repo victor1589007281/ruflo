@@ -26,6 +26,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -61,9 +62,9 @@ type SymbolDoc struct {
 	Kind string `json:"kind"` // func/method/type/class/struct
 	File string `json:"file"` // 仓库相对路径
 	Line int    `json:"line"`
-	Sig  string `json:"sig,omitempty"`  // 定义行原文（截断）
-	Doc  string `json:"doc,omitempty"`  // 定义行上方连续注释块（截断）
-	Hash string `json:"hash"`           // name+kind+sig+doc 的内容指纹
+	Sig  string `json:"sig,omitempty"` // 定义行原文（截断）
+	Doc  string `json:"doc,omitempty"` // 定义行上方连续注释块（截断）
+	Hash string `json:"hash"`          // name+kind+sig+doc 的内容指纹
 }
 
 // embedText 拼出送嵌入的文本：符号名（驼峰/下划线拆开）+ 种类 + 文档 + 签名。
@@ -119,6 +120,7 @@ var langDefPatterns = map[string][]defPattern{
 		{regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\s+([A-Za-z_]\w*)`), "type"},
 	},
 }
+
 // .tsx/.jsx/.mjs/.cjs 复用 .ts 模式。
 var tsLikeExts = map[string]bool{".tsx": true, ".jsx": true, ".mjs": true, ".cjs": true}
 
@@ -333,18 +335,67 @@ func cosineVec(a, b []float32) float64 {
 	return dot / (math.Sqrt(na) * math.Sqrt(nb))
 }
 
-// pickProvider 优先 Ollama（探测一次 /api/tags），失败退化 ngram。
-func pickProvider() EmbeddingProvider {
+// normalizeOllamaModel 统一补齐 :latest，使 "nomic-embed-text" 与 "nomic-embed-text:latest" 等价。
+// 带 registry 端口（如 localhost:5000/foo）的模型只看最后一段路径里有没有 tag。
+func normalizeOllamaModel(name string) string {
+	name = strings.TrimSpace(name)
+	lastSlash := strings.LastIndex(name, "/")
+	base := name[lastSlash+1:]
+	if strings.Contains(base, ":") || strings.Contains(base, "@") {
+		return name
+	}
+	return name + ":latest"
+}
+
+// selectProvider 探测 Ollama /api/tags 并核对嵌入模型是否已安装，绝不执行 ollama pull。
+//
+// 返回 (provider, note, err)：
+//   - 模型已安装（bare 或 :latest 匹配） -> ollamaProvider。
+//   - Ollama 不可达 / 非 200 / tags 解析失败 -> ngramProvider + 说明 note，err=nil。
+//   - 显式设置 CODEINTEL_EMBED_MODEL 但模型未安装 -> err（明确提示 ollama pull 或更换环境变量）。
+//   - 未显式设置模型但默认模型未安装 -> ngramProvider + 说明 note，err=nil（不调用 /api/embed，不 404）。
+func selectProvider(hc *http.Client) (EmbeddingProvider, string, error) {
 	p := newOllamaProvider()
-	hc := &http.Client{Timeout: 3 * time.Second}
+	if hc == nil {
+		hc = &http.Client{Timeout: 3 * time.Second}
+	}
 	resp, err := hc.Get(p.base + "/api/tags")
-	if err == nil {
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			return p
+	if err != nil {
+		return ngramProvider{}, fmt.Sprintf("Ollama 不可达 (%v)，已使用本地 ngram3 兜底（未拉取模型）", err), nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return ngramProvider{}, fmt.Sprintf("Ollama /api/tags 返回状态 %d，已使用本地 ngram3 兜底（未拉取模型）", resp.StatusCode), nil
+	}
+	var tags struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&tags); err != nil {
+		return ngramProvider{}, fmt.Sprintf("Ollama /api/tags 响应解析失败 (%v)，已使用本地 ngram3 兜底", err), nil
+	}
+	want := normalizeOllamaModel(p.model)
+	for _, m := range tags.Models {
+		if normalizeOllamaModel(m.Name) == want {
+			return p, "", nil
 		}
 	}
-	return ngramProvider{}
+	explicit := strings.TrimSpace(os.Getenv("CODEINTEL_EMBED_MODEL")) != ""
+	if explicit {
+		return nil, "", fmt.Errorf("Ollama 模型 %s 未安装，请先执行 ollama pull %s 或更换/清空 CODEINTEL_EMBED_MODEL；未触发任何自动拉取", p.model, p.model)
+	}
+	return ngramProvider{}, fmt.Sprintf("Ollama 可用但未安装默认嵌入模型 %s，已回退本地 ngram3 词面向量（未触发自动 ollama pull，未调用 /api/embed）", p.model), nil
+}
+
+// pickProvider 兼容旧的无错误返回签名；显式模型缺失等错误由 selectProvider 在入口透传。
+func pickProvider() EmbeddingProvider {
+	p, _, err := selectProvider(nil)
+	if err != nil || p == nil {
+		return ngramProvider{}
+	}
+	return p
 }
 
 // ============================================================================
@@ -361,23 +412,106 @@ type semanticIndex struct {
 	ReusedVec int         `json:"reused_vectors"` // 构建时复用的旧向量数（观测增量效果）
 }
 
-func semanticIndexPath(repoPath string) string {
-	return filepath.Join(repoPath, vectorCacheDir, semanticIndexFileName)
+// semanticCacheDir 返回语义索引缓存目录；CODEINTEL_SEMANTIC_CACHE_DIR 非空时优先使用外部目录，
+// 避免在目标仓库工作区落盘。默认仍为 <repo>/.claude-code-intel。
+func semanticCacheDir(repoPath string) string {
+	if dir := strings.TrimSpace(os.Getenv("CODEINTEL_SEMANTIC_CACHE_DIR")); dir != "" {
+		return dir
+	}
+	return filepath.Join(repoPath, vectorCacheDir)
 }
 
-func loadSemanticIndex(repoPath string) *semanticIndex {
+func semanticIndexPath(repoPath string) string {
+	return filepath.Join(semanticCacheDir(repoPath), semanticIndexFileName)
+}
+
+// loadSemanticIndex 读取本地语义索引缓存。
+// 文件不存在返回 (nil, nil)；读取出错、JSON 损坏或符号数与向量数不一致时返回非 nil 错误，
+// 由上层决定告警并重建，不再与"首次无缓存"静默混淆。
+func loadSemanticIndex(repoPath string) (*semanticIndex, error) {
 	raw, err := os.ReadFile(semanticIndexPath(repoPath))
 	if err != nil {
-		return nil
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("读取语义索引缓存失败: %w", err)
 	}
 	var idx semanticIndex
-	if json.Unmarshal(raw, &idx) != nil || len(idx.Symbols) != len(idx.Vectors) {
-		return nil
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return nil, fmt.Errorf("语义索引缓存 JSON 损坏: %w", err)
 	}
-	return &idx
+	if len(idx.Symbols) != len(idx.Vectors) {
+		return nil, fmt.Errorf("语义索引缓存长度不一致（symbols=%d, vectors=%d）", len(idx.Symbols), len(idx.Vectors))
+	}
+	return &idx, nil
+}
+
+// writeJSONAtomicFile 先写同目录临时文件再 Rename，任何一步失败都如实返回错误并清理临时文件，
+// 避免半写 JSON 或吞掉 MkdirAll/Write 权限错误。
+func writeJSONAtomicFile(path string, raw []byte) error {
+	dir := filepath.Dir(path)
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("创建缓存目录失败 (%s): %w", dir, err)
+		}
+	} else {
+		dir = "."
+	}
+	f, err := os.CreateTemp(dir, ".codeintel-cache-*.tmp")
+	if err != nil {
+		return fmt.Errorf("创建缓存临时文件失败: %w", err)
+	}
+	tmpName := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmpName)
+	}
+	if _, err := f.Write(raw); err != nil {
+		cleanup()
+		return fmt.Errorf("写缓存临时文件失败: %w", err)
+	}
+	if err := f.Chmod(0o644); err != nil {
+		cleanup()
+		return fmt.Errorf("设置缓存文件权限失败: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("关闭缓存临时文件失败: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("原子替换缓存文件失败 (%s -> %s): %w", tmpName, path, err)
+	}
+	return nil
+}
+
+// semanticIndexContentEqual 比较真正决定索引内容的部分（忽略 BuiltAt / ReusedVec 等易变字段）。
+func semanticIndexContentEqual(a, b *semanticIndex) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Provider != b.Provider || len(a.Symbols) != len(b.Symbols) || len(a.Vectors) != len(b.Vectors) {
+		return false
+	}
+	for i := range a.Symbols {
+		if a.Symbols[i] != b.Symbols[i] {
+			return false
+		}
+		av, bv := a.Vectors[i], b.Vectors[i]
+		if len(av) != len(bv) {
+			return false
+		}
+		for j := range av {
+			if av[j] != bv[j] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // buildSemanticIndex 重扫语料，按 hash 复用旧向量，只嵌新增/变化的符号。
+// 只有当 Provider/Symbols/Vectors 内容真正变化时才原子写盘；只读查询且内容未变绝不写文件。
 func buildSemanticIndex(repoPath string, old *semanticIndex, provider EmbeddingProvider) (*semanticIndex, error) {
 	docs, err := extractSymbolDocs(repoPath)
 	if err != nil {
@@ -418,11 +552,17 @@ func buildSemanticIndex(repoPath string, old *semanticIndex, provider EmbeddingP
 		}
 	}
 	idx.DocCount = len(docs)
-	if dir := filepath.Dir(semanticIndexPath(repoPath)); dir != "" {
-		_ = os.MkdirAll(dir, 0o755)
+	if semanticIndexContentEqual(old, idx) {
+		idx.BuiltAt = old.BuiltAt
+		idx.ReusedVec = old.ReusedVec
+		return idx, nil // 内容未变：只读返回，不写盘
 	}
-	if raw, err := json.Marshal(idx); err == nil {
-		_ = os.WriteFile(semanticIndexPath(repoPath), raw, 0o644)
+	raw, err := json.Marshal(idx)
+	if err != nil {
+		return nil, fmt.Errorf("编码语义索引失败: %w", err)
+	}
+	if err := writeJSONAtomicFile(semanticIndexPath(repoPath), raw); err != nil {
+		return nil, err
 	}
 	return idx, nil
 }
@@ -473,12 +613,26 @@ func (e *Engine) SemanticSearch(query string, topN int) (*QueryResult, error) {
 	if topN > semanticMaxTopN {
 		topN = semanticMaxTopN
 	}
+	// 仅当 CODEINTEL_VECTOR_STORE=agentdb 时走远端向量库；默认仍走本地缓存路径。
+	if useAgentDBVectorStore() {
+		return e.semanticSearchAgentDB(query, topN)
+	}
 	lock := semanticLock(e.repoPath)
 	lock.Lock()
 	defer lock.Unlock()
 
-	provider := pickProvider()
-	idx, err := buildSemanticIndex(e.repoPath, loadSemanticIndex(e.repoPath), provider)
+	provider, providerNote, perr := selectProvider(&http.Client{Timeout: 3 * time.Second})
+	if perr != nil {
+		return nil, perr
+	}
+	old, lerr := loadSemanticIndex(e.repoPath)
+	cacheWarn := ""
+	if lerr != nil {
+		cacheWarn = fmt.Sprintf("本地语义索引缓存损坏或不可读，已忽略并重建: %v", lerr)
+		_, _ = fmt.Fprintf(os.Stderr, "[codeintel] %s\n", cacheWarn)
+		old = nil
+	}
+	idx, err := buildSemanticIndex(e.repoPath, old, provider)
 	if err != nil {
 		return nil, err
 	}
@@ -507,10 +661,17 @@ func (e *Engine) SemanticSearch(query string, topN int) (*QueryResult, error) {
 		hits = append(hits, SemanticHit{Name: d.Name, Kind: d.Kind, File: d.File, Line: d.Line,
 			Score: math.Round(sc.s*1000) / 1000, Doc: d.Doc})
 	}
-	qr := &QueryResult{QueryType: "semantic", Results: map[string]interface{}{
+	resMap := map[string]interface{}{
 		"hits": hits, "corpus": len(idx.Symbols), "provider": idx.Provider,
 		"reused_vectors": idx.ReusedVec,
 		"note":           "候选非证据：命中需回 navigate/find_refs/源码行为行核实",
-	}, LatencyMs: time.Since(start).Milliseconds()}
+	}
+	if providerNote != "" {
+		resMap["provider_note"] = providerNote
+	}
+	if cacheWarn != "" {
+		resMap["cache_warning"] = cacheWarn
+	}
+	qr := &QueryResult{QueryType: "semantic", Results: resMap, LatencyMs: time.Since(start).Milliseconds()}
 	return qr, nil
 }
