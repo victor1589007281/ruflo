@@ -64,6 +64,14 @@ func (r *Runtime) reconcileOrphansOnce(ctx context.Context) int {
 	}
 	now := time.Now()
 
+	// 顺带清理超过 1 小时的历史取消意图记录，避免 runCancelIntents 长期累积。
+	r.runCancelIntents.Range(func(k, v any) bool {
+		if intent, ok := v.(runCancelIntent); ok && now.Sub(intent.at) > time.Hour {
+			r.runCancelIntents.CompareAndDelete(k, v)
+		}
+		return true
+	})
+
 	// 收集可能持有 running run 的用户。
 	userSet := map[string]bool{}
 	for _, uid := range r.knownUserIDs() {
@@ -107,6 +115,14 @@ func (r *Runtime) reconcileOrphansOnce(ctx context.Context) int {
 			// 会话仍忙（本地有活跃 turn 或 executor 仍有占位）则不是孤儿。
 			if r.isSessionBusy(run.SessionID) {
 				continue
+			}
+			// G19：RC 会话的孤儿候选（已过 lease_until 且本地不 busy）还需确认远端不忙；
+			// 远端忙或探测不确定（超时/错误/未配置 token）时 fail-safe 跳过回收。本地非 RC 会话行为不变。
+			if r.isRCSession(run.SessionID) {
+				busy, ok := r.probeRemoteBusy(ctx, run.SessionID)
+				if !ok || busy {
+					continue
+				}
 			}
 			cur, err := r.st.GetRun(ctx, uid, run.ID)
 			if err != nil || cur == nil || cur.State != botcontract.RunStateRunning {

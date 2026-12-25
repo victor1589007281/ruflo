@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/botcontract"
+	"github.com/anthropic/claude-go/pkg/budget"
+	"github.com/anthropic/claude-go/pkg/termreason"
 )
 
 // ScheduledTaskInput 是调度适配层（pkg/schedule Executor 或 botapi 定时入口）传入的一次定时执行参数。
@@ -26,22 +28,23 @@ import (
 //	RunKey      <- run.RunKey
 //	UserID      <- 可选；留空时自动从已知桌面用户解析（knownUsers -> subjects 表 -> "default"）。
 type ScheduledTaskInput struct {
-	UserID        string `json:"userId"`
-	TargetKind    string `json:"targetKind"`
-	SubjectKey    string `json:"subjectKey"`
-	RoleName      string `json:"roleName"`
-	Prompt        string `json:"prompt"`
-	ExecutorType  string `json:"executorType"`
-	AgentName     string `json:"agentName"`
-	ModelAlias    string `json:"modelAlias"`
-	MaxTurns      int    `json:"maxTurns"`
-	MaxTokens     int    `json:"maxTokens"`
-	TimeoutSec    int    `json:"timeoutSec"`
-	SessionPolicy string `json:"sessionPolicy"`
-	ReportMode    string `json:"reportMode"`
-	ExternalID    string `json:"externalId"`
-	RunKey        string `json:"runKey"`
-	OneShot       bool   `json:"oneShot"`
+	UserID        string           `json:"userId"`
+	TargetKind    string           `json:"targetKind"`
+	SubjectKey    string           `json:"subjectKey"`
+	RoleName      string           `json:"roleName"`
+	Prompt        string           `json:"prompt"`
+	ExecutorType  string           `json:"executorType"`
+	AgentName     string           `json:"agentName"`
+	ModelAlias    string           `json:"modelAlias"`
+	MaxTurns      int              `json:"maxTurns"`
+	MaxTokens     int              `json:"maxTokens"`
+	TimeoutSec    int              `json:"timeoutSec"`
+	SessionPolicy string           `json:"sessionPolicy"`
+	ReportMode    string           `json:"reportMode"`
+	ExternalID    string           `json:"externalId"`
+	RunKey        string           `json:"runKey"`
+	OneShot       bool             `json:"oneShot"`
+	Budget        *budget.Contract `json:"budget,omitempty"`
 }
 
 // ScheduledTaskOutcome 字段名/类型/JSON tag 与 C2 schedule.RunOutcome 完全一致，适配层可直接逐字段拷贝。
@@ -162,6 +165,44 @@ func (r *Runtime) ExecuteScheduledTask(ctx context.Context, in ScheduledTaskInpu
 	if timeoutSec <= 0 {
 		timeoutSec = 1800
 	}
+	if in.MaxTurns < 0 {
+		return ScheduledTaskOutcome{Accepted: false}, fmt.Errorf("%w: maxTurns 必须 >= 0（got %d）", botcontract.ErrInvalidInput, in.MaxTurns)
+	}
+	if in.MaxTokens < 0 {
+		return ScheduledTaskOutcome{Accepted: false}, fmt.Errorf("%w: maxTokens 必须 >= 0（got %d）", botcontract.ErrInvalidInput, in.MaxTokens)
+	}
+	if in.TimeoutSec < 0 {
+		return ScheduledTaskOutcome{Accepted: false}, fmt.Errorf("%w: timeoutSec 必须 >= 0（got %d）", botcontract.ErrInvalidInput, in.TimeoutSec)
+	}
+	var taskBudget *budget.Contract
+	if in.Budget != nil {
+		nb, err := validateExplicitBudgetInput(in.Budget, budget.SourceSchedulePolicy)
+		if err != nil {
+			return ScheduledTaskOutcome{Accepted: false}, fmt.Errorf("%w: invalid budget: %v", botcontract.ErrInvalidInput, err)
+		}
+		taskBudget = nb
+	} else {
+		// cmd 适配层目前只传平铺字段：由平铺策略推导 Budget 契约（0 -> inherit，Source=schedule_policy）。
+		b, err := looseFlatBudget(in.MaxTurns, timeoutSec, in.MaxTokens, false, budget.SourceSchedulePolicy)
+		if err != nil {
+			return ScheduledTaskOutcome{Accepted: false}, fmt.Errorf("%w: %v", botcontract.ErrInvalidInput, err)
+		}
+		taskBudget = b
+	}
+	if taskBudget.MaxTurns.Mode == budget.ModeBounded {
+		in.MaxTurns = taskBudget.LegacyMaxTurns()
+	} else if taskBudget.MaxTurns.Mode == budget.ModeUnlimited {
+		in.MaxTurns = 0
+	}
+	if taskBudget.MaxTokens.Mode == budget.ModeBounded {
+		in.MaxTokens = taskBudget.LegacyMaxTokens()
+	} else if taskBudget.MaxTokens.Mode == budget.ModeUnlimited {
+		in.MaxTokens = 0
+	}
+	if ws := taskBudget.LegacyTimeoutSec(); ws > 0 {
+		timeoutSec = ws
+	}
+	in.Budget = taskBudget.FreezeEffective()
 	userID := r.resolveScheduleUserID(ctx, in.UserID, in.SubjectKey)
 	r.noteUser(userID)
 
@@ -232,9 +273,37 @@ func (r *Runtime) execScheduledBotDispatch(ctx context.Context, userID string, i
 
 	subjectKind, sessionID, reqName, reqRole := scheduledDispatchSubjectMeta(r, ctx, userID, subjectKey, in, execType)
 
-	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(timeoutSec)*time.Second)
-	defer cancel()
+	wallUnlimited := in.Budget != nil && in.Budget.WallTimeoutSec.Mode == budget.ModeUnlimited
+	budgetSrc := budget.SourceSchedulePolicy
+	if in.Budget != nil && in.Budget.Source != "" {
+		budgetSrc = in.Budget.Source
+	}
 
+	// 脱离外部 ctx 取消（保持既有语义），超时通过 WithTimeoutCause 携带 budget.TimeoutCause，
+	// 使 pollRunUntilTerminal / requestCancelRun 能精确区分 turn_timeout 与 user_cancel / shutdown_drain。
+	baseCtx, cancelCause := context.WithCancelCause(context.WithoutCancel(ctx))
+	var runCtx context.Context
+	var timeoutCancel context.CancelFunc
+	if timeoutSec > 0 && !wallUnlimited {
+		runCtx, timeoutCancel = context.WithTimeoutCause(baseCtx, time.Duration(timeoutSec)*time.Second, &budget.TimeoutCause{
+			Kind:     budget.TimeoutKindTurn,
+			LimitSec: float64(timeoutSec),
+			Source:   budgetSrc,
+		})
+	} else {
+		runCtx = baseCtx
+	}
+	defer func() {
+		if timeoutCancel != nil {
+			timeoutCancel()
+		}
+		cancelCause(context.Canceled)
+	}()
+
+	dispatchTimeoutSec := timeoutSec
+	if wallUnlimited {
+		dispatchTimeoutSec = 0
+	}
 	dispatchReq := botcontract.DispatchRequest{
 		SubjectKey:    subjectKey,
 		SubjectKind:   subjectKind,
@@ -247,7 +316,8 @@ func (r *Runtime) execScheduledBotDispatch(ctx context.Context, userID string, i
 		AgentName:     in.AgentName,
 		MaxTurns:      in.MaxTurns,
 		MaxTokens:     in.MaxTokens,
-		TimeoutSec:    timeoutSec,
+		TimeoutSec:    dispatchTimeoutSec,
+		Budget:        cloneBudgetContract(in.Budget),
 		SessionPolicy: in.SessionPolicy,
 		PermMode:      permMode,
 		OneShot:       botcontract.OneShotConfig{Enabled: in.OneShot},
@@ -291,7 +361,11 @@ func (r *Runtime) execScheduledBotDispatch(ctx context.Context, userID string, i
 	switch {
 	case timedOut:
 		out.Verdict = "fail"
-		out.ErrorText = formatTimeoutErr(timeoutSec)
+		if cur != nil && cur.CancelReason != "" && cur.CancelReason != string(termreason.TurnTimeout) && strings.TrimSpace(cur.Error) != "" {
+			out.ErrorText = cur.Error
+		} else {
+			out.ErrorText = formatTimeoutErr(timeoutSec)
+		}
 		// 若 C2 execCtx 同时到期，C2 会格式化 timeout after Ns；此处 ErrorText 保持一致含义。
 		return out, nil
 	case cur.State == botcontract.RunStateCompleted:
@@ -319,6 +393,7 @@ func (r *Runtime) execScheduledBotDispatch(ctx context.Context, userID string, i
 
 // pollRunUntilTerminal 用独立背景 ctx 轮询 run（不使用可能已取消的 HTTP/turn ctx 读库）。
 func (r *Runtime) pollRunUntilTerminal(waitCtx context.Context, userID, runID string, timeoutSec int) (*botcontract.Run, bool) {
+	r.noteUser(userID)
 	ticker := time.NewTicker(300 * time.Millisecond)
 	defer ticker.Stop()
 	readRun := func() *botcontract.Run {
@@ -336,19 +411,36 @@ func (r *Runtime) pollRunUntilTerminal(waitCtx context.Context, userID, runID st
 			return cur, false
 		}
 		if waitCtx.Err() != nil {
-			// 超时/取消：把仍在排队的 run 如实标 failed（用脱离取消的 ctx）。
-			msg := formatTimeoutErr(timeoutSec)
-			if errors.Is(waitCtx.Err(), context.Canceled) {
-				msg = "定时执行上下文已取消"
+			// 超时/取消：统一走 requestCancelRun 终止本地 turn 并通知远端取消、宽限等待终态回写，
+			// 绝不裸 SQL 把 run CAS 成 failed（避免覆盖即将写入的 completed/cancelled 与 ResultCard）。
+			reason, source, msg := cancelEndInfo(waitCtx, timeoutSec, "schedule")
+			if reason == "" {
+				reason = string(termreason.TurnTimeout)
+				source = "schedule"
+				msg = formatTimeoutErr(timeoutSec)
 			}
-			fctx, fcancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, _ = r.st.UpdateRunState(fctx, userID, runID, botcontract.RunStateQueued, botcontract.RunStateFailed, "", msg)
-			_, _ = r.st.UpdateRunState(fctx, userID, runID, botcontract.RunStateRunning, botcontract.RunStateFailed, "", msg)
-			fcancel()
-			if cur == nil {
-				cur = readRun()
+			_ = r.requestCancelRun(runID, reason, source)
+
+			fresh := readRun()
+			if fresh == nil {
+				return &botcontract.Run{
+					ID: runID, UserID: userID, State: botcontract.RunStateRunning,
+					Error: msg, CancelReason: reason, CancelSource: source,
+				}, true
 			}
-			return cur, true
+			if !isTerminalOrPauseState(fresh.State) {
+				// 宽限后仍未终态：交还 owner/孤儿对账器兜底，DB 里保持原状态（不虚报 failed），
+				// 仅在返回给调用方的快照副本上附带原因说明。
+				tmp := *fresh
+				if tmp.Error == "" {
+					tmp.Error = msg
+				}
+				if tmp.CancelReason == "" {
+					tmp.CancelReason, tmp.CancelSource = reason, source
+				}
+				return &tmp, true
+			}
+			return fresh, true
 		}
 		select {
 		case <-waitCtx.Done():
@@ -375,8 +467,29 @@ func (r *Runtime) execScheduledSuperBot(ctx context.Context, userID string, in S
 	}
 	startedAt := time.Now()
 
-	turnCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(timeoutSec)*time.Second)
-	defer cancel()
+	turnWallUnlimited := in.Budget != nil && in.Budget.WallTimeoutSec.Mode == budget.ModeUnlimited
+	turnBudgetSrc := budget.SourceSchedulePolicy
+	if in.Budget != nil && in.Budget.Source != "" {
+		turnBudgetSrc = in.Budget.Source
+	}
+	sbBase, sbCancelCause := context.WithCancelCause(context.WithoutCancel(ctx))
+	var turnCtx context.Context
+	var sbTimeoutCancel context.CancelFunc
+	if timeoutSec > 0 && !turnWallUnlimited {
+		turnCtx, sbTimeoutCancel = context.WithTimeoutCause(sbBase, time.Duration(timeoutSec)*time.Second, &budget.TimeoutCause{
+			Kind:     budget.TimeoutKindTurn,
+			LimitSec: float64(timeoutSec),
+			Source:   turnBudgetSrc,
+		})
+	} else {
+		turnCtx = sbBase
+	}
+	defer func() {
+		if sbTimeoutCancel != nil {
+			sbTimeoutCancel()
+		}
+		sbCancelCause(context.Canceled)
+	}()
 	reply, _, _, runErr := r.RunSuperBotTurn(turnCtx, userID, promptText, nil)
 
 	// RunSuperBotTurn 内部已用脱离取消的 5s dbCtx 落完 run 终态与 tokens；这里再用独立背景 ctx 找该 run 拿 runId/tokens。

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/botcontract"
+	"github.com/anthropic/claude-go/pkg/budget"
 )
 
 // bot_role_meta 存放角色执行配置与迁移元数据（不改动 pkg/botstore 的 schema.sql）。
@@ -36,6 +37,8 @@ CREATE TABLE IF NOT EXISTS bot_role_meta (
     archived INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT '',
     cwd TEXT NOT NULL DEFAULT '',
+    budget_json TEXT NOT NULL DEFAULT '',
+    max_turns_unlimited INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, subject_key)
 );
 CREATE INDEX IF NOT EXISTS idx_bot_role_meta_session ON bot_role_meta(session_id);
@@ -62,6 +65,8 @@ type roleMetaRow struct {
 	Archived          bool
 	UpdatedAt         string
 	Cwd               string
+	Budget            *budget.Contract
+	MaxTurnsUnlimited bool
 }
 
 func (r *Runtime) sideDBConn(ctx context.Context) (*sql.DB, error) {
@@ -87,11 +92,17 @@ func (r *Runtime) sideDBConn(ctx context.Context) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	// 旧库平滑升级：为已存在的 bot_role_meta 补 cwd 列（重复列报错忽略）。
-	if _, err := db.ExecContext(cctx, `ALTER TABLE bot_role_meta ADD COLUMN cwd TEXT NOT NULL DEFAULT ''`); err != nil {
-		if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-			_ = db.Close()
-			return nil, err
+	// 旧库平滑升级：为已存在的 bot_role_meta 补 cwd / budget_json / max_turns_unlimited 列（重复列报错忽略）。
+	for _, alter := range []string{
+		`ALTER TABLE bot_role_meta ADD COLUMN cwd TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE bot_role_meta ADD COLUMN budget_json TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE bot_role_meta ADD COLUMN max_turns_unlimited INTEGER NOT NULL DEFAULT 0`,
+	} {
+		if _, err := db.ExecContext(cctx, alter); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				_ = db.Close()
+				return nil, err
+			}
 		}
 	}
 	r.sideDB = db
@@ -122,13 +133,25 @@ func (m *roleMetaRow) legacySubjectKeysJSON() string {
 	return string(b)
 }
 
+func (m *roleMetaRow) budgetJSON() string {
+	if m.Budget == nil {
+		return ""
+	}
+	b, err := json.Marshal(m.Budget)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
 func scanRoleMetaRow(sc interface{ Scan(...any) error }) (roleMetaRow, error) {
 	var m roleMetaRow
-	var toolsJ, lsessJ, lsubjJ string
-	var isSched, arch int
+	var toolsJ, lsessJ, lsubjJ, budgetJ string
+	var isSched, arch, mtu int
 	err := sc.Scan(&m.UserID, &m.SubjectKey, &m.ExecutorType, &m.AgentName, &m.ModelAlias,
 		&m.MaxTurns, &m.MaxTokens, &m.TimeoutSec, &m.SessionPolicy, &m.PermMode, &m.ToolProfile,
-		&toolsJ, &m.SessionID, &lsessJ, &lsubjJ, &m.MergedInto, &isSched, &arch, &m.UpdatedAt, &m.Cwd)
+		&toolsJ, &m.SessionID, &lsessJ, &lsubjJ, &m.MergedInto, &isSched, &arch, &m.UpdatedAt, &m.Cwd,
+		&budgetJ, &mtu)
 	if err != nil {
 		return m, err
 	}
@@ -137,12 +160,19 @@ func scanRoleMetaRow(sc interface{ Scan(...any) error }) (roleMetaRow, error) {
 	}
 	_ = json.Unmarshal([]byte(lsessJ), &m.LegacySessionIDs)
 	_ = json.Unmarshal([]byte(lsubjJ), &m.LegacySubjectKeys)
+	if strings.TrimSpace(budgetJ) != "" {
+		var bc budget.Contract
+		if err := json.Unmarshal([]byte(budgetJ), &bc); err == nil {
+			m.Budget = &bc
+		}
+	}
+	m.MaxTurnsUnlimited = mtu != 0
 	m.IsScheduleDerived = isSched != 0
 	m.Archived = arch != 0
 	return m, nil
 }
 
-const roleMetaCols = `user_id, subject_key, executor_type, agent_name, model_alias, max_turns, max_tokens, timeout_sec, session_policy, perm_mode, tool_profile, allowed_tools_json, session_id, legacy_session_ids_json, legacy_subject_keys_json, merged_into, is_schedule_derived, archived, updated_at, cwd`
+const roleMetaCols = `user_id, subject_key, executor_type, agent_name, model_alias, max_turns, max_tokens, timeout_sec, session_policy, perm_mode, tool_profile, allowed_tools_json, session_id, legacy_session_ids_json, legacy_subject_keys_json, merged_into, is_schedule_derived, archived, updated_at, cwd, budget_json, max_turns_unlimited`
 
 func (r *Runtime) loadRoleMeta(ctx context.Context, userID, subjectKey string) (*roleMetaRow, error) {
 	db, err := r.sideDBConn(ctx)
@@ -189,7 +219,7 @@ func (r *Runtime) upsertRoleMeta(ctx context.Context, m roleMetaRow) error {
 	if m.UpdatedAt == "" {
 		m.UpdatedAt = nowStr()
 	}
-	_, err = db.ExecContext(ctx, `INSERT INTO bot_role_meta (`+roleMetaCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err = db.ExecContext(ctx, `INSERT INTO bot_role_meta (`+roleMetaCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(user_id, subject_key) DO UPDATE SET
   executor_type=excluded.executor_type,
   agent_name=excluded.agent_name,
@@ -208,11 +238,14 @@ ON CONFLICT(user_id, subject_key) DO UPDATE SET
   is_schedule_derived=excluded.is_schedule_derived,
   archived=excluded.archived,
   updated_at=excluded.updated_at,
-  cwd=excluded.cwd`,
+  cwd=excluded.cwd,
+  budget_json=excluded.budget_json,
+  max_turns_unlimited=excluded.max_turns_unlimited`,
 		m.UserID, m.SubjectKey, m.ExecutorType, m.AgentName, m.ModelAlias,
 		m.MaxTurns, m.MaxTokens, m.TimeoutSec, m.SessionPolicy, m.PermMode, m.ToolProfile,
 		m.allowedToolsJSON(), m.SessionID, m.legacySessionIDsJSON(), m.legacySubjectKeysJSON(),
-		m.MergedInto, boolToInt(m.IsScheduleDerived), boolToInt(m.Archived), m.UpdatedAt, m.Cwd)
+		m.MergedInto, boolToInt(m.IsScheduleDerived), boolToInt(m.Archived), m.UpdatedAt, m.Cwd,
+		m.budgetJSON(), boolToInt(m.MaxTurnsUnlimited))
 	return err
 }
 

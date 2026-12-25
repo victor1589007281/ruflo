@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/anthropic/claude-go/pkg/botcontract"
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
 )
 
@@ -161,32 +162,93 @@ func (r *Runtime) UpdateRoleConfig(ctx context.Context, userID, subjectKey strin
 	}
 	m.UserID = uid
 	m.SubjectKey = subjectKey
+	// 先完成全部入参校验，任何校验失败都不写库（保持 ErrInvalidInput 供上层映射 HTTP 400）。
+	if patch.MaxTurns != nil && *patch.MaxTurns < 0 {
+		return nil, fmt.Errorf("%w: maxTurns 必须 >= 0（got %d，0 表示继承，负数非法）", botcontract.ErrInvalidInput, *patch.MaxTurns)
+	}
+	if patch.MaxTokens != nil && *patch.MaxTokens < 0 {
+		return nil, fmt.Errorf("%w: maxTokens 必须 >= 0（got %d，0 表示继承，负数非法）", botcontract.ErrInvalidInput, *patch.MaxTokens)
+	}
+	if patch.TimeoutSec != nil && (*patch.TimeoutSec <= 0 || *patch.TimeoutSec > 86400) {
+		return nil, fmt.Errorf("%w: timeoutSec 必须在 1..86400 之间（got %d，0 表示未指定）", botcontract.ErrInvalidInput, *patch.TimeoutSec)
+	}
+	var nextBudget *budget.Contract
+	if patch.Budget != nil {
+		nb, err := validateExplicitBudgetInput(patch.Budget, budget.SourceRoleMeta)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid budget: %v", botcontract.ErrInvalidInput, err)
+		}
+		nb.Source = budget.SourceRoleMeta
+		nextBudget = nb
+	}
+
 	if patch.PermMode != nil {
 		pm := strings.TrimSpace(*patch.PermMode)
 		switch pm {
 		case "", "default", "dontAsk", "bypass", "acceptEdits", "plan":
 			m.PermMode = pm
 		default:
-			return nil, fmt.Errorf("非法 permMode %q（仅支持 default/dontAsk/bypass/acceptEdits/plan 或空串）", pm)
+			return nil, fmt.Errorf("%w: 非法 permMode %q（仅支持 default/dontAsk/bypass/acceptEdits/plan 或空串）", botcontract.ErrInvalidInput, pm)
+		}
+	}
+
+	// 先应用 Budget 契约，再用显式给出的平铺字段覆盖对应维度，最后处理 MaxTurnsUnlimited 便捷键。
+	if nextBudget != nil {
+		m.Budget = nextBudget
+		m.MaxTurns = nextBudget.LegacyMaxTurns()
+		m.MaxTokens = nextBudget.LegacyMaxTokens()
+		m.MaxTurnsUnlimited = nextBudget.MaxTurns.Mode == budget.ModeUnlimited
+		if ws := nextBudget.LegacyTimeoutSec(); ws > 0 {
+			m.TimeoutSec = ws
 		}
 	}
 	if patch.MaxTurns != nil {
-		if *patch.MaxTurns < 0 {
-			return nil, fmt.Errorf("maxTurns 必须 >= 0")
-		}
 		m.MaxTurns = *patch.MaxTurns
+		if m.Budget != nil {
+			if *patch.MaxTurns == 0 {
+				m.Budget.MaxTurns = budget.Inherit()
+			} else {
+				m.Budget.MaxTurns = budget.Bounded(*patch.MaxTurns)
+			}
+		}
+		if *patch.MaxTurns > 0 {
+			m.MaxTurnsUnlimited = false
+		}
 	}
 	if patch.MaxTokens != nil {
-		if *patch.MaxTokens < 0 {
-			return nil, fmt.Errorf("maxTokens 必须 >= 0")
-		}
 		m.MaxTokens = *patch.MaxTokens
+		if m.Budget != nil {
+			if *patch.MaxTokens == 0 {
+				m.Budget.MaxTokens = budget.Inherit()
+			} else {
+				m.Budget.MaxTokens = budget.Bounded(*patch.MaxTokens)
+			}
+		}
 	}
 	if patch.TimeoutSec != nil {
-		if *patch.TimeoutSec <= 0 || *patch.TimeoutSec > 86400 {
-			return nil, fmt.Errorf("timeoutSec 必须在 1..86400 之间")
-		}
 		m.TimeoutSec = *patch.TimeoutSec
+		if m.Budget != nil {
+			m.Budget.WallTimeoutSec = budget.Bounded(*patch.TimeoutSec)
+		}
+	}
+	if patch.MaxTurnsUnlimited != nil {
+		m.MaxTurnsUnlimited = *patch.MaxTurnsUnlimited
+		if *patch.MaxTurnsUnlimited {
+			m.MaxTurns = 0
+			if m.Budget == nil {
+				b, err := looseFlatBudget(m.MaxTurns, m.TimeoutSec, m.MaxTokens, true, budget.SourceRoleMeta)
+				if err != nil {
+					return nil, fmt.Errorf("%w: %v", botcontract.ErrInvalidInput, err)
+				}
+				m.Budget = b
+			}
+			m.Budget.MaxTurns = budget.Unlimited()
+		} else if m.Budget != nil && m.Budget.MaxTurns.Mode == budget.ModeUnlimited {
+			m.Budget.MaxTurns = budget.Inherit()
+		}
+	}
+	if m.Budget != nil {
+		m.Budget = m.Budget.FreezeEffective()
 	}
 	if patch.ModelAlias != nil {
 		m.ModelAlias = strings.TrimSpace(*patch.ModelAlias)
@@ -415,6 +477,8 @@ func roleDTOFrom(sub botcontract.Subject, m *roleMetaRow) botcontract.RoleDTO {
 	agentName, modelAlias, permMode, sessionID := "", "", "", sub.SessionID
 	cwd, mergedInto := "", ""
 	maxTurns, maxTokens := 0, 0
+	maxTurnsUnlimited := false
+	var budgetC *budget.Contract
 	legacySess := []string{}
 	legacySubj := []string{}
 	isSched := isScheduleDerivedKey(sub.Key)
@@ -427,6 +491,8 @@ func roleDTOFrom(sub botcontract.Subject, m *roleMetaRow) botcontract.RoleDTO {
 		mergedInto = strings.TrimSpace(m.MergedInto)
 		maxTurns = m.MaxTurns
 		maxTokens = m.MaxTokens
+		budgetC = cloneBudgetContract(m.Budget)
+		maxTurnsUnlimited = m.MaxTurnsUnlimited || budgetMaxTurnsUnlimited(m.Budget)
 		if m.TimeoutSec > 0 {
 			timeoutSec = m.TimeoutSec
 		}
@@ -449,6 +515,8 @@ func roleDTOFrom(sub botcontract.Subject, m *roleMetaRow) botcontract.RoleDTO {
 		ModelAlias:        modelAlias,
 		MaxTurns:          maxTurns,
 		MaxTokens:         maxTokens,
+		Budget:            budgetC,
+		MaxTurnsUnlimited: maxTurnsUnlimited,
 		TimeoutSec:        timeoutSec,
 		SessionPolicy:     sessionPolicy,
 		PermMode:          permMode,
