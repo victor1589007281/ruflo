@@ -137,8 +137,8 @@ func RegisterBaseToolsWithStore(reg *tool.Registry, store *TaskStore, searcher W
 	// 每个团队角色的工具 schema 里 (那是纯粹的 token 浪费)。
 	RegisterEvolutionTools(reg)
 
-	// Computer Use (截屏/鼠标/键盘控制)
-	computeruse.RegisterAll(reg, nil)
+	// Computer Use (cu-runtime 后端的 6 个 computer_* 工具; 旧本地抓屏实现已移除)
+	computeruse.RegisterAll(reg)
 
 	return todoTool, store
 }
