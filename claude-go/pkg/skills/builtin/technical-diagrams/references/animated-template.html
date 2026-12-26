@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>技术图解动图模板 · technical-diagrams</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='30' text-anchor='middle' fill='white' font-family='sans-serif'%3E图%3C/text%3E%3C/svg%3E">
+<style>
+  :root{
+    --bg:#f2f6fc;--card:#fff;--ink:#0f172a;--body:#334155;--muted:#64748b;--line:#dbe4f0;
+    --blue:#2563eb;--blue-soft:#eff6ff;--blue-line:#bfdbfe;
+    --red:#e11d48;--red-soft:#fff1f2;--red-line:#fecdd3;
+    --step-len:4.8s;--step-total:19.2s;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;color:var(--body);background:radial-gradient(900px 460px at 10% 0,#dbeafe 0,rgba(219,234,254,0) 60%),var(--bg);
+    font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .shell{max-width:1180px;margin:0 auto;padding:26px 18px 56px}
+  h1{margin:6px 0 8px;font-size:clamp(22px,3vw,30px);line-height:1.3;color:var(--ink)}
+  .eyebrow{font-size:11.5px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--blue)}
+  .lede{margin:0;max-width:900px;font-size:14px;color:#475569}
+  code{font-family:ui-monospace,Consolas,monospace;font-size:.9em;background:#fff;border:1px solid var(--line);border-radius:5px;padding:1px 5px;color:#1e293b}
+
+  .tabs-wrap{position:sticky;top:0;z-index:20;padding:8px 0;margin:12px -4px 0;background:linear-gradient(to bottom,rgba(242,246,252,.96) 74%,rgba(242,246,252,0));backdrop-filter:blur(8px)}
+  .tabs{display:flex;gap:8px;overflow-x:auto;padding:4px 4px 6px}
+  .tab{flex:0 0 auto;display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:#fff;border-radius:11px;padding:7px 12px;cursor:pointer;font:inherit;text-align:left;color:#334155}
+  .tab b{display:block;font-size:12.5px;line-height:1.25;color:var(--ink)}
+  .tab small{display:block;font-size:10.5px;line-height:1.3;color:var(--muted)}
+  .tab .dot{width:9px;height:9px;border-radius:50%;background:var(--blue);flex:none}
+  .tab[data-tab="guard"] .dot{background:var(--red)}
+  .tab.active{border-color:var(--blue);background:var(--blue)}
+  .tab.active b{color:#fff}.tab.active small{color:rgba(255,255,255,.82)}
+
+  .toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:6px 0 12px}
+  .toolbar .hint{font-size:12px;color:var(--muted)}
+  .controls{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+  .btn,select{border:1px solid #cbd5e1;background:#fff;color:#1e293b;border-radius:8px;padding:5px 10px;font:inherit;font-size:12px;font-weight:650;cursor:pointer}
+
+  .scene{display:none}
+  .scene.active{display:block;animation:sceneIn .25s ease both}
+  @keyframes sceneIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+  .scene[data-scene="overview"]{--accent:var(--blue);--accent-soft:var(--blue-soft);--accent-line:var(--blue-line)}
+  .scene[data-scene="guard"]{--accent:var(--red);--accent-soft:var(--red-soft);--accent-line:var(--red-line)}
+  .badge{display:inline-block;border-radius:999px;padding:2px 10px;font-size:11.5px;font-weight:750;border:1px solid var(--accent-line);background:var(--accent-soft);color:var(--accent);margin-bottom:6px}
+  h2{margin:0 0 6px;font-size:19px;line-height:1.35;color:var(--ink)}
+  .scene-lede{margin:0 0 12px;font-size:13px;color:#475569;max-width:960px}
+
+  .stage-card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:10px;box-shadow:0 16px 38px -28px rgba(15,23,42,.42)}
+  .stage-scroll{overflow-x:auto;border-radius:11px}
+  .stage-scroll svg{display:block;width:100%;min-width:900px;height:auto;font-family:inherit}
+  .stage-scroll text{user-select:none}
+  .scroll-tip{display:none;margin:7px 0 0;text-align:center;font-size:11.5px;color:var(--muted)}
+  @media (max-width:960px){.scroll-tip{display:block}}
+
+  .steps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:12px}
+  @media (max-width:900px){.steps{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media (max-width:560px){.steps{grid-template-columns:1fr}}
+  .step-card{border:1px solid var(--line);background:#fff;border-radius:13px;padding:10px 12px;animation:stepFocus var(--step-total) linear infinite;animation-delay:calc(var(--i) * var(--step-len))}
+  @keyframes stepFocus{
+    0%,21%{border-color:var(--accent);background:var(--accent-soft);transform:translateY(-2px)}
+    22%,100%{border-color:var(--line);background:#fff;transform:none}
+  }
+  .step-card b{display:block;font-size:11.5px;color:var(--accent);margin-bottom:3px}
+  .step-card p{margin:0;font-size:12.3px;line-height:1.65;color:#334155}
+
+  /* ---------- SVG ---------- */
+  .sv-title{font-size:15px;font-weight:750;fill:#0f172a}
+  .sv-h{font-size:13px;font-weight:700;fill:#1e293b}
+  .sv-body{font-size:12px;fill:#475569}
+  .sv-small{font-size:11px;fill:#64748b}
+  .sv-code{font-family:ui-monospace,Consolas,monospace;font-size:11px;fill:#1e293b}
+  .flow-line{fill:none;stroke-width:2.2;stroke-linecap:round;stroke-dasharray:5 9;animation:dashFlow 1.8s linear infinite}
+  @keyframes dashFlow{to{stroke-dashoffset:-28}}
+  .pkt{pointer-events:none}
+  .pkt text{font-size:10.5px;font-weight:750}
+  .pulse{animation:softPulse 2.4s ease-in-out infinite}
+  @keyframes softPulse{0%,100%{opacity:1}50%{opacity:.5}}
+  .lockShake{animation:lockShake 2.8s ease-in-out infinite}
+  @keyframes lockShake{0%,82%,100%{transform:translateX(0)}86%{transform:translateX(-3px)}90%{transform:translateX(3px)}94%{transform:translateX(-2px)}}
+  .paused .step-card,.paused .flow-line,.paused .pulse,.paused .lockShake{animation-play-state:paused !important}
+  .paused .pkt{opacity:.86}
+</style>
+</head>
+<body>
+<main class="shell">
+  <div class="eyebrow">technical-diagrams · animated template</div>
+  <h1>单文件 HTML 动图模板</h1>
+  <p class="lede">可直接复制改造成自己的机制解读页：SVG 路径 + <code>getPointAtLength</code> 驱动消息包，标签页分场景，暂停/调速同时作用于 JS 与 CSS 动画，底部步骤卡与动效同频高亮。无任何外部依赖，<code>file://</code> 可直接打开。</p>
+
+  <div class="tabs-wrap">
+    <nav class="tabs" id="tabs" role="tablist" aria-label="场景切换">
+      <button class="tab active" data-tab="overview" role="tab" aria-selected="true"><span class="dot"></span><span><b>场景一 · 调用链</b><small>入口 → 控制面 → 执行器 → 回传</small></span></button>
+      <button class="tab" data-tab="guard" role="tab" aria-selected="false"><span class="dot"></span><span><b>场景二 · 互斥拒绝</b><small>锁 + 被弹回的包 + 步骤</small></span></button>
+    </nav>
+  </div>
+
+  <div class="toolbar">
+    <div class="hint">切 tab 看不同机制 · 可暂停或调速</div>
+    <div class="controls">
+      <button class="btn" id="togglePlay" type="button">⏸ 暂停动画</button>
+      <label>速度
+        <select id="speed">
+          <option value="0.75">0.75×</option>
+          <option value="1" selected>1×</option>
+          <option value="1.5">1.5×</option>
+          <option value="2">2×</option>
+        </select>
+      </label>
+    </div>
+  </div>
+
+  <!-- 场景一：调用链 -->
+  <section class="scene active" data-scene="overview" role="tabpanel">
+    <span class="badge">调用链</span>
+    <h2>消息沿唯一链路顺序执行并回传</h2>
+    <p class="scene-lede">用移动的包表示消息流向；每个节点只放名称 + 一行职责，参数与边界放图外卡片。</p>
+    <div class="stage-card">
+      <div class="stage-scroll">
+        <svg viewBox="0 0 1080 360" role="img" aria-label="调用链示意：入口到控制面到执行器再回传">
+          <defs>
+            <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#2563eb"/></marker>
+          </defs>
+          <text x="24" y="36" class="sv-title">请求 / 执行 / 回传</text>
+          <text x="24" y="56" class="sv-small">一个机制一张图；框的配色沿用语义色系</text>
+
+          <rect x="24" y="112" width="164" height="104" rx="14" fill="#fff" stroke="#dbe4f0" stroke-width="1.5"/>
+          <text x="42" y="146" class="sv-h">调用方</text>
+          <text x="42" y="167" class="sv-small">webapp / CLI / Bot</text>
+          <text x="42" y="186" class="sv-small">发请求 · 收事件</text>
+          <rect x="42" y="196" width="128" height="10" rx="5" fill="#eff6ff" stroke="#bfdbfe"/>
+
+          <rect x="242" y="112" width="186" height="104" rx="14" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.5"/>
+          <text x="260" y="146" class="sv-h" fill="#1e3a8a">控制面 / 入口</text>
+          <text x="260" y="167" class="sv-code">POST /api/messages</text>
+          <text x="260" y="186" class="sv-small">排队 · 校验 · 路由</text>
+
+          <rect x="482" y="112" width="190" height="104" rx="14" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1.5"/>
+          <text x="500" y="146" class="sv-h" fill="#115e59">编排 / 调度</text>
+          <text x="500" y="167" class="sv-small">FIFO 队列</text>
+          <text x="500" y="186" class="sv-small">一次只放 1 个任务</text>
+
+          <rect x="726" y="112" width="210" height="104" rx="14" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1.5"/>
+          <text x="744" y="146" class="sv-h" fill="#065f46">执行器</text>
+          <text x="744" y="167" class="sv-small">进程内 / 子进程 / CLI</text>
+          <text x="744" y="186" class="sv-small">产出规范化事件</text>
+
+          <path id="p-in" d="M188 164 H240" class="flow-line" stroke="#2563eb" marker-end="url(#arr-blue)"/>
+          <path id="p-run" d="M428 164 H480" class="flow-line" stroke="#2563eb" marker-end="url(#arr-blue)"/>
+          <path id="p-call" d="M672 164 H724" class="flow-line" stroke="#2563eb" marker-end="url(#arr-blue)"/>
+          <path id="p-back" d="M830 216 V310 H106 V218" class="flow-line" stroke="#059669" marker-end="url(#arr-blue)"/>
+
+          <g class="pkt" data-path="p-in" data-period="3200" data-offset="0">
+            <rect x="-26" y="-11" width="52" height="22" rx="11" fill="#2563eb"/>
+            <text x="0" y="4" text-anchor="middle" fill="#fff">消息</text>
+          </g>
+          <g class="pkt" data-path="p-run" data-period="3200" data-offset="800">
+            <rect x="-26" y="-11" width="52" height="22" rx="11" fill="#2563eb"/>
+            <text x="0" y="4" text-anchor="middle" fill="#fff">任务</text>
+          </g>
+          <g class="pkt" data-path="p-call" data-period="3200" data-offset="1600">
+            <rect x="-26" y="-11" width="52" height="22" rx="11" fill="#2563eb"/>
+            <text x="0" y="4" text-anchor="middle" fill="#fff">turn</text>
+          </g>
+          <g class="pkt" data-path="p-back" data-period="4600" data-offset="500">
+            <rect x="-34" y="-11" width="68" height="22" rx="11" fill="#059669"/>
+            <text x="0" y="4" text-anchor="middle" fill="#fff">SSE 事件</text>
+          </g>
+          <circle class="pulse" cx="86" cy="292" r="5" fill="#059669"/>
+          <text x="100" y="296" class="sv-small">回传沿底边走廊走线，不穿过中间卡片</text>
+        </svg>
+      </div>
+      <div class="scroll-tip">← 左右滑动查看完整动图 →</div>
+    </div>
+    <div class="steps">
+      <article class="step-card" style="--i:0"><b>1 · 入口</b><p>调用方把消息发到控制面，校验参数并分配会话/队列。</p></article>
+      <article class="step-card" style="--i:1"><b>2 · 排队</b><p>控制面按 FIFO 出队，同一时刻只允许一个执行链占用。</p></article>
+      <article class="step-card" style="--i:2"><b>3 · 执行</b><p>执行器产出规范化事件；不同部署形态只换执行器，不换协议。</p></article>
+      <article class="step-card" style="--i:3"><b>4 · 回传</b><p>事件经 SSE / 流式通道回到调用方，路径走底边留白。</p></article>
+    </div>
+  </section>
+
+  <!-- 场景二：互斥拒绝 -->
+  <section class="scene" data-scene="guard" role="tabpanel">
+    <span class="badge">互斥</span>
+    <h2>旧轨道持有锁时，新请求被 409 拒绝</h2>
+    <p class="scene-lede">锁图标用红系语义色；失败的包沿路径冲到锁前被弹回，直观表达“没有先 handoff 就切轨道”。</p>
+    <div class="stage-card">
+      <div class="stage-scroll">
+        <svg viewBox="0 0 1080 360" role="img" aria-label="互斥示意：B 轨道请求被锁拒绝">
+          <defs>
+            <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#e11d48"/></marker>
+            <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#94a3b8"/></marker>
+          </defs>
+          <text x="24" y="36" class="sv-title">同一资源同一时刻只允许一个所有者</text>
+          <text x="24" y="56" class="sv-small">锁 icon 与 CSS 动画必须拆两层 g（见下方注释）</text>
+
+          <rect x="520" y="54" width="190" height="84" rx="14" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.6"/>
+          <text x="615" y="80" text-anchor="middle" class="sv-h" fill="#1e3a8a">Resource</text>
+          <text x="615" y="100" text-anchor="middle" class="sv-code">owner = A</text>
+          <text x="615" y="119" text-anchor="middle" class="sv-small">活跃期间持有 guard</text>
+
+          <rect x="820" y="142" width="216" height="128" rx="16" fill="#fff7ed" stroke="#fdba74" stroke-width="1.6"/>
+          <text x="838" y="176" class="sv-h" fill="#9a3412">轨道 B 请求</text>
+          <text x="838" y="197" class="sv-code">POST /workers/messages</text>
+          <text x="838" y="218" class="sv-small">想接管同一个会话</text>
+          <text x="838" y="240" class="sv-small">若 A 已释放 guard → 放行</text>
+
+          <!-- 定位外层 g 不带 CSS 动画；内层 g 做抖动，避免覆盖 translate -->
+          <g transform="translate(520 215)">
+            <g class="lockShake">
+              <circle cx="0" cy="0" r="36" fill="#fff1f2" stroke="#fecdd3" stroke-width="1.5"/>
+              <rect x="-13" y="-5" width="26" height="21" rx="5" fill="#e11d48"/>
+              <path d="M-7 -5 v-7 a7 7 0 0 1 14 0 v7" fill="none" stroke="#e11d48" stroke-width="3"/>
+              <circle cx="0" cy="5" r="2.6" fill="#fff"/>
+            </g>
+          </g>
+          <text x="520" y="274" text-anchor="middle" font-size="10.5" font-weight="750" fill="#be123c">409 rc_mode_exclusive</text>
+
+          <path id="p-block" d="M820 206 H600" class="flow-line" stroke="#e11d48" marker-end="url(#arr-red)"/>
+          <g class="pkt" data-path="p-block" data-period="3000" data-offset="0">
+            <rect x="-38" y="-11" width="76" height="22" rx="11" fill="#e11d48"/>
+            <text x="0" y="4" text-anchor="middle" fill="#fff">请求</text>
+          </g>
+          <g class="pkt" data-path="p-block" data-period="3000" data-offset="1500">
+            <rect x="-38" y="-11" width="76" height="22" rx="11" fill="#fb7185"/>
+            <text x="0" y="4" text-anchor="middle" fill="#fff">被拒绝</text>
+          </g>
+
+          <rect x="24" y="142" width="400" height="142" rx="16" fill="#fff" stroke="#dbe4f0" stroke-width="1.5"/>
+          <text x="44" y="176" class="sv-h">正确顺序：先 handoff 再切换</text>
+          <text x="44" y="200" class="sv-small">① POST /rc/handoff 释放 guard 与队列</text>
+          <text x="44" y="220" class="sv-small">② 更新 owner 与执行轨道配置</text>
+          <text x="44" y="240" class="sv-small">③ 新轨道请求才被放行</text>
+          <text x="44" y="264" class="sv-small">动画：包从右向左冲向锁，表示请求被拦</text>
+        </svg>
+      </div>
+      <div class="scroll-tip">← 左右滑动查看完整动图 →</div>
+    </div>
+    <div class="steps">
+      <article class="step-card" style="--i:0"><b>1 · 发现占用</b><p>旧轨道还有活跃执行体，在资源上注册了 guard。</p></article>
+      <article class="step-card" style="--i:1"><b>2 · 请求被拒</b><p>新轨道直接调用 API 会收到 409 + 明确错误码。</p></article>
+      <article class="step-card" style="--i:2"><b>3 · 先 handoff</b><p>停旧执行体、迁出队列、更新 ownerTrack、释放 guard。</p></article>
+      <article class="step-card" style="--i:3"><b>4 · 再切配置</b><p>handoff 成功后才写新轨道配置；失败则保持原状。</p></article>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  'use strict';
+  const tabs = Array.from(document.querySelectorAll('.tab'));
+  const scenes = Array.from(document.querySelectorAll('.scene'));
+  let activeScene = document.querySelector('.scene.active');
+  let activePackets = [];
+
+  function collectPackets(scene) {
+    if (!scene) return [];
+    const out = [];
+    scene.querySelectorAll('.pkt[data-path]').forEach(function (g) {
+      const path = scene.querySelector('#' + CSS.escape(g.getAttribute('data-path')));
+      if (!path) return;
+      let len = 0;
+      try { len = path.getTotalLength(); } catch (e) { len = 0; }
+      if (!len) return;
+      out.push({
+        g: g,
+        path: path,
+        len: len,
+        period: parseFloat(g.getAttribute('data-period') || '4000'),
+        offset: parseFloat(g.getAttribute('data-offset') || '0')
+      });
+    });
+    return out;
+  }
+
+  function updatePackets() {
+    for (let i = 0; i < activePackets.length; i++) {
+      const p = activePackets[i];
+      const t = ((simTime + p.offset) % p.period) / p.period;
+      const pt = p.path.getPointAtLength(t * p.len);
+      p.g.setAttribute('transform', 'translate(' + pt.x.toFixed(1) + ' ' + pt.y.toFixed(1) + ')');
+    }
+  }
+
+  function activateTab(name) {
+    tabs.forEach(function (t) {
+      const on = t.getAttribute('data-tab') === name;
+      t.classList.toggle('active', on);
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    scenes.forEach(function (s) {
+      const on = s.getAttribute('data-scene') === name;
+      s.classList.toggle('active', on);
+      if (on) activeScene = s;
+    });
+    activePackets = collectPackets(activeScene);
+    updatePackets();
+  }
+
+  tabs.forEach(function (t) {
+    t.addEventListener('click', function () { activateTab(t.getAttribute('data-tab')); });
+  });
+
+  let paused = false;
+  let speed = 1;
+  let lastTs = 0;
+  let simTime = 0;
+  const toggleBtn = document.getElementById('togglePlay');
+  const speedSel = document.getElementById('speed');
+
+  function applySpeed() {
+    document.documentElement.style.setProperty('--step-len', (4.8 / speed) + 's');
+    document.documentElement.style.setProperty('--step-total', (19.2 / speed) + 's');
+  }
+
+  toggleBtn.addEventListener('click', function () {
+    paused = !paused;
+    document.body.classList.toggle('paused', paused);
+    toggleBtn.textContent = paused ? '▶ 播放动画' : '⏸ 暂停动画';
+    toggleBtn.setAttribute('aria-pressed', paused ? 'true' : 'false');
+  });
+
+  speedSel.addEventListener('change', function () {
+    speed = Math.max(0.25, parseFloat(speedSel.value) || 1);
+    applySpeed();
+  });
+
+  function frame(ts) {
+    if (!lastTs) lastTs = ts;
+    const dt = Math.min(80, ts - lastTs);
+    lastTs = ts;
+    if (!paused) {
+      simTime += dt * speed;
+      updatePackets();
+    }
+    requestAnimationFrame(frame);
+  }
+
+  activePackets = collectPackets(activeScene);
+  applySpeed();
+  updatePackets();
+  requestAnimationFrame(frame);
+
+  window.addEventListener('resize', function () {
+    activePackets = collectPackets(activeScene);
+    updatePackets();
+  });
+})();
+</script>
+</body>
+</html>

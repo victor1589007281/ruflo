@@ -1,8 +1,8 @@
 ---
 name: technical-diagrams
-description: 为技术文档制作彩色、可读、忠于源码的架构图与流程图（mermaid 语义配色八色板 + 手绘内联 SVG 主图 + 窄栏可读性 + 渲染实测验收）。适用于：需要画或改架构图、分层图、流程图、状态机、时序图、部署拓扑；给现有灰白 mermaid 上语义配色；修"图太宽看不清"；往手册/README/wiki/文档站加图；按功能系统重组文档目录并保证编号不漂移。即使没明说"图表"，只要任务是"写技术文档并配图""让文档不那么简陋""把架构讲清楚""参考业界最佳实践画图"，也应使用本技能。
-when_to_use: 需要画/改架构图、分层图、流程图、状态机、时序图、部署拓扑；给现有灰白 mermaid 上语义配色；修"图太宽看不清"；往手册/README/wiki 加图。即使没明说"图表"，只要任务是"写技术文档并配图""让文档不那么简陋""把架构讲清楚"也适用。
-version: 1.0
+description: 为技术文档制作彩色、可读、忠于源码的架构图与流程图（mermaid 语义配色八色板 + 手绘内联 SVG 主图 + 单文件 HTML 动画图解 + 窄栏可读性 + 渲染实测验收）。适用于：需要画或改架构图、分层图、流程图、状态机、时序图、部署拓扑；给现有灰白 mermaid 上语义配色；修"图太宽看不清"；往手册/README/wiki/文档站加图；用 HTML 动图解读运行模式/协议/互斥与切换流程；按功能系统重组文档目录并保证编号不漂移。即使没明说"图表"，只要任务是"写技术文档并配图""让文档不那么简陋""把架构讲清楚""参考业界最佳实践画图""用动图讲清模式"，也应使用本技能。
+when_to_use: 需要画/改架构图、分层图、流程图、状态机、时序图、部署拓扑；用 HTML 动图解读执行模式/调用链/互斥与切换流程；给现有灰白 mermaid 上语义配色；修"图太宽看不清"；往手册/README/wiki 加图。即使没明说"图表"，只要任务是"写技术文档并配图""让文档不那么简陋""把架构讲清楚""用动图/动画解读机制"也适用。
+version: 1.1
 ---
 
 # 技术文档图表制作法
@@ -163,3 +163,42 @@ const scale = vb[2] > 0 ? +(rect.width / vb[2]).toFixed(2) : null;
 - 发现内容偏差**不要静默改**，记录后交决策者；但**明显事实错误必须改并说明**
 - 设计规划的能力与已实现的能力**必须在图上可区分**（虚线框 / 标注里程碑范围），
   否则图会把"计划"渲染成"现状"
+
+## 9. 动态图解：单文件 HTML 动图
+
+当读者反复问"这几个模式有什么区别、为什么互斥、怎么切换"时，静态图不够——
+用**单文件自包含 HTML 动图**（内联 CSS/SVG/JS，无 CDN/外部依赖，`file://` 直接打开）。
+完整套路、可运行骨架和验收脚本见同目录 `references/animated-diagrams.md`，
+模板见 `references/animated-template.html`。
+
+三条铁律（与静态图同源，但顺序更严）：
+
+1. **先静态可读，再谈动效**——动图只负责流向、顺序、阻塞；关键结论必须同时写在
+   步骤卡 / 对照卡 / 表格里，暂停或 JS 失效也能读懂。
+2. **一个场景只讲一个机制**——用标签页拆：全景 → 轨道 A → 轨道 B → 另一后端 →
+   互斥与切换 → 执行器形态；每页 = 一个 SVG 舞台 + 4 张步骤卡。
+3. **动效必须服务语义**——沿路径移动的包表示消息，锁定图标 + 被弹回的包表示互斥拒绝，
+   依次点亮的步骤表示 handoff 顺序；不要给所有元素加无意义闪烁。
+
+实现要点：
+
+- 用 SVG `path` + `getPointAtLength` 驱动
+  `<g class="pkt" data-path="..." data-period="..." data-offset="...">`；只收集当前
+  激活场景的路径（隐藏场景的路径长度可能为 0），切 tab / resize 时重建。
+- 全局 `simTime` 用 `requestAnimationFrame` 推进并乘速度系数；暂停时同时冻住 JS 时间
+  与 CSS 动画（`animation-play-state: paused`）。
+- 步骤卡与动画同频：CSS 变量 `--step-len/--step-total` +
+  `animation-delay: calc(var(--i) * var(--step-len))`；调速时同步改 JS 速度与这两个变量。
+- 响应式：`viewBox` + `width:100%`；舞台外层 `overflow-x:auto` 且 SVG 设 `min-width:920px`，
+  窄屏显示"左右滑动"提示；页面 body 不许横向溢出。
+- **SVG 定位与 CSS 动画不要写在同一个 `<g>` 上**：CSS `transform` 会覆盖 SVG
+  `transform` 属性，必须外层 `<g transform="translate(x y)">` 包内层动画
+  `<g class="lockShake">`。
+- 路径要绕开文字与卡片，返程流从盒子边缘出发；包中心沿路径移动，靠近端点时会压到边框，
+  留出间距或缩短包宽。
+- 加 `<link rel="icon" href="data:...">` 避免 headless 验收时 favicon 404；不把截图写进被索引仓库。
+- 验收：headless Chrome / Playwright 在桌面 1440px 与手机 390px 两档检查——
+  console/page error 0、body 横向溢出 0、所有 tab 可激活、包 transform 随时间变化、
+  暂停后不动、2× 速度后 `--step-len` 变 2.4s、逐页截图目视无重叠/不越界。
+- 参考实例（claude-go 模式动图，6 个场景）：
+  `/home/victor/base/gateway/opencode/claude-go-modes-animated.html`
