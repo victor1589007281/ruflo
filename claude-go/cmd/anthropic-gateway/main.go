@@ -702,7 +702,7 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 	}
 	resp, err := client.SendMessage(ctx, req.Messages, systemPrompt, req.Tools, maxTokens, requestOpts)
 	if err != nil {
-		writeError(w, 502, "upstream_error", err.Error())
+		writeUpstreamError(w, err)
 		return
 	}
 	observeResponseOutput(requestTrace, resp)
@@ -716,9 +716,6 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 func (g *gateway) streamMessages(ctx context.Context, w http.ResponseWriter, client *api.Client, messages []types.APIMessage, systemPrompt []string, tools []types.APITool, maxTokens int, trace *gatewayRequestTrace, opts ...types.RequestOptions) bool {
 	eventCh, errCh := client.StreamMessage(ctx, messages, systemPrompt, tools, maxTokens, opts...)
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -726,49 +723,107 @@ func (g *gateway) streamMessages(ctx context.Context, w http.ResponseWriter, cli
 	}
 
 	bw := bufio.NewWriter(w)
+	headersWritten := false
+	writeSSEHeaders := func() {
+		if headersWritten {
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		headersWritten = true
+	}
 	seenStop := false
-	writeEvent := func(delta types.StreamDelta) error {
-		data, err := json.Marshal(delta)
+	var upstreamErr error
+	writeRawEvent := func(event string, payload any) error {
+		data, err := json.Marshal(payload)
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintf(bw, "event: %s\ndata: %s\n\n", delta.Type, data); err != nil {
+		if _, err := fmt.Fprintf(bw, "event: %s\ndata: %s\n\n", event, data); err != nil {
 			return err
-		}
-		if delta.Type == "message_stop" {
-			seenStop = true
 		}
 		bw.Flush()
 		flusher.Flush()
 		return nil
 	}
+	writeEvent := func(delta types.StreamDelta) error {
+		if err := writeRawEvent(delta.Type, delta); err != nil {
+			return err
+		}
+		if delta.Type == "message_stop" {
+			seenStop = true
+		}
+		return nil
+	}
+	writeUpstreamSSEError := func(err error) error {
+		etype := "upstream_error"
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+			if api.IsPromptTooLongError(err) {
+				etype = "invalid_request_error"
+				msg = api.PromptTooLongMessage(err)
+			}
+		}
+		return writeRawEvent("error", map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    etype,
+				"message": msg,
+			},
+		})
+	}
+	finishStream := func() error {
+		var firstErr error
+		if upstreamErr != nil {
+			if werr := writeUpstreamSSEError(upstreamErr); werr != nil && firstErr == nil {
+				firstErr = werr
+			}
+		}
+		if !seenStop {
+			if _, err := fmt.Fprintf(bw, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			bw.Flush()
+			flusher.Flush()
+		}
+		if _, err := fmt.Fprintf(bw, "data: [DONE]\n\n"); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		bw.Flush()
+		flusher.Flush()
+		return firstErr
+	}
 
-	upstreamErr := ""
-	for {
+	// 延迟写 SSE 响应头: prompt_too_long 等"首个事件前就失败"的上游错误必须
+	// 能以 HTTP 400 + JSON 错误返回 (Claude Code CLI 只在 invalid_request_error
+	// 文案含 prompt is too long 时触发紧急压缩; 一旦先写了 200 SSE 只能看到断流)。
+	started := false
+	ctxDoneCh := ctx.Done()
+	for eventCh != nil || errCh != nil {
 		select {
-		case <-ctx.Done():
-			if ctx.Err() != nil {
-				upstreamErr = ctx.Err().Error()
+		case <-ctxDoneCh:
+			ctxDoneCh = nil
+			if upstreamErr == nil {
+				upstreamErr = ctx.Err()
 			}
 		case err, ok := <-errCh:
-			if ok && err != nil {
-				upstreamErr = err.Error()
+			if !ok {
+				errCh = nil
+				continue
+			}
+			if err != nil && upstreamErr == nil {
+				upstreamErr = err
 			}
 		case delta, ok := <-eventCh:
 			if !ok {
-				// 事件流结束
-				if upstreamErr != "" {
-					// 流中途失败: 尽力给 claude 一个 message_stop 以便正常收尾
-				}
-				if !seenStop {
-					fmt.Fprintf(bw, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
-					bw.Flush()
-					flusher.Flush()
-				}
-				fmt.Fprintf(bw, "data: [DONE]\n\n")
-				bw.Flush()
-				flusher.Flush()
-				return true
+				eventCh = nil
+				continue
+			}
+			if !started {
+				writeSSEHeaders()
+				started = true
 			}
 			if err := writeEvent(delta); err != nil {
 				log.Printf("[anthropic-gateway] SSE 写入失败: %v", err)
@@ -777,6 +832,20 @@ func (g *gateway) streamMessages(ctx context.Context, w http.ResponseWriter, cli
 			observeDeltaOutput(trace, delta)
 		}
 	}
+
+	if !started {
+		if upstreamErr != nil {
+			writeUpstreamError(w, upstreamErr)
+			return true
+		}
+		// 正常但没有任何事件: 仍按旧行为输出一个空 SSE 骨架。
+		writeSSEHeaders()
+	}
+	if err := finishStream(); err != nil {
+		log.Printf("[anthropic-gateway] SSE 收尾写入失败: %v", err)
+		return false
+	}
+	return true
 }
 
 // requestWantsStream 只看入站请求体的 stream 字段。解析失败按非流式处理 ——
@@ -1502,6 +1571,21 @@ func extractSystem(system interface{}) []string {
 		return out
 	}
 	return nil
+}
+
+// writeUpstreamError 把翻译路径的上游错误写回 Anthropic 错误信封。
+// prompt_too_long 必须映射为 400 invalid_request_error 且文案含 "prompt is too long":
+// Claude Code CLI / claude-go 引擎据此触发紧急压缩而不是按上游故障无限重试。
+func writeUpstreamError(w http.ResponseWriter, err error) {
+	if err == nil {
+		writeError(w, http.StatusBadGateway, "upstream_error", "unknown upstream error")
+		return
+	}
+	if api.IsPromptTooLongError(err) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", api.PromptTooLongMessage(err))
+		return
+	}
+	writeError(w, http.StatusBadGateway, "upstream_error", err.Error())
 }
 
 // writeError 按 Anthropic 错误信封 ({"type":...,"error":{"type":...,"message":...}}) 写回错误响应。

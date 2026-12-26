@@ -2050,16 +2050,18 @@ func (c *Client) StreamMessage(
 				debug.setResponse(resp.StatusCode, respBody)
 			}
 
-			// 不可重试: prompt_too_long / refusal / 4xx (不计入熔断器)
+			// 不可重试: prompt_too_long / refusal / 4xx (不计入熔断器)。
+			// PTL 是确定性请求错误: 必须在 cache 自适应/重试之前识别并归类,
+			// 不能因为 RetryStatuses 含 400 或上游换壳文案而重试。
+			if ptl := promptTooLongFromBody(resp.StatusCode, respBody); ptl != nil {
+				streamErrMsg = ptl.Error()
+				streamRec.ErrorKind = "prompt_too_long"
+				errCh <- ptl
+				return
+			}
 			var apiErr types.APIError
 			if json.Unmarshal(respBody, &apiErr) == nil {
 				errType := apiErr.Error.Type
-				if errType == "invalid_request_error" && strings.Contains(apiErr.Error.Message, "prompt is too long") {
-					streamErrMsg = apiErr.Error.Message
-					streamRec.ErrorKind = "prompt_too_long"
-					errCh <- &PromptTooLongError{Message: apiErr.Error.Message}
-					return
-				}
 				if errType == "refusal" {
 					streamErrMsg = apiErr.Error.Message
 					streamRec.ErrorKind = "refusal"
@@ -2865,6 +2867,25 @@ func (c *Client) sendMessageDirect(
 			return &result, nil
 		}
 
+		// prompt_too_long 是确定性请求错误: 提前归类返回, 不重试、不切备用模型、
+		// 不触发 cache 自适应。上游可能返回 400/413/422, 文案可能是 PTL 或
+		// context_length_exceeded; 统一归一化为 PromptTooLongError 供引擎紧急压缩。
+		if ptl := promptTooLongFromBody(resp.StatusCode, respBody); ptl != nil {
+			rec := LLMCallRecord{
+				Status:       "error",
+				Request:      "messages",
+				DurationSec:  time.Since(startTS).Seconds(),
+				HTTPStatus:   resp.StatusCode,
+				Retries:      retries,
+				ErrorKind:    "prompt_too_long",
+				ErrorMessage: truncateErr(ptl.Error(), 256),
+				GuardWaitSec: guardWaitSec,
+			}
+			debugErr = rec.ErrorMessage
+			emit(rec)
+			return nil, ptl
+		}
+
 		// 自适应关闭 prompt cache 必须**优先于**普通重试 (与流式路径同口径)。
 		//
 		// 顺序理由: 一旦 400 被配置进 RetryStatuses, 若先走重试分支, 就会用同一份
@@ -3101,6 +3122,10 @@ func (c *Client) sendMessageDirect(
 // 适用: 模型不支持(400)、配额耗尽(402/403)、超载(529)、连续限流(429 多次)。
 func isFallbackEligible(httpStatus int, err error) bool {
 	if err == nil {
+		return false
+	}
+	// 上下文超限与模型无关: 换备用模型只会带着同一份超长上下文再失败一次。
+	if IsPromptTooLongError(err) {
 		return false
 	}
 	switch httpStatus {

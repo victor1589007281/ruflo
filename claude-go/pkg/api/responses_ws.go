@@ -860,6 +860,11 @@ func (p *ResponsesWSPool) turnWithSession(
 		}
 		return res, err
 	}
+	if IsPromptTooLongError(err) {
+		// 上下文超限是确定性失败: 重建连接用全量重发只会把同一份超长上下文
+		// 再打一次上游 (还会拖慢外层回退/重试), 直接交给调用方做压缩。
+		return res, err
+	}
 
 	// 未产出任何内容 → 重新建连后用全量重试一次 (覆盖 previous_response_not_found、
 	// 上下文失配、增量帧被拒等所有"会话状态不可信"的情形)。
@@ -2269,6 +2274,8 @@ func classifyWSFailure(err error) string {
 	if errors.As(err, &rse) {
 		text := strings.ToLower(strings.Join([]string{rse.Code, rse.Type, rse.Message}, " "))
 		switch {
+		case contextLengthExceeded(rse.Code, rse.Message), contextLengthExceeded(rse.Type, rse.Message), isPromptTooLongText(text):
+			return "context_length_exceeded"
 		case strings.Contains(text, "previous_response_not_found"):
 			return "previous_response_not_found"
 		case strings.Contains(text, "websocket_connection_limit_reached"):
@@ -2277,8 +2284,6 @@ func classifyWSFailure(err error) string {
 			return "message_too_large"
 		case strings.Contains(text, "invalid_request"), strings.Contains(text, "invalid request"):
 			return "invalid_request"
-		case strings.Contains(text, "context_length_exceeded"):
-			return "context_length_exceeded"
 		default:
 			return "provider_error"
 		}
@@ -2295,6 +2300,8 @@ func classifyWSFailure(err error) string {
 	}
 	low := strings.ToLower(err.Error())
 	switch {
+	case isPromptTooLongText(low):
+		return "context_length_exceeded"
 	case strings.Contains(low, "previous_response_not_found"):
 		return "previous_response_not_found"
 	case strings.Contains(low, "websocket_connection_limit_reached"):
@@ -2403,8 +2410,8 @@ func streamResponsesHTTPDetailed(
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 		body := strings.TrimSpace(string(msg))
-		if contextLengthExceeded("", body) {
-			return info, fmt.Errorf("prompt is too long: HTTP Responses 返回 %d: %s", resp.StatusCode, body)
+		if ptl := promptTooLongFromBody(resp.StatusCode, msg); ptl != nil {
+			return info, ptl
 		}
 		return info, fmt.Errorf("HTTP Responses 返回 %d: %s", resp.StatusCode, body)
 	}
@@ -2505,8 +2512,8 @@ func collectResponsesHTTPDetailed(
 	}
 	if resp.StatusCode != http.StatusOK {
 		body := strings.TrimSpace(textutil.TruncateBytes(string(raw), 512, "…"))
-		if contextLengthExceeded("", string(raw)) {
-			return nil, info, fmt.Errorf("prompt is too long: HTTP Responses 返回 %d: %s", resp.StatusCode, body)
+		if ptl := promptTooLongFromBody(resp.StatusCode, raw); ptl != nil {
+			return nil, info, ptl
 		}
 		return nil, info, fmt.Errorf("HTTP Responses 返回 %d: %s", resp.StatusCode, body)
 	}
@@ -2731,7 +2738,7 @@ func (c *Client) streamResponsesWS(
 	// 正文 delta 才 flush), 因此重发不会让客户端看到重复片段。
 	// emit 自身产生的本地错误 (如退化守卫) 不是传输失败, 重发同一输入只会
 	// 再次命中同一缺陷, 不能回退 HTTP。
-	if err != nil && !res.Committed && ctx.Err() == nil && !errors.As(err, &fallbackDegen) {
+	if err != nil && !res.Committed && ctx.Err() == nil && !errors.As(err, &fallbackDegen) && !IsPromptTooLongError(err) {
 		fallbackHTTP = true
 		fallbackReason = err.Error()
 		// HTTP 回退首字从本次尝试算起, 不包含失败 WS 握手的耗时。
@@ -2916,7 +2923,7 @@ func (c *Client) sendResponsesWSDirect(
 	fallbackReason := ""
 	usedWS := err == nil
 	var fallbackDegen *DegenerateOutputError
-	if err != nil && !turn.Committed && ctx.Err() == nil && !errors.As(err, &fallbackDegen) {
+	if err != nil && !turn.Committed && ctx.Err() == nil && !errors.As(err, &fallbackDegen) && !IsPromptTooLongError(err) {
 		fallbackHTTP = true
 		fallbackReason = err.Error()
 		fb, info, ferr := c.collectResponsesHTTPDetailed(ctx, req)

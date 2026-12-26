@@ -209,3 +209,34 @@ func TestContentBlockMarshal_GoConstructedUnchanged(t *testing.T) {
 		})
 	}
 }
+
+// tool_result 含图片时必须保留结构化 parts, 供翻译层拆成多模态输入;
+// 同时 Content 的旧扁平化结果与原始字节往返保持不变。
+func TestContentBlockToolResultParts_ImageAndText(t *testing.T) {
+	in := `{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"截图如下"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}]}`
+	cb, out := roundtrip(t, in)
+	if string(out) != in {
+		t.Fatalf("tool_result 往返字节变了:\n in=%s\nout=%s", in, out)
+	}
+	parts := cb.ToolResultContentParts()
+	if len(parts) != 2 {
+		t.Fatalf("want 2 structured parts, got %d: %+v", len(parts), parts)
+	}
+	if parts[0].Type != ContentBlockText || parts[0].Text != "截图如下" {
+		t.Fatalf("part0 wrong: %+v", parts[0])
+	}
+	if parts[1].Type != ContentBlockImage || parts[1].Source == nil || parts[1].Source.MediaType != "image/png" || parts[1].Source.Data != "QUJD" {
+		t.Fatalf("part1 image wrong: %+v source=%+v", parts[1], parts[1].Source)
+	}
+	if !strings.Contains(cb.Content, `"data":"QUJD"`) {
+		t.Fatalf("旧扁平化行为应保持不变, got %q", cb.Content)
+	}
+
+	var strCB ContentBlock
+	if err := json.Unmarshal([]byte(`{"type":"tool_result","tool_use_id":"t","content":"plain"}`), &strCB); err != nil {
+		t.Fatal(err)
+	}
+	if parts := strCB.ToolResultContentParts(); len(parts) != 0 {
+		t.Fatalf("字符串 content 不应有结构化 parts: %+v", parts)
+	}
+}

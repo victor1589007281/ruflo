@@ -860,3 +860,64 @@ func TestUserBlocksToOpenAIRejectsDocument(t *testing.T) {
 		t.Fatalf("错误应点名块类型: %v", err)
 	}
 }
+
+// TestAnthropicToOpenAIToolResultImagesSplit: chat/completions 的 tool 消息只收
+// 文本; tool_result 图片必须拆到全部 tool 消息之后的单条 user image_url 消息里,
+// 且 tool 文本里不能残留 base64 JSON。
+func TestAnthropicToOpenAIToolResultImagesSplit(t *testing.T) {
+	req := types.APIRequest{
+		Model: "mimo-v2.5",
+		Messages: []types.APIMessage{
+			{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"t1","name":"shot","input":{}},{"type":"tool_use","id":"t2","name":"calc","input":{}}]`)},
+			{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"截图如下"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}]},{"type":"tool_result","tool_use_id":"t2","content":"4"},{"type":"text","text":"继续"}]`)},
+		},
+	}
+	oreq, err := anthropicToOpenAI(req, false, "")
+	if err != nil {
+		t.Fatalf("anthropicToOpenAI: %v", err)
+	}
+	if len(oreq.Messages) != 4 {
+		t.Fatalf("want 4 messages (assistant/tool/tool/user), got %d: %+v", len(oreq.Messages), oreq.Messages)
+	}
+	if oreq.Messages[1].Role != "tool" || oreq.Messages[1].ToolCallID != "t1" {
+		t.Fatalf("msg1 wrong: %+v", oreq.Messages[1])
+	}
+	if s, ok := oreq.Messages[1].Content.(string); !ok || s != "截图如下" || strings.Contains(s, "QUJD") {
+		t.Fatalf("tool message should only contain text, got %#v", oreq.Messages[1].Content)
+	}
+	if oreq.Messages[2].Role != "tool" || oreq.Messages[2].ToolCallID != "t2" || oreq.Messages[2].Content != "4" {
+		t.Fatalf("msg2 wrong: %+v", oreq.Messages[2])
+	}
+	if oreq.Messages[3].Role != "user" {
+		t.Fatalf("msg3 want user, got %+v", oreq.Messages[3])
+	}
+	parts, ok := oreq.Messages[3].Content.([]openAIContentPart)
+	if !ok {
+		t.Fatalf("user content should be parts, got %#v", oreq.Messages[3].Content)
+	}
+	if len(parts) != 2 || parts[0].Type != "image_url" || parts[0].ImageURL == nil || parts[0].ImageURL.URL != "data:image/png;base64,QUJD" {
+		t.Fatalf("user image part wrong: %+v", parts)
+	}
+	if parts[1].Type != "text" || parts[1].Text != "继续" {
+		t.Fatalf("user text part wrong: %+v", parts[1])
+	}
+
+	// 纯图片 tool_result: 需要占位文本, 图片仍放独立 user 消息。
+	reqImgOnly := types.APIRequest{
+		Model: "m",
+		Messages: []types.APIMessage{
+			{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"t3","content":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"WFla"}}]}]`)},
+		},
+	}
+	oreq2, err := anthropicToOpenAI(reqImgOnly, false, "")
+	if err != nil {
+		t.Fatalf("anthropicToOpenAI img only: %v", err)
+	}
+	if len(oreq2.Messages) != 2 || oreq2.Messages[0].Role != "tool" || oreq2.Messages[0].Content != "(tool result image attached)" {
+		t.Fatalf("img-only tool message wrong: %+v", oreq2.Messages)
+	}
+	parts2, ok := oreq2.Messages[1].Content.([]openAIContentPart)
+	if !ok || len(parts2) != 1 || parts2[0].Type != "image_url" || parts2[0].ImageURL.URL != "data:image/jpeg;base64,WFla" {
+		t.Fatalf("img-only user image wrong: %#v", oreq2.Messages[1].Content)
+	}
+}

@@ -15,6 +15,7 @@ package api
 // 否则两份拷贝迟早漂移成"网关重试两次、翻译路径重试四次"这种没人能解释的差异。
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log"
@@ -186,6 +187,18 @@ func DoWithRetry(
 			continue
 		}
 
+		// prompt_too_long 是确定性请求错误: 即使 400 在可重试状态码里也不能重试
+		// (透传路径否则会带着同一份超长上下文再打上游并放大故障)。只对 4xx 的
+		// 少数状态码做有界预读并回放 body, 不改变其它响应的形状。
+		if policy.Retryable(resp.StatusCode) {
+			var ptl bool
+			resp, ptl = peekPromptTooLongResponse(resp)
+			if ptl {
+				log.Printf("[api] 上游 status=%d 为 prompt_too_long, 停止重试 (attempts=%d)", resp.StatusCode, attempts)
+				return resp, attempts, nil
+			}
+		}
+
 		// 不可重试 (或重试次数已用尽): 原样交给调用方, 由它决定怎么写回。
 		if !policy.Retryable(resp.StatusCode) || attempt >= policy.MaxRetries {
 			if attempts > 1 || resp.StatusCode >= 400 {
@@ -207,6 +220,36 @@ func DoWithRetry(
 			return nil, attempts, ctx.Err()
 		}
 	}
+}
+
+// replayReadCloser 先回放已预读的字节, 再继续读原 body; Close 透传到底层。
+type replayReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// peekPromptTooLongResponse 对可能被重试的 4xx 响应做一次有界预读, 若 body 是
+// prompt_too_long/context_length_exceeded 则标记 ptl=true; 无论结果如何都把预读
+// 字节回放到 resp.Body, 调用方看到的 body 与未预读时完全一致。
+func peekPromptTooLongResponse(resp *http.Response) (*http.Response, bool) {
+	if resp == nil || resp.Body == nil {
+		return resp, false
+	}
+	switch resp.StatusCode {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+	default:
+		return resp, false
+	}
+	const peekLimit = 64 << 10
+	peek, _ := io.ReadAll(io.LimitReader(resp.Body, peekLimit))
+	ptl := promptTooLongFromBody(resp.StatusCode, peek) != nil
+	if len(peek) > 0 {
+		resp.Body = &replayReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(peek), resp.Body),
+			Closer: resp.Body,
+		}
+	}
+	return resp, ptl
 }
 
 // drainAndClose 尽力读完一小段 body 再关闭。限长读取: 上游可能回一个巨大的错误页,

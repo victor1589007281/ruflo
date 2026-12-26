@@ -486,3 +486,61 @@ func TestResponsesStreamTranslatorRedactedReasoning(t *testing.T) {
 		t.Fatalf("assistant items=%v", tr.AssistantItems())
 	}
 }
+
+// TestAnthropicToResponsesToolResultImagesMultimodal: tool_result 里的图片必须
+// 翻译成 function_call_output.output 的多模态数组 (input_image), 绝不能把
+// base64 当 JSON 文本塞进 output 字符串 (否则单条消息即可耗尽上下文)。
+func TestAnthropicToResponsesToolResultImagesMultimodal(t *testing.T) {
+	req := types.APIRequest{
+		Model:     "m",
+		MaxTokens: 128,
+		Messages: []types.APIMessage{
+			{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"toolu_1","name":"screenshot","input":{}}]`)},
+			{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"截图如下"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}]}]`)},
+		},
+	}
+	rreq, err := anthropicToResponses(req, false)
+	if err != nil {
+		t.Fatalf("anthropicToResponses: %v", err)
+	}
+	var outItem string
+	for _, it := range rreq.Input {
+		if strings.Contains(string(it.Raw), `"function_call_output"`) {
+			outItem = string(it.Raw)
+		}
+	}
+	if outItem == "" {
+		t.Fatalf("missing function_call_output: %s", rawItems(t, rreq))
+	}
+	var parsed struct {
+		Type   string          `json:"type"`
+		CallID string          `json:"call_id"`
+		Output json.RawMessage `json:"output"`
+	}
+	if err := json.Unmarshal([]byte(outItem), &parsed); err != nil {
+		t.Fatalf("unmarshal output item: %v", err)
+	}
+	if parsed.CallID != "toolu_1" {
+		t.Fatalf("call_id wrong: %s", outItem)
+	}
+	var blocks []struct {
+		Type     string `json:"type"`
+		Text     string `json:"text"`
+		ImageURL string `json:"image_url"`
+	}
+	if err := json.Unmarshal(parsed.Output, &blocks); err != nil {
+		t.Fatalf("output should be multimodal array, got %s: %v", parsed.Output, err)
+	}
+	if len(blocks) != 2 {
+		t.Fatalf("want 2 output blocks, got %d: %s", len(blocks), parsed.Output)
+	}
+	if blocks[0].Type != "input_text" || blocks[0].Text != "截图如下" {
+		t.Fatalf("block0 wrong: %+v", blocks[0])
+	}
+	if blocks[1].Type != "input_image" || blocks[1].ImageURL != "data:image/png;base64,QUJD" {
+		t.Fatalf("block1 wrong: %+v", blocks[1])
+	}
+	if strings.Contains(outItem, `\"type\":\"image\"`) || strings.Contains(outItem, `\"source\"`) {
+		t.Fatalf("image block should not be JSON-stringified into text: %s", outItem)
+	}
+}
