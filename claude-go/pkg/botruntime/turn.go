@@ -627,7 +627,24 @@ func (r *Runtime) SteerOrSupplement(ctx context.Context, userID, subjectKey, tex
 	}
 	spec, gerr := exec.Get(ctx, sessionID)
 	if r.isRCSession(sessionID) {
-		if gerr != nil || spec.ID == "" || (r.colleagueTrack == "bunny" && spec.ExecutionTrack != "bunny") {
+		roleMeta, _ := r.loadRoleMeta(ctx, userID, subjectKey)
+		fixedRole := (roleMeta != nil && isFixedRoleExecutorType(roleMeta.ExecutorType)) || r.isNativeSession(sessionID)
+		if fixedRole {
+			// 固定角色（claude_native / oneshot_agent / webapp_claude）绝不落 bunny：
+			// 若既有 Spec 缺失或执行轨道被历史批绑定改成 bunny，按 bot_role_meta 重建并钉回 rc。
+			if gerr != nil || spec.ID == "" || strings.TrimSpace(spec.ExecutionTrack) != "rc" {
+				spec = r.buildFixedRoleSpecFromMeta(sessionID, sub, roleMeta, subjectKey, r.cfg.Cwd)
+				spec.ID = sessionID
+				if err := ensureSessionSpecWith(ctx, exec, spec); err != nil {
+					return botcontract.ChatReceipt{}, err
+				}
+				r.markRCSession(sessionID)
+				r.markNonBunnySession(sessionID)
+				if spec.Executor == "native" {
+					r.markNativeSession(sessionID)
+				}
+			}
+		} else if gerr != nil || spec.ID == "" || (r.colleagueTrack == "bunny" && spec.ExecutionTrack != "bunny") {
 			spec = r.withColleagueTrack(buildRcWorkerSpec(sessionID, botcontract.DispatchRequest{
 				Species: sub.Species, Name: sub.Name, Role: sub.Role,
 			}, subjectKey, "", r.cfg.Cwd))

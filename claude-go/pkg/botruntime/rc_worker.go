@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -68,11 +69,21 @@ func (r *Runtime) bunnyMaxInflightPerSession() int {
 	return 6
 }
 
-// withColleagueTrack 给发往 webapp 的同事会话 Spec 附上执行轨道与权限档。
+// isFixedRoleExecutorType 判断角色执行器是否属于固定角色（必须钉死 executionTrack=rc，绝不参与 bunny 批绑定）。
+func isFixedRoleExecutorType(execType string) bool {
+	switch strings.ToLower(strings.TrimSpace(execType)) {
+	case "claude_native", "native", "oneshot_agent", "webapp_claude":
+		return true
+	default:
+		return false
+	}
+}
+
+// withColleagueTrackFor 给发往 webapp 的同事会话 Spec 附上指定执行轨道与权限档。
 // bunny worker 没有交互式审批桥，默认 bypass 避免 Bash/写文件卡在权限确认。
-func (r *Runtime) withColleagueTrack(spec sessionapi.Spec) sessionapi.Spec {
+func (r *Runtime) withColleagueTrackFor(spec sessionapi.Spec, track string) sessionapi.Spec {
 	if spec.Template == BotRcTemplate || spec.Backend == "webapp-claude-go-rc" {
-		track := strings.TrimSpace(r.colleagueTrack)
+		track = strings.TrimSpace(track)
 		if track == "" {
 			track = "bunny"
 		}
@@ -86,6 +97,11 @@ func (r *Runtime) withColleagueTrack(spec sessionapi.Spec) sessionapi.Spec {
 		}
 	}
 	return spec
+}
+
+// withColleagueTrack 给发往 webapp 的同事会话 Spec 附上默认执行轨道与权限档。
+func (r *Runtime) withColleagueTrack(spec sessionapi.Spec) sessionapi.Spec {
+	return r.withColleagueTrackFor(spec, r.colleagueTrack)
 }
 
 func (r *Runtime) isRCSession(sessionID string) bool {
@@ -143,16 +159,52 @@ func (r *Runtime) BindBotRcSession(ctx context.Context, userID string, sub botco
 	if sub.Kind != "" && sub.Kind != botcontract.KindBot {
 		return sub.SessionID, nil
 	}
-	sessionID := r.resolveRcBotSessionID(userID, sub.Key, sub.SessionID)
+	roleMeta, _ := r.loadRoleMeta(ctx, userID, sub.Key)
+	fixedRole := roleMeta != nil && isFixedRoleExecutorType(roleMeta.ExecutorType)
+	candidate := sub.SessionID
+	if fixedRole && strings.TrimSpace(roleMeta.SessionID) != "" {
+		candidate = roleMeta.SessionID
+	}
+	sessionID := r.resolveRcBotSessionID(userID, sub.Key, candidate)
 	cacheKey := userID + "\x00" + sub.Key + "\x00" + sessionID
 	if sub.SessionID == sessionID {
 		if _, ok := r.boundRcBots.Load(cacheKey); ok {
 			return sessionID, nil
 		}
 	}
-	spec := r.withColleagueTrack(buildRcWorkerSpec(sessionID, botcontract.DispatchRequest{
+	if fixedRole {
+		// 固定角色（claude_native / oneshot_agent / webapp_claude）：轨道与 Spec 由角色派发
+		// buildRoleWorkerSpec 维护；批绑定只登记 sessionID/缓存，绝不把执行轨道改写为 bunny，
+		// 也不覆盖既有 WebappExecutor 绑定。
+		r.markRCSession(sessionID)
+		r.markNonBunnySession(sessionID)
+		if sub.SessionID != sessionID {
+			cur := sub
+			if latest, ok, err := r.findSubject(ctx, userID, sub.Key); err == nil && ok {
+				cur = latest
+			}
+			cur.SessionID = sessionID
+			if err := r.st.UpsertSubjectSpec(ctx, userID, cur); err != nil {
+				return sub.SessionID, err
+			}
+			_, _ = r.st.UpsertSubjects(ctx, userID, []botcontract.Subject{cur})
+		}
+		r.boundRcBots.Store(cacheKey, struct{}{})
+		return sessionID, nil
+	}
+	existingSpec, gerr := r.botWorkerExec.Get(ctx, sessionID)
+	if gerr != nil && !errors.Is(gerr, sessionapi.ErrNotFound) {
+		return sub.SessionID, gerr
+	}
+	spec := buildRcWorkerSpec(sessionID, botcontract.DispatchRequest{
 		Species: sub.Species, Name: sub.Name, Role: sub.Role,
-	}, sub.Key, "", r.cfg.Cwd))
+	}, sub.Key, "", r.cfg.Cwd)
+	if gerr == nil && strings.TrimSpace(existingSpec.ExecutionTrack) != "" {
+		// 已有会话保留原执行轨道，避免桌面批绑定把用户/角色选定的轨道悄悄改写。
+		spec = r.withColleagueTrackFor(spec, existingSpec.ExecutionTrack)
+	} else {
+		spec = r.withColleagueTrack(spec)
+	}
 	if err := ensureSessionSpecWith(ctx, r.botWorkerExec, spec); err != nil {
 		return sub.SessionID, err
 	}

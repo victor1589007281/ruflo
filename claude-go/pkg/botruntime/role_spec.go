@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/botcontract"
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
 )
 
@@ -158,6 +159,49 @@ func buildRoleWorkerSpec(sessionID string, req botcontract.DispatchRequest, subj
 		spec.Budget = cloneBudgetContract(req.Budget)
 		spec.MaxTurns = req.Budget.LegacyMaxTurns()
 		spec.MaxTokens = req.Budget.LegacyMaxTokens()
+	}
+	return spec
+}
+
+// buildFixedRoleSpecFromMeta 按 bot_role_meta 重建固定角色 Spec，供空闲 nudge/自愈使用：
+// 始终钉死 executionTrack=rc 与角色 executor，不复用同事 bunny 默认轨道。
+func (r *Runtime) buildFixedRoleSpecFromMeta(sessionID string, sub botcontract.Subject, meta *roleMetaRow, subjectKey, cwd string) sessionapi.Spec {
+	execType := ""
+	if meta != nil {
+		execType = strings.ToLower(strings.TrimSpace(meta.ExecutorType))
+	}
+	webappClaude := execType == "webapp_claude"
+	req := botcontract.DispatchRequest{
+		Species:      sub.Species,
+		Name:         sub.Name,
+		Role:         sub.Role,
+		ExecutorType: execType,
+	}
+	modelAlias := ""
+	if meta != nil {
+		req.AgentName = meta.AgentName
+		req.MaxTurns = meta.MaxTurns
+		req.MaxTokens = meta.MaxTokens
+		req.TimeoutSec = meta.TimeoutSec
+		req.SessionPolicy = meta.SessionPolicy
+		req.PermMode = meta.PermMode
+		req.ToolProfile = meta.ToolProfile
+		req.AllowedTools = append([]string(nil), meta.AllowedTools...)
+		req.MaxTurnsUnlimited = meta.MaxTurnsUnlimited
+		if meta.Budget != nil {
+			req.Budget = cloneBudgetContract(meta.Budget)
+		} else if meta.MaxTurnsUnlimited {
+			if rb, err := looseFlatBudget(meta.MaxTurns, meta.TimeoutSec, meta.MaxTokens, true, budget.SourceRoleMeta); err == nil {
+				req.Budget = rb
+			}
+		}
+		modelAlias = strings.TrimSpace(meta.ModelAlias)
+	}
+	spec := buildRoleWorkerSpec(sessionID, req, subjectKey, modelAlias, cwd, false, webappClaude)
+	spec.PermissionMode = resolveRolePermMode(req.PermMode, webappClaude, r.cfg.PermissionMode)
+	spec.AllowedTools = mergeRoleAllowedTools(req.AllowedTools)
+	if spec.ToolProfile == "" {
+		spec.ToolProfile = resolveRoleToolProfile(spec.AllowedTools)
 	}
 	return spec
 }
