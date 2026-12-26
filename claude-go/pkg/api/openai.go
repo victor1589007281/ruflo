@@ -229,10 +229,27 @@ func anthropicMessageToOpenAI(msg types.APIMessage, reasoningPlayback string) ([
 func userBlocksToOpenAI(blocks []types.ContentBlock) ([]openAIMessage, error) {
 	var out []openAIMessage
 	var parts []openAIContentPart
+	// tool_result 里的图片: chat/completions 的 tool 消息只收文本, 图片必须
+	// 拆出来随末尾唯一一条 user 消息发送, 且不能插在多条 tool 消息之间
+	// (OpenAI 要求 tool 消息紧跟在 assistant tool_calls 之后)。
+	var toolImages []openAIContentPart
 	for _, b := range blocks {
 		switch b.Type {
 		case types.ContentBlockToolResult:
-			out = append(out, openAIMessage{Role: "tool", ToolCallID: b.ToolUseID, Content: b.Content})
+			text, images := splitToolResultForTranslation(b)
+			if len(images) > 0 {
+				if strings.TrimSpace(text) == "" {
+					text = "(tool result image attached)"
+				}
+				for _, url := range images {
+					if url != "" {
+						toolImages = append(toolImages, openAIImagePart(url))
+					}
+				}
+				out = append(out, openAIMessage{Role: "tool", ToolCallID: b.ToolUseID, Content: text})
+			} else {
+				out = append(out, openAIMessage{Role: "tool", ToolCallID: b.ToolUseID, Content: b.Content})
+			}
 		case types.ContentBlockText:
 			if b.Text != "" {
 				parts = append(parts, openAIContentPart{Type: "text", Text: b.Text})
@@ -275,7 +292,10 @@ func userBlocksToOpenAI(blocks []types.ContentBlock) ([]openAIMessage, error) {
 			return nil, fmt.Errorf("openai: user 消息含 chat/completions 协议不支持的块类型 %q (PDF/文件请用 anthropic 协议模型)", b.Type)
 		}
 	}
-	if len(parts) > 0 {
+	if len(toolImages) > 0 {
+		merged := append(toolImages, parts...)
+		out = append(out, openAIMessage{Role: "user", Content: merged})
+	} else if len(parts) > 0 {
 		out = append(out, openAIMessage{Role: "user", Content: parts})
 	}
 	return out, nil

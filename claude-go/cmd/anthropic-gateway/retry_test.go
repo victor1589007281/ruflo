@@ -317,3 +317,29 @@ func hasRetryStatus(list []int, code int) bool {
 	}
 	return false
 }
+
+// TestProxyPassthroughPromptTooLongNotRetried: 400 + context_length_exceeded 是确定性
+// 请求错误, 即使 400 在默认可重试集合里也不能重试; 预读的 body 必须原样回放给客户端。
+func TestProxyPassthroughPromptTooLongNotRetried(t *testing.T) {
+	const errBody = `{"error":{"code":"context_length_exceeded","message":"prompt is too long: 1200000 tokens"}}`
+	var calls int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, errBody)
+	}))
+	defer up.Close()
+
+	g := retryTestGateway(t, up.URL, modelconfig.ModelConfig{})
+	rec := runPassthrough(g, passthroughBody())
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("want status 400, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != errBody {
+		t.Fatalf("预读后 body 应原样回放:\n want=%s\n got=%s", errBody, rec.Body.String())
+	}
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Fatalf("prompt_too_long 不应重试: calls=%d", n)
+	}
+}

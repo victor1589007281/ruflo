@@ -101,6 +101,12 @@ type ContentBlock struct {
 	raw     string
 	unknown string
 	snap    string
+
+	// toolResultRaw 保存 tool_result.content 为数组形态时的原始 JSON (仅 string
+	// 承载, 保持 ContentBlock 的可比较性)。翻译层重建多模态工具结果 (文本+图片)
+	// 时需要结构化 parts; 用 string 保存并按需解析, 不改变 Content 的旧扁平化行为
+	// 与出站 roundtrip 字节。
+	toolResultRaw string
 }
 
 // contentBlockKnownKeys 列出 ContentBlock 认识的 JSON 字段名。
@@ -185,7 +191,7 @@ func (c ContentBlock) MarshalJSON() ([]byte, error) {
 // 这里对 content 字段做 string | array 兼容：数组时抽取各块的 text 字段并以
 // 换行拼接，无法识别的块则回退为 JSON 文本，保证翻译层不因形态差异而失败。
 func (c *ContentBlock) UnmarshalJSON(data []byte) error {
-	c.raw, c.unknown, c.snap = "", "", ""
+	c.raw, c.unknown, c.snap, c.toolResultRaw = "", "", "", ""
 	type rawBlock struct {
 		Type      ContentBlockType `json:"type"`
 		Text      string           `json:"text"`
@@ -216,6 +222,9 @@ func (c *ContentBlock) UnmarshalJSON(data []byte) error {
 	c.Data = r.Data
 	c.Source = r.Source
 	c.Content = decodeToolResultContent(r.Content)
+	if trimmedContent := strings.TrimSpace(string(r.Content)); strings.HasPrefix(trimmedContent, "[") {
+		c.toolResultRaw = trimmedContent
+	}
 
 	// 原始字节快照: 只有对象形态的块才需要往返保真 (null 等退化输入保持历史行为)。
 	trimmed := strings.TrimSpace(string(data))
@@ -241,6 +250,49 @@ func (c *ContentBlock) UnmarshalJSON(data []byte) error {
 		c.snap = string(known)
 	}
 	return nil
+}
+
+// ToolResultContentParts 返回数组形态 tool_result.content 的结构化内容块。
+// 仅用于翻译层区分文本与图片 (例如 Responses 的 function_call_output 多模态
+// output); 历史调用方继续读扁平化后的 Content 字段, 行为不变。
+func (c ContentBlock) ToolResultContentParts() []ContentBlock {
+	if c.toolResultRaw == "" {
+		return nil
+	}
+	return decodeToolResultParts(json.RawMessage(c.toolResultRaw))
+}
+
+// decodeToolResultParts 解析数组形态 tool_result.content 为结构化内容块。
+// 字符串项按 text 块处理; 对象项按 ContentBlock 解析 (保留 source 等媒体字段);
+// 无 type 但带 text 的对象按 text 处理; 其它非法项跳过。解析不出任何块返回 nil,
+// 让调用方回退旧的 Content 字符串路径。
+func decodeToolResultParts(raw json.RawMessage) []ContentBlock {
+	var arr []json.RawMessage
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return nil
+	}
+	var parts []ContentBlock
+	for _, item := range arr {
+		var es string
+		if err := json.Unmarshal(item, &es); err == nil {
+			parts = append(parts, ContentBlock{Type: ContentBlockText, Text: es})
+			continue
+		}
+		var cb ContentBlock
+		if err := json.Unmarshal(item, &cb); err == nil {
+			if cb.Type == "" && cb.Text != "" {
+				cb.Type = ContentBlockText
+			}
+			if cb.Type == "" {
+				continue
+			}
+			parts = append(parts, cb)
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return parts
 }
 
 // decodeToolResultContent 把 tool_result.content 的 string | array | object 形态

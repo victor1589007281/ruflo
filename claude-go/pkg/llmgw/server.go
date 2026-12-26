@@ -846,7 +846,7 @@ func (s *Server) handleResponsesWSTranslated(
 		// WS 未产出任何内容前失败 → 同一 route 的 HTTP /responses 回退重发全量。
 		// 这是 CLI/sdk 走 /messages 非流式时的兜底: 除 WS 观测外, 与 WS 成功
 		// 路径的响应形状完全一致 (CollectResponsesHTTP 复用同一个解析器)。
-		if err != nil && !turn.Committed && ctx.Err() == nil {
+		if err != nil && !turn.Committed && ctx.Err() == nil && !api.IsPromptTooLongError(err) {
 			if fb, ferr := api.CollectResponsesHTTP(ctx, s.clientFor(rt), rt.BaseURL, rt.APIKey, cfg.SessionID, req); ferr == nil {
 				resp, err = fb, nil
 				rec.WSMode = "http_fallback"
@@ -862,6 +862,10 @@ func (s *Server) handleResponsesWSTranslated(
 				rec.Err = "canceled: " + err.Error()
 				rec.DurMS = time.Since(start).Milliseconds()
 				s.writeLog(rec)
+				return
+			}
+			if api.IsPromptTooLongError(err) {
+				s.failType(w, rec, http.StatusBadRequest, "invalid_request_error", api.PromptTooLongMessage(err))
 				return
 			}
 			s.fail(w, rec, http.StatusBadGateway, "upstream ws: "+err.Error())
@@ -954,7 +958,7 @@ func (s *Server) handleResponsesWSTranslated(
 	// 与池内"增量→全量"不同, 这里换的是传输层 (握手被拒、连接被单方面关闭、
 	// 升级失败)。边界仍是 Committed: runTurn 会把所有 delta 缓冲到首个正文,
 	// 未提交时 writeEvent 连响应头都还没写, 因此回退不会产生重复的流首。
-	if err != nil && !res.Committed && ctx.Err() == nil {
+	if err != nil && !res.Committed && ctx.Err() == nil && !api.IsPromptTooLongError(err) {
 		if ferr := api.StreamResponsesHTTP(ctx, s.clientFor(rt), rt.BaseURL, rt.APIKey, cfg.SessionID, req, writeEvent); ferr == nil {
 			err = nil
 			rec.WSMode = "http_fallback"
@@ -975,14 +979,24 @@ func (s *Server) handleResponsesWSTranslated(
 				s.writeLog(rec)
 				return
 			}
+			if api.IsPromptTooLongError(err) {
+				s.failType(w, rec, http.StatusBadRequest, "invalid_request_error", api.PromptTooLongMessage(err))
+				return
+			}
 			s.fail(w, rec, http.StatusBadGateway, "upstream ws: "+err.Error())
 			return
 		}
 		// 已经流出部分事件: 按 Anthropic SSE 的形状补一个 error 事件,
 		// 再走正常收尾 (message_stop + [DONE]), 让客户端能收干净。
+		errType := "gateway_error"
+		errMsg := err.Error()
+		if api.IsPromptTooLongError(err) {
+			errType = "invalid_request_error"
+			errMsg = api.PromptTooLongMessage(err)
+		}
 		errData, _ := json.Marshal(map[string]any{
 			"type":  "error",
-			"error": map[string]string{"type": "gateway_error", "message": err.Error()},
+			"error": map[string]string{"type": errType, "message": errMsg},
 		})
 		fmt.Fprintf(bw, "event: error\ndata: %s\n\n", errData)
 		bw.Flush()

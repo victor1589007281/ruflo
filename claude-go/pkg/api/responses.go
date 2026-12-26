@@ -194,10 +194,32 @@ func responsesFunctionCall(id, name, arguments string) responsesInputItem {
 	})
 }
 
-// responsesFunctionCallOutput 工具结果 item。
+// responsesFunctionCallOutput 工具结果 item (纯文本/旧路径)。
 func responsesFunctionCallOutput(callID, output string) responsesInputItem {
 	return responsesItem(map[string]interface{}{
 		"type": "function_call_output", "call_id": callID, "output": output,
+	})
+}
+
+// responsesFunctionCallOutputMultimodal 多模态工具结果 item。
+//
+// 上游 Responses API 接受 function_call_output.output 为内容块数组
+// (input_text / input_image)。图片必须以 input_image 传递, 不能把 base64
+// 当纯文本塞进 output 字符串 —— 那会被按字符 tokenize, 一张图就能吃掉数十万
+// token 并触发 context_length_exceeded。
+func responsesFunctionCallOutputMultimodal(callID, text string, images []string) responsesInputItem {
+	content := make([]map[string]interface{}, 0, len(images)+1)
+	if strings.TrimSpace(text) == "" {
+		text = "(tool result image attached)"
+	}
+	content = append(content, map[string]interface{}{"type": "input_text", "text": text})
+	for _, url := range images {
+		if url != "" {
+			content = append(content, map[string]interface{}{"type": "input_image", "image_url": url})
+		}
+	}
+	return responsesItem(map[string]interface{}{
+		"type": "function_call_output", "call_id": callID, "output": content,
 	})
 }
 
@@ -448,8 +470,13 @@ func anthropicMessageToResponses(msg types.APIMessage) ([]responsesInputItem, er
 	for _, b := range blocks {
 		switch b.Type {
 		case types.ContentBlockToolResult:
-			// 工具结果 → function_call_output item (立即 append, 它在对话中排助手工具调用之后)
-			out = append(out, responsesFunctionCallOutput(b.ToolUseID, b.Content))
+			// 工具结果 → function_call_output item (立即 append, 它在对话中排助手工具调用之后)。
+			// 含图片时走多模态 output 数组; 纯文本保持旧的字符串 output 形状不变。
+			if text, images := splitToolResultForTranslation(b); len(images) > 0 {
+				out = append(out, responsesFunctionCallOutputMultimodal(b.ToolUseID, text, images))
+			} else {
+				out = append(out, responsesFunctionCallOutput(b.ToolUseID, b.Content))
+			}
 		case types.ContentBlockText:
 			if b.Text != "" {
 				parts = append(parts, b.Text)
@@ -590,7 +617,7 @@ func parseOpenAIResponsesResponse(model string, raw []byte) (types.APIResponse, 
 	}
 	if r.Error != nil {
 		if contextLengthExceeded(r.Error.Code, r.Error.Message) {
-			return types.APIResponse{}, fmt.Errorf("prompt is too long: %s (%s)", r.Error.Message, r.Error.Code)
+			return types.APIResponse{}, NewPromptTooLongError(fmt.Sprintf("%s (%s)", r.Error.Message, r.Error.Code))
 		}
 		return types.APIResponse{}, fmt.Errorf("responses 错误(%s): %s", r.Error.Code, r.Error.Message)
 	}

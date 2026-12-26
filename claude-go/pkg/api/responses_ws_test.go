@@ -42,6 +42,12 @@ type fakeConsole struct {
 	connections int32
 	// headers 每次建连记录的握手请求头。
 	headers []http.Header
+	// failCode/failMessage 非空时每个收到的帧都回该协议错误 (受 mu 保护)。
+	failCode    string
+	failMessage string
+	// httpRequests 记录到达 /responses 的全部 HTTP 请求 (含 WS 握手与 HTTP 回退),
+	// 用来断言 prompt_too_long 不触发 HTTP 回退。
+	httpRequests int32
 }
 
 // setTurnDelay 设置在收到帧后延迟多久才回应, 并在回应前回调 hook。
@@ -50,6 +56,12 @@ func (f *fakeConsole) setTurnDelay(d time.Duration, hook func()) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.delay, f.frameHook = d, hook
+}
+
+func (f *fakeConsole) setFail(code, msg string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failCode, f.failMessage = code, msg
 }
 
 type fakeFrame struct {
@@ -89,6 +101,7 @@ func (f *fakeConsole) snapshotHeaders() []http.Header {
 }
 
 func (f *fakeConsole) handle(w http.ResponseWriter, r *http.Request) {
+	atomic.AddInt32(&f.httpRequests, 1)
 	f.mu.Lock()
 	f.headers = append(f.headers, r.Header.Clone())
 	f.mu.Unlock()
@@ -126,12 +139,17 @@ func (f *fakeConsole) handle(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.frames = append(f.frames, fr)
 		delay, hook := f.delay, f.frameHook
+		failCode, failMsg := f.failCode, f.failMessage
 		f.mu.Unlock()
 		if hook != nil {
 			hook()
 		}
 		if delay > 0 {
 			time.Sleep(delay)
+		}
+		if failCode != "" {
+			_ = fail(failCode, failMsg)
+			continue
 		}
 
 		if fr.PreviousResponseID != "" {
@@ -1760,6 +1778,8 @@ func TestResponsesWS_ClassifyFailure(t *testing.T) {
 		{&ResponsesStreamError{Type: "error", Code: "previous_response_not_found"}, "previous_response_not_found"},
 		{&ResponsesStreamError{Type: "error", Code: "websocket_connection_limit_reached"}, "connection_limit"},
 		{&ResponsesStreamError{Type: "invalid_request_error", Code: "invalid_request"}, "invalid_request"},
+		{&ResponsesStreamError{Type: "invalid_request_error", Code: "context_length_exceeded", Message: "prompt is too long"}, "context_length_exceeded"},
+		{&ResponsesStreamError{Type: "error", Code: "prompt_too_long", Message: "prompt too long"}, "context_length_exceeded"},
 		{&wsConnError{websocket.ErrReadLimit}, "message_too_large"},
 		{context.DeadlineExceeded, "timeout"},
 	}
@@ -1942,5 +1962,93 @@ func TestResponsesWS_RunTurnReconnectForcesFull(t *testing.T) {
 	if frames[0].PreviousResponseID != "" || len(frames[0].Input) != 3 {
 		t.Fatalf("帧应为全量 3 items 且无 previous_response_id: prev=%q input=%d",
 			frames[0].PreviousResponseID, len(frames[0].Input))
+	}
+}
+
+// TestResponsesWS_PromptTooLongNoRetry: 上下文超限时既不能重建连接全量重试,
+// 也不能回退 HTTP (同一份超长上下文再打一遍只会放大故障), 且错误必须可被
+// IsPromptTooLongError 识别供上层紧急压缩。
+func TestResponsesWS_PromptTooLongNoRetry(t *testing.T) {
+	f := newFakeConsole(t)
+	pool := NewResponsesWSPool()
+
+	// 首轮成功建立会话; 第二轮上游对增量帧返回 context_length_exceeded。
+	if _, _, err := runTurn(t, pool, f, userReq(textMsg("user", "hello"))); err != nil {
+		t.Fatalf("turn1: %v", err)
+	}
+	f.setFail("context_length_exceeded", "prompt is too long: maximum context length exceeded")
+	res, _, err := runTurn(t, pool, f, userReq(
+		textMsg("user", "hello"),
+		textMsg("assistant", "items=1"),
+		textMsg("user", "again"),
+	))
+	if err == nil || !IsPromptTooLongError(err) {
+		t.Fatalf("want prompt-too-long error, got %v", err)
+	}
+	if res.FailureClass != "context_length_exceeded" {
+		t.Fatalf("failure class=%q, want context_length_exceeded", res.FailureClass)
+	}
+	if got := len(f.snapshot()); got != 2 {
+		t.Fatalf("PTL 不应全量重试: frames=%d, want 2 (turn1 + turn2)", got)
+	}
+	if got := atomic.LoadInt32(&f.connections); got != 1 {
+		t.Fatalf("PTL 不应重建连接: connections=%d, want 1", got)
+	}
+}
+
+// TestResponsesWSClient_PromptTooLongNoHTTPFallback: Client 流式/非流式 WS 分支
+// 收到 PTL 时都不再回退 HTTP, 即使 RetryStatuses 显式包含 400。
+func TestResponsesWSClient_PromptTooLongNoHTTPFallback(t *testing.T) {
+	f := newFakeConsole(t)
+	f.setFail("context_length_exceeded", "prompt is too long: too many tokens")
+	c := NewClient(f.server.URL, "k", "m")
+	c.Protocol = ProtocolOpenAIResponsesWS
+	c.WSPool = NewResponsesWSPool()
+	c.RetryStatuses = []int{400, 500, 502, 503, 529}
+	eventCh, errCh := c.StreamMessage(context.Background(),
+		[]types.APIMessage{textMsg("user", "hi")}, nil, nil, 64)
+	var gotErr error
+	evCh, erCh := eventCh, errCh
+	for evCh != nil || erCh != nil {
+		select {
+		case _, ok := <-evCh:
+			if !ok {
+				evCh = nil
+			}
+		case err, ok := <-erCh:
+			if !ok {
+				erCh = nil
+				continue
+			}
+			if err != nil {
+				gotErr = err
+			}
+		}
+	}
+	if gotErr == nil || !IsPromptTooLongError(gotErr) {
+		t.Fatalf("stream want prompt-too-long error, got %v", gotErr)
+	}
+	if got := len(f.snapshot()); got != 1 {
+		t.Fatalf("stream PTL 不应重试: frames=%d, want 1", got)
+	}
+	if got := atomic.LoadInt32(&f.httpRequests); got != 1 {
+		t.Fatalf("stream PTL 不应回退 HTTP: http requests=%d, want 1", got)
+	}
+
+	f2 := newFakeConsole(t)
+	f2.setFail("context_length_exceeded", "prompt is too long: too many tokens")
+	c2 := NewClient(f2.server.URL, "k", "m")
+	c2.Protocol = ProtocolOpenAIResponsesWS
+	c2.WSPool = NewResponsesWSPool()
+	c2.RetryStatuses = []int{400, 500, 502, 503, 529}
+	if _, err := c2.SendMessage(context.Background(),
+		[]types.APIMessage{textMsg("user", "hi")}, nil, nil, 64); err == nil || !IsPromptTooLongError(err) {
+		t.Fatalf("non-stream want prompt-too-long error, got %v", err)
+	}
+	if got := len(f2.snapshot()); got != 1 {
+		t.Fatalf("non-stream PTL 不应重试: frames=%d, want 1", got)
+	}
+	if got := atomic.LoadInt32(&f2.httpRequests); got != 1 {
+		t.Fatalf("non-stream PTL 不应回退 HTTP: http requests=%d, want 1", got)
 	}
 }
