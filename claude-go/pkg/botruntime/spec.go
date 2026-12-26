@@ -178,6 +178,10 @@ func buildWorkerSpec(sessionID string, req botcontract.DispatchRequest, subjectK
 }
 
 func (r *Runtime) buildSuperBotSpec(contextSummary string) sessionapi.Spec {
+	return r.buildSuperBotSpecForModel(contextSummary, r.defaultSuperBotModelAlias())
+}
+
+func (r *Runtime) buildSuperBotSpecForModel(contextSummary, modelAlias string) sessionapi.Spec {
 	allowed := append([]string(nil), superBotAllowedTools...)
 	prompt := `你是 Super Bot·头狼，超级同事桌面的中枢。
 用中文简洁、直接地回复用户，像一个靠谱的工程搭档而不是客服机器人。
@@ -210,7 +214,7 @@ webapp 项目管理纪律（头狼直管）：
 		Name:           "Super Bot·头狼",
 		SystemPrompt:   prompt,
 		Cwd:            r.cfg.Cwd,
-		ModelAlias:     r.cfg.ModelAlias,
+		ModelAlias:     modelAlias,
 		AllowedTools:   &allowed,
 		ToolProfile:    "chat",
 		PermissionMode: permMode,

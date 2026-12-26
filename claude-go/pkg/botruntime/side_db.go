@@ -92,6 +92,10 @@ func (r *Runtime) sideDBConn(ctx context.Context) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if _, err := db.ExecContext(cctx, superBotConfigDDL); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	// 旧库平滑升级：为已存在的 bot_role_meta 补 cwd / budget_json / max_turns_unlimited 列（重复列报错忽略）。
 	for _, alter := range []string{
 		`ALTER TABLE bot_role_meta ADD COLUMN cwd TEXT NOT NULL DEFAULT ''`,

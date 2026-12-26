@@ -895,8 +895,12 @@ func (r *Runtime) RunSuperBotTurn(ctx context.Context, userID, userText string, 
 
 	sessionID := botcontract.SuperBotSessionID
 	installBotSuperToolsHook()
+	modelAlias, err := r.effectiveSuperBotModelAlias(ctx)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("botruntime: 解析 Super Bot 模型配置失败: %w", err)
+	}
 	summary := r.buildSuperBotContextSummary(ctx, userID, contextKeys)
-	spec := r.buildSuperBotSpec(summary)
+	spec := r.buildSuperBotSpecForModel(summary, modelAlias)
 	if err := r.ensureSessionSpec(ctx, spec); err != nil {
 		return "", nil, nil, err
 	}
@@ -910,7 +914,7 @@ func (r *Runtime) RunSuperBotTurn(ctx context.Context, userID, userText string, 
 		SessionID:  sessionID,
 		State:      botcontract.RunStateQueued,
 		Prompt:     userText,
-		ModelAlias: r.cfg.ModelAlias,
+		ModelAlias: modelAlias,
 		Attempt:    1,
 		FenceToken: 1,
 		CreatedAt:  now,

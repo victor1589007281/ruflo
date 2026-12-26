@@ -29,6 +29,8 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("POST /api/bot/roles/bind-native", s.handleBindNativeRole)
 	mux.HandleFunc("POST /api/bot/roles/migration-preview", s.handleRoleMigrationPreview)
 	mux.HandleFunc("POST /api/bot/roles/migrate", s.handleRoleMigrate)
+	mux.HandleFunc("GET /api/bot/superbot/config", s.handleGetSuperBotConfig)
+	mux.HandleFunc("PUT /api/bot/superbot/config", s.handlePutSuperBotConfig)
 
 	mux.HandleFunc("GET /api/bot/subjects", s.handleSubjects)
 	mux.HandleFunc("GET /api/bot/subjects/{key}", s.handleSubjectDetail)
