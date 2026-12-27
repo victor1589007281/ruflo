@@ -43,6 +43,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/metrics"
 	"github.com/anthropic/claude-go/pkg/permissions"
 	"github.com/anthropic/claude-go/pkg/prompt"
+	"github.com/anthropic/claude-go/pkg/runaway"
 	"github.com/anthropic/claude-go/pkg/sandbox"
 	"github.com/anthropic/claude-go/pkg/termreason"
 	"github.com/anthropic/claude-go/pkg/tool"
@@ -50,6 +51,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/trace"
 	"github.com/anthropic/claude-go/pkg/types"
 	"github.com/anthropic/claude-go/pkg/weakmodel"
+	"github.com/anthropic/claude-go/pkg/workstate"
 )
 
 // 断路器常量已迁移到 internal_hook 包: MaxConsecutiveErrors, MicroCompactMaxChars, MessageCompactChars
@@ -155,6 +157,18 @@ type QueryEngine struct {
 
 	// lastTurnCount 最近一次 queryLoop 已推进的模型轮数（e.mu 保护），供 RC 回合如实上报 numTurns。
 	lastTurnCount int
+
+	// ==================== Dynamic Workflow 运行时观测状态 (obsMu 保护) ====================
+	// 前缀冻结快照跨 run 保留 (会话级)；auto-handoff/runaway/goal 统计按最近一次
+	// queryLoop 覆盖；working-state 账本实例跨 run 保留。
+	obsMu            sync.Mutex
+	prefix           prefixFreezeState
+	prefixStats      types.PrefixFreezeStats
+	autoHandoffStats types.AutoHandoffStats
+	runawayStats     types.RunawayStats
+	goalStats        types.GoalContinuationStats
+	wsCounters       workingStateCounters
+	workLedger       *workstate.Ledger
 
 	// ========== 运行中入站通道 (21.8.12 P5 / D6-3 缺口 2 级 2) ==========
 	//
@@ -538,6 +552,33 @@ type Config struct {
 	// 判定时机放在 PhasePreRequest 之后: AutoModeHook 在该 phase 置位 plan flag,
 	// 首个规划回合 (TurnCount==0) 也能命中 plan 客户端。
 	PlanClient *api.Client
+
+	// ==================== Dynamic Workflow 运行时优化/观测 (默认全关) ====================
+	// 这些开关只影响提示尾部注入、调用前装配或观测计数，不改变 token 预算、
+	// 并发上限或模型路由。调用方按需在子代理 (Dynamic Workflow) 上显式启用。
+
+	// FreezePrefix 启用会话级前缀冻结：首个请求的 system prompt + 工具表被冻结，
+	// 后续匹配回合复用同一份冻结切片；模型/提示词/工具变化或显式 InvalidatePrefix
+	// 才会产生新 epoch 并记录原因 (纯观测，不改变工具权限)。
+	FreezePrefix bool
+	// AutoHandoff 在上下文或工具调用数达到阈值时，主动撤掉工具并注入 handoff
+	// 提示，让本轮以文本/结构化 handoff 收口 (下一新 agent 可续做)。
+	AutoHandoff bool
+	// AutoHandoffContextTokens 触发自动 handoff 的上下文 token 阈值 (0=默认 70000; <0=关闭该维度)。
+	AutoHandoffContextTokens int
+	// AutoHandoffToolCalls 触发自动 handoff 的工具调用数阈值 (0=默认 60; <0=关闭该维度)。
+	AutoHandoffToolCalls int
+	// WorkingState 启用运行级工作状态账本：注册的 working_state 工具可写，
+	// 引擎在每轮请求前把全量/增量状态块追加到消息尾部 (压缩后自动重注全量)。
+	WorkingState bool
+	// RunawayGuard 启用轮内失控守卫：重复相同工具调用、连续无进展工具轮、
+	// 重复最终回复时追加短提醒，拒绝文本优先不触发。
+	RunawayGuard bool
+	// GoalContinuation 启用以目标为导向的续做：开局注入一次目标契约，存在
+	// 未完成 todo 且模型提前收口时注入短提示续做 (有上限，不无限循环)。
+	GoalContinuation bool
+	// GoalContinuationMax 目标续做最大次数 (0=默认 2)。
+	GoalContinuationMax int
 }
 
 // toolExposed 报告某工具能否暴露给模型并执行: 先过 DisabledTools 黑名单, 再过 AllowedTools 白名单。
@@ -1729,7 +1770,7 @@ func resolveTurnLimits(cfgMaxTurns, cfgMaxTokens int, ov RunOverrides) (int, int
 //	      错误是否可重试, 因此上限必须留够瞬态抖动 (如 429) 的余地。
 //	设计权衡：模型切换以"回合"为粒度而不是以"请求"为粒度, 用一次可能的切换成本换同模型
 //	      连续回合的前缀 KV 缓存命中。
-func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, ch chan<- types.Message, streamCh chan<- types.StreamEvent) ([]types.Message, types.Terminal) {
+func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, ch chan<- types.Message, streamCh chan<- types.StreamEvent) (outMessages []types.Message, outTerminal types.Terminal) {
 	// P1 观测面落盘 (hook 选择 / 工具结果截断): 在 ctx 上叠加 transcript 观测者,
 	// 原有 ndjson 观测者保持不变。没有扩展能力的存储类型直接跳过。
 	ctx = e.attachTranscriptObservers(ctx)
@@ -1763,6 +1804,92 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 	// 这里管"没交首节点就结束"。
 	defer func() { e.edgAuditOpenGraphOnEnd(ctx, edgState) }()
 	planSubmissions := 0
+
+	// Dynamic Workflow 运行时优化/观测 (默认关闭; 只追加尾部提示与计数, 不改预算/并发/路由)。
+	var runawayGuard *runaway.Guard
+	if e.Config.RunawayGuard {
+		runawayGuard = runaway.New(runaway.Config{})
+	}
+	autoHandoffTriggered := false
+	autoHandoffReason := ""
+	autoHandoffTurn := 0
+	autoHandoffNoticeBytes := 0
+	autoHandoffContextTokens := 0
+	autoHandoffToolCalls := 0
+	lastContextTokens := 0
+	goalKickoffInjected := false
+	goalKickoffBytes := 0
+	goalContinuations := 0
+	goalRefusalSeen := false
+	goalSource := ""
+	if e.Config.GoalContinuation {
+		goalSource = extractGoalSource(messages)
+	}
+	wsNeedsFull := true
+	wsLastRev := int64(0)
+	wsSeenCompactions, _ := e.Compactor.Stats()
+	defer func() {
+		if e.Config.AutoHandoff || autoHandoffTriggered {
+			ctxTh, toolTh := e.autoHandoffThresholds()
+			contextTokens := lastContextTokens
+			toolCalls := toolCallsUsed
+			if autoHandoffTriggered {
+				contextTokens = autoHandoffContextTokens
+				toolCalls = autoHandoffToolCalls
+			}
+			st := types.AutoHandoffStats{
+				Enabled:           e.Config.AutoHandoff,
+				Triggered:         autoHandoffTriggered,
+				Reason:            autoHandoffReason,
+				ContextTokens:     contextTokens,
+				ToolCalls:         toolCalls,
+				ContextThreshold:  ctxTh,
+				ToolCallThreshold: toolTh,
+				Turn:              autoHandoffTurn,
+				NoticeBytes:       autoHandoffNoticeBytes,
+			}
+			if autoHandoffTriggered {
+				st.Completed = outTerminal.Reason == "completed"
+			}
+			e.publishAutoHandoff(st)
+		}
+		if e.Config.RunawayGuard && runawayGuard != nil {
+			e.publishRunaway(observeRunawayStats(true, runawayGuard.Stats()))
+		}
+		if e.Config.GoalContinuation {
+			openTodos := 0
+			e.obsMu.Lock()
+			led := e.workLedger
+			e.obsMu.Unlock()
+			if led != nil {
+				openTodos = led.Stats().OpenTodos
+			}
+			maxCont := e.goalContinuationMax()
+			gst := types.GoalContinuationStats{
+				Enabled:            true,
+				KickoffInjected:    goalKickoffInjected,
+				KickoffBytes:       goalKickoffBytes,
+				Continuations:      goalContinuations,
+				ShortHints:         goalContinuations,
+				MaxContinuations:   maxCont,
+				RemainingOpenTodos: openTodos,
+			}
+			switch {
+			case outTerminal.Reason != "completed":
+				gst.StopReason = outTerminal.Reason
+			case goalRefusalSeen && openTodos > 0:
+				gst.StopReason = "refusal"
+			case openTodos == 0:
+				gst.GoalCompleted = true
+				gst.StopReason = "goal_met"
+			case goalContinuations >= maxCont:
+				gst.StopReason = "continuation_limit"
+			default:
+				gst.StopReason = "open_todos"
+			}
+			e.publishGoal(gst)
+		}
+	}()
 	// 本轮覆盖（Moqi R-H17 / R-H10）：角色路由与单轮上限由 ctx 传入，不写 Config。
 	// 零值覆盖时下面每一个读取点都退回 Config，与改造前逐字节相同。
 	ov, _ := RunOverridesFromContext(ctx)
@@ -1930,6 +2057,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		// ============================================================
 		// PhasePreCompact: BudgetDegrade + AutoCompact + MicroCompact
 		// ============================================================
+		preCompactReplaced := false
 		if e.HookChain != nil {
 			preCompactCtx := &internal_hook.HookContext{
 				Ctx:       ctx,
@@ -1950,6 +2078,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			if preCompactResult != nil {
 				if preCompactResult.Messages != nil {
 					messages = preCompactResult.Messages
+					preCompactReplaced = true
 				}
 				for _, m := range preCompactResult.AppendMsgs {
 					ch <- m
@@ -1975,6 +2104,19 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			// 压缩把上下文换掉了, 这里注入的是"压缩后还想让模型记住什么"——
 			// 典型用途正是把被压掉的约束重新钉回来。丢掉它等于压缩后失忆。
 			messages = e.injectHookContext(messages, hookOut, "PostCompact")
+		}
+
+		// 压缩发生意味着历史里的 working_state 块可能被折叠, 下次注入必须回退为全量。
+		if e.Config.WorkingState {
+			compNow, _ := e.Compactor.Stats()
+			compChanged := compNow > wsSeenCompactions
+			if compChanged {
+				wsSeenCompactions = compNow
+			}
+			if compChanged || preCompactReplaced {
+				wsNeedsFull = true
+				e.noteWorkingStateCompactionReset()
+			}
 		}
 
 		// ============ EDG 快速链: 在模型请求之前确定性推进 ============
@@ -2073,6 +2215,34 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 
 		// (任务指令已在 PhasePreRequest 之前追加, 见上方"稳定/可变分层"一段。)
 
+		// ============ 运行时特性: working_state / goal kickoff (只追加尾部, 不改历史前缀) ============
+		if e.Config.WorkingState {
+			led := e.workingStateLedger()
+			rev := led.Revision()
+			var block string
+			full := false
+			if rev > 0 && wsNeedsFull {
+				block = led.RenderFull(workstate.DefaultRenderMaxBytes)
+				full = true
+			} else if rev > wsLastRev {
+				block = led.RenderDelta(wsLastRev, workstate.DefaultRenderMaxBytes)
+			}
+			if block != "" {
+				messages = append(messages, workingStateNotice(block))
+				e.noteWorkingStateInjection(full, len(block))
+			}
+			if rev > 0 {
+				wsNeedsFull = false
+				wsLastRev = rev
+			}
+		}
+		if e.Config.GoalContinuation && !goalKickoffInjected {
+			goalKickoffInjected = true
+			notice := goalKickoffNotice(goalSource)
+			goalKickoffBytes = len(notice.Content[0].Text)
+			messages = append(messages, notice)
+		}
+
 		// 水位线推进点: 到这里 messages 已经定型, 下面就要发出去。
 		//
 		// 放在所有改写历史的 phase **之后**、StreamMessage **之前**。此刻的
@@ -2153,9 +2323,32 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 				}
 			}
 		}
+		// 自动 handoff 阈值: 上下文 token 或工具调用数达到阈值时, 由运行时把本轮
+		// 切成无工具的最后交付轮, 注入 2-5KB handoff 提示 (下一新 agent 可续做)。
+		if e.Config.AutoHandoff && !autoHandoffTriggered && !finalTurn {
+			ctxTh, toolTh := e.autoHandoffThresholds()
+			var reasons []string
+			if ctxTh > 0 && lastContextTokens >= ctxTh {
+				reasons = append(reasons, "context_tokens")
+			}
+			if toolTh > 0 && toolCallsUsed >= toolTh {
+				reasons = append(reasons, "tool_calls")
+			}
+			if len(reasons) > 0 {
+				autoHandoffTriggered = true
+				autoHandoffReason = strings.Join(reasons, "+")
+				autoHandoffTurn = turnCount
+				autoHandoffContextTokens = lastContextTokens
+				autoHandoffToolCalls = toolCallsUsed
+				finalTurn = true
+				notice := autoHandoffNotice(autoHandoffReason, lastContextTokens, toolCallsUsed, ctxTh, toolTh)
+				autoHandoffNoticeBytes = len(notice.Content[0].Text)
+				messages = append(messages, notice)
+			}
+		}
 		// P1-5 近限墙钟收口: 剩余墙钟进入阈值 (默认 90s) 且已至少跑完 1 轮工具后,
 		// 主动撤工具并提示立即成文, 让模型在父 ctx deadline 之前以 completed 交付结论。
-		if !e.Config.DisableNearLimitWrapUp && !wallWrapUpNoticed && turnCount >= 1 {
+		if !e.Config.DisableNearLimitWrapUp && !wallWrapUpNoticed && !autoHandoffTriggered && turnCount >= 1 {
 			wallSec := e.Config.NearLimitWrapUpWallSec
 			if wallSec == 0 {
 				wallSec = defaultNearLimitWrapUpWallSec
@@ -2252,7 +2445,11 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			apiTools = filterPlanNext(apiTools)
 		}
 		// 最后一轮撤掉整个工具面: 只靠提示词做不到, 空工具表是约束。
-		if finalTurn {
+		// 前缀冻结启用时由 applyPrefixFreeze 返回冻结的 system/tools (finalTurn 时
+		// 保持冻结快照不变, 仅本次请求发空工具表), 避免把冻结快照覆盖成无工具。
+		if e.Config.FreezePrefix {
+			systemPrompt, apiTools = e.applyPrefixFreeze(systemPrompt, apiTools, currentModel, turnCount, finalTurn)
+		} else if finalTurn {
 			apiTools = nil
 		}
 
@@ -2468,6 +2665,9 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		// 学习管线看到的会是一串"一次就成"的假象。errCh 从 if 语句作用域提出来,
 		// 下面的错误处理逐字未动。
 		streamErr := <-errCh
+		if streamErr == nil && usage != nil {
+			lastContextTokens = usage.InputTokens + usage.CacheReadInputTokens + usage.CacheCreationInputTokens
+		}
 		e.writeLLMCallSpan(apiCtx, llmCallSpan{
 			Start: apiCallStart, Model: currentModel, System: systemPrompt,
 			Messages: apiMessages, Tools: apiTools,
@@ -2878,6 +3078,34 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 					"workflow", e.Config.Workflow, "role", e.Config.Role, "turn", turnCount)
 				continue
 			}
+			// 运行时续做: 重复最终回复 (runaway guard) 与未完成 todo (goal
+			// continuation) 只注入短提示并重入循环, 次数受上限约束; 拒绝文本优先,
+			// 不触发任何续做。finalTurn (收口/自动 handoff) 绝不续做。
+			if !finalTurn && (runawayGuard != nil || e.Config.GoalContinuation) {
+				assistantText := assistantTextOnly(assistantBlocks)
+				if runaway.IsRefusal(assistantText) {
+					goalRefusalSeen = true
+				} else if maxTurns <= 0 || turnCount+1 <= maxTurns {
+					if runawayGuard != nil {
+						if rem := runawayGuard.ObserveFinal(turnCount, assistantText); rem != nil {
+							turnCount++
+							e.noteTurnCount(turnCount)
+							messages = append(messages, runtimeTextNotice(rem.Text))
+							continue
+						}
+					}
+					if e.Config.GoalContinuation && goalContinuations < e.goalContinuationMax() {
+						todos := e.workingStateLedger().OpenTodos()
+						if len(todos) > 0 {
+							goalContinuations++
+							turnCount++
+							e.noteTurnCount(turnCount)
+							messages = append(messages, goalContinueNotice(len(todos), goalTodoPreview(todos)))
+							continue
+						}
+					}
+				}
+			}
 			if e.HookRunner != nil {
 				e.HookRunner.ExecutePostTurnHooks(messages, turnCount)
 			}
@@ -3265,6 +3493,17 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			messages = append(messages, result)
 		}
 		emitToolDoneEvents(streamCh, toolUseBlocks, toolResults)
+
+		// Runaway guard: 重复同参工具调用 / 连续无进展工具轮 → 尾部短提醒。
+		if runawayGuard != nil {
+			sigs := make([]string, 0, len(toolUseBlocks))
+			for _, blk := range toolUseBlocks {
+				sigs = append(sigs, blk.Name+":"+canonicalArgsHash8(blk.Input))
+			}
+			if rem := runawayGuard.ObserveTools(turnCount, sigs, toolProducedWork(toolResults)); rem != nil {
+				messages = append(messages, runtimeTextNotice(rem.Text))
+			}
+		}
 
 		// EDG: 首节点回执/审计/失败中止。位置在结果之后，保证协议配对完整。
 		if edgNode != nil && edgState != nil {

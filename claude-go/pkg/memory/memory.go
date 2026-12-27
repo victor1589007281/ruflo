@@ -82,6 +82,10 @@ func NewLoader(cwd string) *Loader {
 //   5. 处理 @include 指令
 //   6. 按优先级排序 (后加载的优先级更高)
 func (l *Loader) LoadAll() []types.MemoryFile {
+	// processedPaths 只服务于单次 LoadAll 内的 @include 循环去重；
+	// 跨调用保留会让第二次 BuildEffectiveSystemPrompt 把已加载过的
+	// CLAUDE.md 全部跳过（系统提示词随轮次丢失记忆，前缀随轮漂移）。
+	l.processedPaths = make(map[string]bool)
 	var files []types.MemoryFile
 	priority := 0
 

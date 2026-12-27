@@ -19,6 +19,7 @@ import (
 
 	"github.com/anthropic/claude-go/pkg/sandbox"
 	"github.com/anthropic/claude-go/pkg/types"
+	"github.com/anthropic/claude-go/pkg/workstate"
 )
 
 // DelegateToolName 子代理分解工具名 (Path B)。
@@ -277,6 +278,10 @@ type ToolContext struct {
 	// RunToolUse 的权限/钩子链, 还必须遵守本 run 的 DisabledTools/AllowedTools
 	// 治理边界 (与引擎 toolExposed/ToolGateHook 同源)。nil = 不额外限制。
 	ToolAllowed func(name string) bool `json:"-"`
+
+	// WorkingState 是本次 run 的单写者工作状态台账；由引擎在 WorkingState
+	// 开关开启时创建并注入。nil = 未启用，working_state 工具会明确报错。
+	WorkingState *workstate.Ledger `json:"-"`
 }
 
 // PathInPlanDir 判定展开后的绝对路径是否位于计划文件目录 (PlanFileDir) 内。

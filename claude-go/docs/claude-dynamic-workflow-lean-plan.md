@@ -56,11 +56,18 @@
 | LLM 指标归组标签 | `pkg/engine/engine.go`（`MetricsWorkflow/MetricsRole` 仅影响指标，不影响角色提示词/EDG）、`pkg/agent/workflow_tool.go`、`cmd/claude-go/main.go`、`pkg/feishu/session.go` | 每次子代理调用在 `llm.jsonl` 打上 `workflow=<workflowName>`、`role=workflow-agent[:<label>]`、`purpose=<runID>`、`source=dynamic_workflow`；不与真实引擎角色/路由混用 |
 | 观测入口（webapp） | `backend/src/lib/tokenDb.ts`、`tokenIngest.ts`、`tokenWorkflows.ts`、`routes/token.ts`、`frontend/src/pages/Token.tsx` | `token_calls` 增 `workflow/role/purpose` 列（增量迁移，不重扫历史）；ingest 同时扫描 `~/.claude-go/metrics`（CLI/宿主）与 `~/rc-serve/state/metrics`（claude-go-rc stateDir），否则 RC 会话的子代理调用会整体漏计；新增 `GET /api/token/workflows`，原生与 claude-go 同一面板展示 workflow→agent 的计费/上下文/缓存命中/工具调用/成本；元数据仅暴露白名单字段（不返回 script/result/summary/logs/promptPreview） |
 | 轻量使用指引 | `WorkflowTool.Description()` | 在工具描述里固化：单代理短生命周期、单页/单模块、≤3–4 文件、目标 35–40K 上下文、Read offset/limit ≤150 行、优先 codeintel/rg、>8KB 自动落盘、共享静态 COMMON 前缀、小结构输出、60–70K 或 60 次工具调用时返回 2–5KB handoff 并由下一个新 agent 续做 |
-| 运行元数据（白名单） | `pkg/agent/workflow_tool.go`（`writeWorkflowRunMetadata`） | 每次 workflow 结束写 `<transcriptDir>/run.json`（schema `claude-go.workflow.run/v1`）：runId/status/时间/阶段/每个 agent 的 state·attempt·model·toolCalls·toolResultBytes·usage 汇总，以及 `compactions` 与 `readCache` 观测；**不含** prompt、script、result、preview、logs |
+| 运行元数据（白名单） | `pkg/agent/workflow_tool.go`（`writeWorkflowRunMetadata`） | 每次 workflow 结束写 `<transcriptDir>/run.json`（schema `claude-go.workflow.run/v1`）：runId/status/时间/阶段/每个 agent 的 state·attempt·model·toolCalls·toolResultBytes·usage 汇总，以及 `compactions`、`readCache`、`contextAssembler`、`prefixFreeze`、`autoHandoffs`、`workingState`、`runawayGuard`、`goalContinuation` 观测；**不含** prompt、script、result、preview、logs |
 | Workflow 子代理工具档位（含只读 Bash） | `pkg/tool/builtin/profile.go`（新 `workflow` 档）、`pkg/agent/constraints.go`、`pkg/agent/agent.go`（`RunOptions.ToolProfile`）、`pkg/agent/workflow_tool.go`（`NewWorkflowToolWithProfile`）、`pkg/feishu/session.go`（`profileForRunOptions`）、`cmd/claude-go/main.go`（`runNestedAgent`） | 修复 RC/飞书嵌套代理按角色名回退到 chat 档（无 Read/Bash）导致 workflow 子代理无法读写文件；新增 `workflow` 专用档 = research 只读工具面 + **不限制的完整 Bash** + `StructuredOutput`（无 Write/Edit），用于 Dynamic Workflow 只读/默认子代理的数据处理（jq/awk/wc/stat 等）；父档位为 coding/admin 时保留其原档位（已有 Bash + 写能力），显式工具 allow/deny 与 hooks 仍照常生效 |
 | PTC `run_code`（MiniMax Programmatic Tool Calling） | `pkg/ptc/*`、`pkg/tool/tool.go`（`ToolContext.ToolHookRunner/ToolAllowed`）、`pkg/engine/engine.go`、`pkg/engine/runner.go`、`pkg/engine/edg.go`、`pkg/feishu/session.go`、`cmd/claude-go/main.go` | env 开关 `CLAUDE_GO_PTC_ENABLED=1`（别名 `CLAUDE_GO_PTC`，默认关闭）；goja 执行 JS 程序，通过桥接调用宿主工具，所有子调用统一走 `RunToolUse`（权限/审批/hooks/治理白名单/结果限长/读缓存）。只读并发安全调用可并行、Bash/写入/MCP 串行且队头阻塞；默认 120s wall（最大 3600s）、最多 100 次工具调用、并行 16；store/load 暂存 KV 提交语义；外层结果 >64KiB 落 `.claude-go/artifacts/tool-results/run_code-<sha>.json` |
 | 运行级只读缓存与重复命令检测 | `pkg/tool/readcache.go`、`pkg/tool/orchestration.go`、`pkg/engine/*`、`pkg/agent/workflow_tool.go` | Workflow run 内共享 `ToolReadCache`：按 `(tool, 规范化入参, cwd)` 复用成功只读结果（Read/FileRead/Grep/Glob/LS/codeintel/ToolSearch），Read 带 stat 指纹校验；任何疑似写入调用会整体失效缓存；Bash 不缓存结果但统计重复命令并附提示。统计 `hits/misses/stores/invalidations/savedBytes/bashCalls/uniqueBash/duplicateBash/entries/hitRate` 写入 `run.json.readCache` |
 | Checkpoint 压缩回读块 | `pkg/compact/checkpoint.go`、`pkg/compact/compact.go`、`pkg/agent/stream_nested.go`、`pkg/agent/workflow_tool.go` | 上下文压缩摘要后确定性追加 checkpoint 回读块（earlier files / 已核验 Bash 命令 / 失败死路 / 大工具结果 artifact），不依赖 LLM 摘要是否记得；统计 `EarlierFiles/Commands/Artifacts`，每子代理压缩窗口数汇总到 `run.json.compactions` |
+| Context Assembler（调用前强制装配） | `pkg/contextasm/*`、`pkg/agent/stream_nested.go`、`pkg/agent/workflow_tool.go`、`cmd/claude-go/main.go`、`pkg/feishu/session.go` | Workflow 子代理调用前按 `<task>/<evidence>/<facts>/<handoff>/<files>` 标签裁剪：默认总预算 24KiB（task 4KiB / evidence 3KiB / facts 4KiB / handoff 5KiB / files 8KiB），超限按 files→evidence→facts→handoff→task 顺序收缩；确定性保留 schema/重试后缀原文，完整原 prompt 落盘 `.claude-go/artifacts/prompts/prompt-<sha>.md` 并在裁剪时插入路径头；无标签 prompt 原样返回。统计汇总到 `run.json.contextAssembler` |
+| 会话前缀冻结 + 显式 epoch | `pkg/engine/prefix_freeze.go`、`pkg/engine/engine.go` | 首轮冻结 system/tools 快照并复用，保证跨轮前缀逐字一致；仅在首轮、显式 `InvalidatePrefix/RefreshPrefix`、模型变化、system 变化、tools 变化时 bump epoch 并记录原因（`first_turn` / `model_changed` / `system_prompt_changed` / `tools_changed` / 自定义显式原因）；最后一轮剥离 tools 但保持冻结快照。统计复用轮次、剥工具轮次与原因分布到 `prefixFreeze` |
+| 自动 handoff 阈值 | `pkg/engine/engine.go`、`pkg/engine/runtime_features.go` | 子代理上下文 token（`Input + CacheRead + CacheCreation` 快照）≥70K 或工具调用 ≥60 次时由运行时触发（0=默认，负数关闭对应维度）：在下一轮注入 `[AUTO_HANDOFF]` 交接契约并抑制后续 wall-clock wrap-up，输出触发时阈值快照/原因/完成态到 `run.json.autoHandoffs` |
+| Working State 台账与注入 | `pkg/workstate/*`、`pkg/tool/builtin/workingstate.go`、`pkg/engine/engine.go`、`pkg/engine/edg.go` | 子代理通过 `working_state` 工具维护单写者台账（条目/待办/问题/事件，带 revision 与幂等），引擎每轮按 revision 注入全量（首轮或压缩后）或增量块；PreCompact/PostCompact 替换会强制下一次全量并记录 compaction reset。统计条目/待办/注入次数与字节/压缩重置到 `workingState` |
+| Runaway Guard | `pkg/runaway/*`、`pkg/engine/engine.go`、`pkg/engine/runtime_features.go` | 回合内检测重复同构工具调用（连续 3 轮）、无进展工具轮（错误/无有效产出，连续 3 轮）、重复最终回复；注入短 `NO_PROGRESS_NUDGE` 提醒（拒绝文本优先不提醒），不改预算/并发/路由。统计工具轮、触发 streak、提醒分布到 `runawayGuard` |
+| Goal Continuation | `pkg/engine/engine.go`、`pkg/engine/runtime_features.go` | 首轮注入 `[GOAL_CONTRACT]` 并提取目标；最终无工具轮后若仍有 open todo 且未命中拒绝文本，则注入 `[GOAL_CONTINUE]` 续跑（默认最多 2 次，`GoalContinuationMax` 可配）；记录 kickoff/续跑/short hint/完成态与停止原因到 `goalContinuation` |
+| 记忆重复加载修复 | `pkg/memory/memory.go` | `Loader.LoadAll` 每次调用重置 `processedPaths`，修复第二次 `BuildEffectiveSystemPrompt` 丢失 CLAUDE.md 导致前缀漂移的问题（配合前缀冻结）；新增跨调用可重复性测试 |
 | ToolSearch 动态检索与预算 | `pkg/tool/builtin/lsptools.go` | BM25 + 词面覆盖 + 子串三路 RRF；支持 `select:A,B`、`ns:<namespace>` 过滤、`/regex/`；结果按 8KiB 输出预算截断并提示剩余条数；目录快照按注册表指纹缓存 |
 | Skills 动态目录预算 | `pkg/skills/skills.go`、`pkg/skills/paths_filter.go`、`pkg/feishu/session.go`、`cmd/claude-go/main.go` | 精简清单描述预算 = `min(2% 上下文窗口, 5000 tokens)`（按 4 runes/token），名称始终全量保留；feishu 与 CLI 都传入实际 `ContextWindow` |
 | RC 会话 Spec 同步 cwd/model | `pkg/remotecontrol/turn_config.go`（`syncSpecConfig`） | `UpdateConfig` 改 cwd/model 时同步写回会话 Spec 并 `Host.Ensure`（仅空闲时），否则引擎仍用旧 cwd，`.claude/workflows` 已保存脚本查找失败 |
@@ -80,11 +87,11 @@
    - 同一 item 的续做通过脚本循环 `agent(handoff)` 完成；运行时已有 `journal.jsonl` + `resumeFromRunId` 保证中断可续；
    - 后续只在脚本/模板层推广，不在运行时硬性截断（遵守不设预算/并发/模型路由限制）。
    - **状态**：已在 `lean-doc-audit.js` / `lean-doc-update.js` 落地并实测 handoff→continuation。
-2. **Context Assembler（部分落地）**
+2. **Context Assembler（已落地独立运行时组件）**
    - 进入每个 agent 的上下文只包含：静态任务说明、本 item 证据切片（≤2–3KB）、共享 facts 子集、必要的 1–4 个文件片段、上一步 handoff；
    - 禁止把全仓统计、全量日志、上一阶段所有结果拼进 prompt；
    - `schema` 输出限制小体积：摘要 ≤600 字 + 路径/行号证据 + 待办，而不是贴大段原文。
-   - **现状**：提示词/脚本层仍由 facts pack、COMMON 前缀、每页一小 prompt、小 schema、handoff 截断实现；运行时已补 8KB 结果落盘、运行级共享只读缓存（`readCache`）与压缩 checkpoint 回读块，但尚无“调用前按任务自动装配最小证据”的独立组件。
+   - **现状**：`pkg/contextasm` 提供独立调用前强制装配组件，Dynamic Workflow 子代理显式开启（普通会话默认关闭）：按标签分区裁剪并确定性保留 schema/重试后缀，完整原 prompt 落盘可回溯；提示词/脚本层继续保留 facts pack、COMMON 前缀、每页小 prompt、小 schema 与 handoff 截断；另有 8KB 结果落盘、运行级共享只读缓存（`readCache`）与压缩 checkpoint 回读块。
 3. **确定性节点与工具层（已落地主要部分）**
    - 能由脚本/确定性函数/codeintel 计算的数字和命中列表，一律在 `agent()` 之外算好，不交给模型“数一遍”；
    - 已有工具结果落盘（内容寻址）、结构化输出、运行级只读查询缓存与重复 Bash 命令检测、ToolSearch BM25/namespace/regex + 输出预算、Skills 动态目录预算；不改模型路由。
@@ -95,11 +102,12 @@
    - **现状**：由具体 workflow 脚本结构体现；运行时提供 `pipeline/parallel/phase/schema` 但不强制该拓扑。
 5. **观测补强（只读、不参与限额/路由）**
    - 记录 KPI（avg context/call、calls/task、tool_result_bytes/task、compactions、tokens/deliverable）；不参与预算拒绝、并发限制或模型路由。
-   - **现状**：核心 KPI 由 token.db 统一口径 + Engine → Dynamic Workflow 面板持续观测；本轮 `run.json` 增补 `compactions` 与 `readCache` 统计，PTC 开关默认关闭、开启后也输出调用统计；没有新增预算/并发/模型路由配置项。
+   - **现状**：核心 KPI 由 token.db 统一口径 + Engine → Dynamic Workflow 面板持续观测；`run.json` 已增补 `compactions`、`readCache`、`contextAssembler`、`prefixFreeze`、`autoHandoffs`、`workingState`、`runawayGuard`、`goalContinuation` 白名单统计，webapp 引擎面板同时展示窗口内 claude-go 运行时聚合与逐 run 明细；PTC 开关默认关闭、开启后也输出调用统计；没有新增预算/并发/模型路由配置项。
 
 ### 3.4 验证清单
 
 - `go test ./pkg/dynworkflow ./pkg/types ./pkg/tool -run '...'`（usage accounting、tool spill、workflow tool detailed usage/metrics tags）。
+- `go test ./pkg/engine -run 'TestPrefixFreeze|TestAutoHandoff|TestWorkingState_|TestRunawayGuard_|TestGoalContinuation_'`（运行时五个机制的假上游集成测试）；`go test ./pkg/memory -run TestLoadAllIsRepeatableAcrossCalls`；`go test ./pkg/tool/builtin -run TestWorkingStateTool`。
 - 构造 >8KB 工具输出验证落盘路径/摘要与 8192 上限（已有 `workflow_tool_test.go`、`pkg/tool/*_test.go`）。
 - 真实 workflow 运行后检查：
   - `~/.claude-go/metrics/llm.jsonl` 中出现 `workflow/role/purpose`；

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/contextasm"
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
 	"github.com/anthropic/claude-go/pkg/tool"
 	"github.com/anthropic/claude-go/pkg/types"
@@ -82,6 +83,21 @@ type RunOptions struct {
 	// ReadCache 可选的运行级只读工具缓存（由 Workflow 运行创建并共享给所有
 	// 子代理）；nil 时各子代理独立，不改变既有行为。
 	ReadCache *tool.ToolReadCache
+	// ContextAssembler 启用调用前的强制上下文装配：按 <task>/<evidence>/<facts>/
+	// <handoff>/<files> 标签裁剪超预算内容，保留动态工作流 schema/重试后缀，并把
+	// 完整原始 prompt 落盘。仅 Dynamic Workflow 子代理开启；不影响其他入口。
+	ContextAssemble        bool
+	ContextAssembleOptions contextasm.Options
+	// 以下为 Dynamic Workflow 运行期优化开关 (观测/上下文装配用途，不参与预算、
+	// 并发或模型路由)。仅由 WorkflowTool 显式开启；普通会话保持默认关闭。
+	FreezePrefix             bool
+	AutoHandoff              bool
+	AutoHandoffContextTokens int
+	AutoHandoffToolCalls     int
+	WorkingState             bool
+	RunawayGuard             bool
+	GoalContinuation         bool
+	GoalContinuationMax      int
 }
 
 // AgentTool Agent/Task 工具实现

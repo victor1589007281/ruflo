@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/anthropic/claude-go/pkg/contextasm"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -20,7 +21,17 @@ type NestedStreamResult struct {
 	// Compactions is the number of context compaction windows opened by this
 	// subagent engine (0 when none). Used by Dynamic Workflow observability.
 	Compactions int
-	Err         error
+	// ContextAssembly records the pre-call Context Assembler result for this
+	// subagent when enabled (nil when the assembler was not invoked).
+	ContextAssembly *contextasm.Stats
+	// Runtime observation for the Dynamic Workflow optimizations. Zero-valued
+	// with Enabled=false when the corresponding feature is not enabled.
+	PrefixFreeze     types.PrefixFreezeStats
+	AutoHandoff      types.AutoHandoffStats
+	WorkingState     types.WorkingStateStats
+	Runaway          types.RunawayStats
+	GoalContinuation types.GoalContinuationStats
+	Err              error
 }
 
 // ConsumeNestedStream drains a nested agent's stream channel, forwarding raw

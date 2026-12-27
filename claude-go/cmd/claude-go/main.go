@@ -58,6 +58,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/commands"
 	"github.com/anthropic/claude-go/pkg/compact"
 	"github.com/anthropic/claude-go/pkg/complexity"
+	"github.com/anthropic/claude-go/pkg/contextasm"
 	"github.com/anthropic/claude-go/pkg/dashboard"
 	"github.com/anthropic/claude-go/pkg/dreaming"
 	"github.com/anthropic/claude-go/pkg/edg"
@@ -6832,6 +6833,13 @@ func runNestedAgent(ctx context.Context, deps *engineDeps, runAgent agent.RunAge
 	} else {
 		builtin.RegisterBaseTools(nestedReg, nil)
 	}
+	// Workflow subagents use the working-state ledger; base-tools registration
+	// does not include working_state yet, so register it explicitly.
+	if opts.MetricsSource == "dynamic_workflow" || opts.WorkingState {
+		if _, ok := nestedReg.Get(builtin.WorkingStateToolName); !ok {
+			nestedReg.Register(builtin.NewWorkingStateTool())
+		}
+	}
 	ptc.MaybeRegister(nestedReg)
 	mcp.RegisterMCPTools(nestedReg, deps.mcpConns)
 	if deps.skillReg != nil && deps.skillReg.Count() > 0 {
@@ -6880,6 +6888,16 @@ func runNestedAgent(ctx context.Context, deps *engineDeps, runAgent agent.RunAge
 	if opts.ReadCache != nil {
 		nestedCfg.ReadCache = opts.ReadCache
 	}
+	// Runtime observation/context features are opt-in per nested agent. Always
+	// assign (including false/zero) so parent session flags never leak in.
+	nestedCfg.FreezePrefix = opts.FreezePrefix
+	nestedCfg.AutoHandoff = opts.AutoHandoff
+	nestedCfg.AutoHandoffContextTokens = opts.AutoHandoffContextTokens
+	nestedCfg.AutoHandoffToolCalls = opts.AutoHandoffToolCalls
+	nestedCfg.WorkingState = opts.WorkingState
+	nestedCfg.RunawayGuard = opts.RunawayGuard
+	nestedCfg.GoalContinuation = opts.GoalContinuation
+	nestedCfg.GoalContinuationMax = opts.GoalContinuationMax
 	if opts.MetricsWorkflow != "" {
 		nestedCfg.MetricsWorkflow = opts.MetricsWorkflow
 	}
@@ -7066,12 +7084,21 @@ func runNestedAgent(ctx context.Context, deps *engineDeps, runAgent agent.RunAge
 		}
 	}
 
+	var contextAsm *contextasm.Stats
+	if opts.ContextAssemble {
+		assembled, st := contextasm.Assemble(agentPrompt, opts.ContextAssembleOptions)
+		agentPrompt = assembled
+		contextAsm = &st
+	}
 	if opts.OnEvent != nil || opts.ReturnFinalText {
 		compactionsBefore := int64(0)
 		if deps.compactor != nil {
 			compactionsBefore, _ = deps.compactor.Stats()
 		}
 		res := agent.ConsumeNestedStream(nested.SubmitStream(ctx, agentPrompt), opts)
+		if contextAsm != nil {
+			res.ContextAssembly = contextAsm
+		}
 		if res.Err == nil {
 			if term := nested.LastTerminal(); term.Error != nil {
 				res.Err = term.Error
@@ -7084,6 +7111,11 @@ func runNestedAgent(ctx context.Context, deps *engineDeps, runAgent agent.RunAge
 				res.Compactions = int(now - compactionsBefore)
 			}
 		}
+		res.PrefixFreeze = nested.PrefixFreezeStats()
+		res.AutoHandoff = nested.AutoHandoffStats()
+		res.WorkingState = nested.WorkingStateStats()
+		res.Runaway = nested.RunawayStats()
+		res.GoalContinuation = nested.GoalContinuationStats()
 		if opts.OnResult != nil {
 			opts.OnResult(res)
 		}

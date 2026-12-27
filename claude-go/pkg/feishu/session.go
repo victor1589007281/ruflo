@@ -21,6 +21,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/compact"
 	"github.com/anthropic/claude-go/pkg/complexity"
+	"github.com/anthropic/claude-go/pkg/contextasm"
 	"github.com/anthropic/claude-go/pkg/dreaming"
 	"github.com/anthropic/claude-go/pkg/dynmcp"
 	"github.com/anthropic/claude-go/pkg/edg"
@@ -2068,6 +2069,14 @@ func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.R
 	cfg.MetricsWorkflow = opts.MetricsWorkflow
 	cfg.MetricsRole = opts.MetricsRole
 	cfg.ReadCache = opts.ReadCache
+	cfg.FreezePrefix = opts.FreezePrefix
+	cfg.AutoHandoff = opts.AutoHandoff
+	cfg.AutoHandoffContextTokens = opts.AutoHandoffContextTokens
+	cfg.AutoHandoffToolCalls = opts.AutoHandoffToolCalls
+	cfg.WorkingState = opts.WorkingState
+	cfg.RunawayGuard = opts.RunawayGuard
+	cfg.GoalContinuation = opts.GoalContinuation
+	cfg.GoalContinuationMax = opts.GoalContinuationMax
 	// P2 声明三连: 模型 / 回合上限 / 权限档。三者都**只在资产真的声明了**的时候
 	// 才覆盖, 且权限档只能往严里走 (见下)。
 	//
@@ -2146,8 +2155,21 @@ func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.R
 		}
 	}
 
+	compactionsBefore := int64(0)
+	if compactor != nil {
+		compactionsBefore, _ = compactor.Stats()
+	}
+	var contextAsm *contextasm.Stats
+	if opts.ContextAssemble {
+		assembled, st := contextasm.Assemble(agentPrompt, opts.ContextAssembleOptions)
+		agentPrompt = assembled
+		contextAsm = &st
+	}
 	if opts.OnEvent != nil || opts.ReturnFinalText {
 		res := agent.ConsumeNestedStream(nested.SubmitStream(ctx, agentPrompt), opts)
+		if contextAsm != nil {
+			res.ContextAssembly = contextAsm
+		}
 		if res.Err == nil {
 			if term := nested.LastTerminal(); term.Error != nil {
 				res.Err = term.Error
@@ -2156,10 +2178,15 @@ func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.R
 			}
 		}
 		if compactor != nil {
-			if n, _ := compactor.Stats(); n > 0 {
-				res.Compactions = int(n)
+			if n, _ := compactor.Stats(); n > compactionsBefore {
+				res.Compactions = int(n - compactionsBefore)
 			}
 		}
+		res.PrefixFreeze = nested.PrefixFreezeStats()
+		res.AutoHandoff = nested.AutoHandoffStats()
+		res.WorkingState = nested.WorkingStateStats()
+		res.Runaway = nested.RunawayStats()
+		res.GoalContinuation = nested.GoalContinuationStats()
 		if opts.OnResult != nil {
 			opts.OnResult(res)
 		}

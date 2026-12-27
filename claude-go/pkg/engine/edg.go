@@ -940,6 +940,9 @@ func (e *QueryEngine) newToolContext(ctx context.Context, messages []types.Messa
 		ReadCache: e.Config.ReadCache, ToolHookRunner: e.toolHookRunner(),
 		ToolAllowed: e.toolAllowedFunc(e.Config.ToolAllowlist(ov)),
 	}
+	if e.Config.WorkingState {
+		tctx.WorkingState = e.workingStateLedger()
+	}
 	applyInteractor(tctx, ov)
 	// 若 ctx 上带有本 run 的 RunOverrides（例如 RunIsolated 子代理派生 ctx），以 ctx 为准，
 	// 保证剥离/装饰后的 Interactor 与运行上下文严格一致。

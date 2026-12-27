@@ -49,6 +49,11 @@ func RegisterBaseToolsWithStore(reg *tool.Registry, store *TaskStore, searcher W
 	todoTool := NewTodoWriteTool()
 	reg.Register(todoTool)
 
+	// Runtime working-state ledger tool (only functional when the engine
+	// enables Config.WorkingState with a per-run ledger; returns a clear error
+	// otherwise). Registered in base/admin so admin stays the union of profiles.
+	reg.Register(NewWorkingStateTool())
+
 	// Media generation (闭环输出: SVG/HTML→PNG, HTML→GIF, Python→mp4, slides→PPTX, 文本→WAV)
 	reg.Register(NewGenerateImageTool())
 	reg.Register(NewGenerateGIFTool())

@@ -111,6 +111,9 @@ func RegisterProfileToolsWithStore(reg *tool.Registry, store *TaskStore, searche
 			// Workflow subagents use schema output (StructuredOutput), which
 			// the research profile does not need.
 			reg.Register(NewStructuredOutputTool())
+			// Working-state ledger for long workflow agents (tail-injected,
+			// full re-injection after compaction). Implemented by engine config.
+			reg.Register(NewWorkingStateTool())
 		}
 		return todoTool, store
 	case ToolProfileTeam:
