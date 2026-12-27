@@ -317,6 +317,10 @@ type Config struct {
 	// 把它当 0 计入会让失败的 run 显得没花钱。
 	MaxRunTokens int
 
+	// MaxToolResultChars 是单条工具结果的字符上限 (0 = 默认 24000)。超过会落
+	// artifact 并返回摘要/续读坐标。Dynamic Workflow 子代理用 8192 控制上下文。
+	MaxToolResultChars int
+
 	// TaskRoster 提供"还剩什么没做完"的快照, 压缩时会被嵌进摘要 (H1-3)。
 	//
 	// 用函数签名而不是具体类型: 提供服务的是 pkg/tool/builtin 的 TodoWriteTool,
@@ -351,6 +355,11 @@ type Config struct {
 	MetricsPurpose string // 额外维度: chatID / team / stage / compact 等
 	Workflow       string // Agent Team 工作流名
 	Role           string // Agent 角色名
+	// MetricsWorkflow / MetricsRole 只覆盖 LLM 指标标签, 不影响引擎行为
+	// (Role 会参与 EDG 归因、子代理标签和角色提示词, 不能拿来塞 Dynamic
+	// Workflow 的 agent label)。空值回落到 Workflow / Role。
+	MetricsWorkflow string
+	MetricsRole     string
 
 	// RequireWebSearch 为 true 时, 模型第一次想结束而本 run 还没有任何
 	// WebSearch/WebFetch 调用, 引擎会注入一条"必须先联网取证"的续跑消息。
@@ -2220,11 +2229,19 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		}
 
 		components := internal_hook.BuildPromptComponentMetrics(systemPrompt, apiTools, messages)
+		metricsWorkflow := e.Config.Workflow
+		if e.Config.MetricsWorkflow != "" {
+			metricsWorkflow = e.Config.MetricsWorkflow
+		}
+		metricsRole := e.Config.Role
+		if e.Config.MetricsRole != "" {
+			metricsRole = e.Config.MetricsRole
+		}
 		apiCtx := api.WithLLMMetrics(ctx, api.LLMMetricsContext{
 			Source:           e.Config.MetricsSource,
 			Purpose:          e.Config.MetricsPurpose,
-			Workflow:         e.Config.Workflow,
-			Role:             e.Config.Role,
+			Workflow:         metricsWorkflow,
+			Role:             metricsRole,
 			PromptComponents: components,
 		})
 		// trace 四元组 TurnID (design/03 §4.1 E0): 本轮内的 LLM 调用(含重试)共享同一 TurnID。

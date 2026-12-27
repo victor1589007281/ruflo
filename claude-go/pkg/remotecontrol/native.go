@@ -273,6 +273,13 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 				"isError":   isErr,
 				"content":   content,
 			})
+		case types.StreamEventTaskStarted, types.StreamEventTaskProgress, types.StreamEventTaskNotification:
+			typ, fields, ok := TaskStreamFields(ev)
+			if !ok {
+				return
+			}
+			fields["turnId"] = item.TurnID
+			r.emit(typ, fields)
 		default:
 			// StreamEventBlockDone / StreamEventMessageDone 无增量信息量（与 streamEventToAPI 一致）；
 			// StreamEventError 由 ReserveAndRunStream 收敛进返回 error，再由 turn_done 统一报告，

@@ -55,6 +55,26 @@ type RunOptions struct {
 	// MaxTurns 子代理最大循环回合数; 0 = 不限制 (沿用主会话 Config.MaxTurns)。
 	// delegate_task 用它给每个子代理兜底, 防跑量任务失控。
 	MaxTurns int
+	// Cwd 非空时覆盖子代理工作目录 (Dynamic Workflow 的 worktree 隔离用)。
+	Cwd string
+	// OnEvent 非空时 runNestedAgent 走流式路径，把子代理的流事件转成进度事件。
+	OnEvent types.StreamEmitter
+	// ReturnFinalText 为 true 时只返回最后一条 assistant 消息的正文
+	// (Dynamic Workflow 的结构化输出需要干净的最终答案，而非累计文本)。
+	ReturnFinalText bool
+	// OnResult 非空时 runNestedAgent 的流式路径在结束时回传完整结果
+	// (文本、token/工具计数、转录行与错误)，供 Dynamic Workflow 记账。
+	OnResult func(NestedStreamResult)
+	// MaxToolResultChars 覆盖该子代理的工具结果字符预算 (0 = 继承默认 24000)。
+	// Dynamic Workflow 设为 8192：超长结果落 artifact 并返回路径+摘要，控制上下文。
+	MaxToolResultChars int
+	// MetricsWorkflow / MetricsRole / MetricsSource / MetricsPurpose 覆盖该子代理
+	// LLM 指标标签 (空值继承外层)。Dynamic Workflow 用它把每次调用归到
+	// workflow→run→agent 维度; 这些字段不参与引擎行为/权限/角色提示词。
+	MetricsWorkflow string
+	MetricsRole     string
+	MetricsSource   string
+	MetricsPurpose  string
 }
 
 // AgentTool Agent/Task 工具实现
@@ -113,9 +133,11 @@ func (t *AgentTool) InputSchema() json.RawMessage {
 }
 
 // IsReadOnly 报告本工具是否只读 —— 子代理会改文件, 恒为 false。
-func (t *AgentTool) IsReadOnly(_ json.RawMessage) bool        { return false }
+func (t *AgentTool) IsReadOnly(_ json.RawMessage) bool { return false }
+
 // IsConcurrencySafe 报告本工具能否并发调用 —— 子代理并发会争抢同一工作区, 恒为 false。
 func (t *AgentTool) IsConcurrencySafe(_ json.RawMessage) bool { return false }
+
 // CheckPermissions 返回权限判定 —— 返回 nil 表示不额外拦截, 交由上层权限模式决定。
 func (t *AgentTool) CheckPermissions(_ json.RawMessage, _ *tool.ToolContext) *types.PermissionResult {
 	return nil

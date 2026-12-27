@@ -201,7 +201,7 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 	}
 	if ownerTrack != TrackClaudeGo {
 		switch action {
-		case "state", "events", "interrupted", "health":
+		case "state", "events", "interrupted", "health", "results", "workflows":
 		case "acl":
 			// GET 已在上方确认方法。
 		case "handoff":
@@ -226,7 +226,7 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 	}
 
 	// 7. 首次路由前懒 Ensure（每 entry 至多一次；中断/交接会话不自动 Ensure）。
-	if !m.testSkipEnsure && ownerTrack == TrackClaudeGo && action != "acl" && st.Phase != PhaseInterrupted {
+	if !m.testSkipEnsure && ownerTrack == TrackClaudeGo && action != "acl" && action != "results" && action != "workflows" && st.Phase != PhaseInterrupted {
 		if entry.tryMarkEnsure() {
 			if err := entry.te.Ensure(r.Context(), st.Config); err != nil {
 				m.logf("remotecontrol: lazy Ensure failed for %s: %v", sessionID, err)
@@ -262,6 +262,12 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 			return
 		}
 		httpServeSSE(w, r, m, entry)
+
+	case "results":
+		m.httpServeTaskResults(w, r, entry)
+
+	case "workflows":
+		m.httpServeWorkflowTranscript(w, r, entry, sub)
 
 	case "messages":
 		if !httpRequireMethod(w, r, http.MethodPost) {

@@ -931,12 +931,12 @@ func (e *QueryEngine) newToolContext(ctx context.Context, messages []types.Messa
 	tctx := &tool.ToolContext{
 		Cwd: e.Config.Cwd, PermissionMode: perm, MainLoopModel: currentModel,
 		ExecutionModel: e.Config.ExecutionModel, IsNonInteractive: e.Config.IsNonInteractive,
-		Debug: e.Config.Debug, Messages: messages, MaxToolResultChars: internal_hook.MicroCompactMaxChars,
+		Debug: e.Config.Debug, Messages: messages, MaxToolResultChars: e.maxToolResultChars(),
 		WeakResultPostprocess: e.Config.WeakModel.Enabled && e.Config.WeakModel.ResultPostprocess,
 		WeakEditGuard:         e.Config.WeakModel.Enabled && e.Config.WeakModel.SchemaRetry,
 		SessionID:             e.sessionFrom(ctx), OwnerID: e.ownerFrom(ctx), PlanFileDir: e.Config.PlanFileDir,
 		Team: e.Config.Team, Role: e.Config.Role, Confirmed: ov.Confirmation, Idempotency: ov.Idempotency,
-		Sandbox: e.toolSandbox(ctx),
+		Sandbox: e.toolSandbox(ctx), StreamEmitter: types.StreamEmitterFromContext(ctx),
 	}
 	applyInteractor(tctx, ov)
 	// 若 ctx 上带有本 run 的 RunOverrides（例如 RunIsolated 子代理派生 ctx），以 ctx 为准，
@@ -955,7 +955,15 @@ func (e *QueryEngine) newToolContext(ctx context.Context, messages []types.Messa
 	return tctx
 }
 
-// runGlobalPerm 按本 run 的 PermModeOverride 返回权限检查器（不改动共享 Checker.Mode）。
+// maxToolResultChars returns the configured tool-result character budget,
+// falling back to the engine's historical micro-compact limit.
+func (e *QueryEngine) maxToolResultChars() int {
+	if e != nil && e.Config != nil && e.Config.MaxToolResultChars > 0 {
+		return e.Config.MaxToolResultChars
+	}
+	return internal_hook.MicroCompactMaxChars
+}
+
 func runGlobalPerm(pc *permissions.Checker, perm types.PermissionMode, ov RunOverrides) tool.GlobalPermissionChecker {
 	if pc == nil {
 		return nil

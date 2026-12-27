@@ -557,6 +557,13 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 				"isError":   isErr,
 				"content":   content,
 			})
+		case types.StreamEventTaskStarted, types.StreamEventTaskProgress, types.StreamEventTaskNotification:
+			typ, fields, ok := TaskStreamFields(ev)
+			if !ok {
+				return
+			}
+			fields["turnId"] = item.TurnID
+			emit(typ, fields)
 		}
 	}
 

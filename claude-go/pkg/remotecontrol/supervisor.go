@@ -541,7 +541,8 @@ func (r *supervisorRuntime) emitFrame(msgType string, fields map[string]any) {
 	}
 	// 严格只上报过程帧（TurnController 独占其它帧）。
 	switch msgType {
-	case MsgTextDelta, MsgThinkingDelta, MsgToolStart, MsgToolDone, MsgActivity:
+	case MsgTextDelta, MsgThinkingDelta, MsgToolStart, MsgToolDone, MsgActivity,
+		MsgTaskStarted, MsgTaskProgress, MsgTaskNotification:
 	default:
 		return
 	}

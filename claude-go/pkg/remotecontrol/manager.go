@@ -585,6 +585,11 @@ func (m *Manager) handleIngest(ctx context.Context, sessionID string, req Bridge
 		return BridgeIngestResp{OK: true, CommittedOffset: st.RunnerOffset}, nil
 	}
 
+	type ingestTaskFrame struct {
+		typ    string
+		fields map[string]any
+	}
+	var taskFrames []ingestTaskFrame
 	for _, raw := range req.Frames {
 		var fields map[string]any
 		if len(raw) == 0 || json.Unmarshal(raw, &fields) != nil || fields == nil {
@@ -600,8 +605,27 @@ func (m *Manager) handleIngest(ctx context.Context, sessionID string, req Bridge
 		case MsgTurnStart, MsgTurnQueued, MsgAssistantMessage, MsgTurnDone:
 			continue
 		}
+		if isTaskFrameType(typ) {
+			clean := make(map[string]any, len(fields))
+			for k, v := range fields {
+				if k != "type" {
+					clean[k] = v
+				}
+			}
+			taskFrames = append(taskFrames, ingestTaskFrame{typ: typ, fields: clean})
+		}
 		if _, err := entry.bus.Publish(typ, fields); err != nil {
 			m.logf("remotecontrol: ingest fallback publish %s failed for %s: %v", typ, sessionID, err)
+		}
+	}
+	if len(taskFrames) > 0 {
+		nowMs := time.Now().UnixMilli()
+		if _, err := entry.store.Update(func(s *PersistedState) {
+			for _, tf := range taskFrames {
+				ApplyTaskFrameToState(s, tf.typ, tf.fields, nowMs)
+			}
+		}); err != nil {
+			m.logf("remotecontrol: ingest fallback persist task frames failed for %s: %v", sessionID, err)
 		}
 	}
 

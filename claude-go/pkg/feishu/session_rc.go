@@ -105,6 +105,8 @@ func (sm *SessionManager) ReserveAndRunStream(ctx context.Context, id string, bl
 
 	// 5. 排干引擎流（SubmitStreamBlocks 在 queryLoop 结束后 close(streamCh)，
 	// ctx 取消也会沿 queryLoop 传到流尾关闭；绝不提前 break 阻塞发送方）。
+	// 把流式出口挂到 runCtx 上，工具（如 Workflow）可在执行中直接发射 task 帧。
+	runCtx = types.WithStreamEmitter(runCtx, emit)
 	streamCh := sess.Engine.SubmitStreamBlocks(runCtx, text, blocks)
 	var response strings.Builder
 	for ev := range streamCh {

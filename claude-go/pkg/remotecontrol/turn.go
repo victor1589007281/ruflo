@@ -298,6 +298,20 @@ func (t *TurnController) Snapshot() *PersistedState {
 	if t.turnRunning && t.streamingText != "" {
 		cp.StreamingText = t.streamingText
 	}
+	// 任务活动：busy 跟回合状态一致；运行中任务补实时耗时，便于前端断线重连后恢复进度。
+	if cp.Activity.Tasks == nil {
+		cp.Activity.Tasks = []TaskActivity{}
+	}
+	cp.Activity.Busy = cp.Busy
+	nowMs := t.nowFn().UnixMilli()
+	for i := range cp.Activity.Tasks {
+		task := &cp.Activity.Tasks[i]
+		if task.Status == "running" && task.StartedAt > 0 && nowMs > task.StartedAt {
+			if d := nowMs - task.StartedAt; d > task.DurationMs {
+				task.DurationMs = d
+			}
+		}
+	}
 	t.lastSnap = cp
 	return ClonePersistedState(cp)
 }
@@ -1298,6 +1312,15 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 		s.Busy = false
 		s.Turn = nil
 		s.StreamingText = ""
+		s.Activity.Busy = false
+		// 回合内任务（如 Dynamic Workflow）若仍未收尾，随回合结束标记 stopped，避免幽灵 running。
+		if len(s.Activity.Tasks) > 0 {
+			termStatus := "stopped"
+			if status == "completed" {
+				termStatus = "completed"
+			}
+			MarkRunningTasksTerminal(s, termStatus, now.UnixMilli())
+		}
 		if s.RCContractVersion < RCContractVersion {
 			s.RCContractVersion = RCContractVersion
 		}
@@ -1589,6 +1612,13 @@ func (t *TurnController) emitRunnerFrame(msgType string, fields map[string]any) 
 		delete(t.inflight, id)
 	}
 	t.mu.Unlock()
+	if isTaskFrameType(msgType) && t.deps.Store != nil {
+		nowMs := t.nowFn().UnixMilli()
+		_, _ = t.deps.Store.Update(func(s *PersistedState) {
+			ApplyTaskFrameToState(s, msgType, fields, nowMs)
+			s.Activity.Busy = s.Busy
+		})
+	}
 	return t.publish(msgType, fields)
 }
 

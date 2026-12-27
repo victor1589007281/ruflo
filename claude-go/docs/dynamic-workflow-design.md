@@ -1,6 +1,7 @@
 # 动态工作流(Dynamic Workflow)设计方案
 
 > 2026-06-13 · claude-go · **这是方案(plan),非实现**。结合源码调研给出"如何让工作流可在运行时由配置/自然语言定义、而非硬编码"的落地路线与关键风险。
+> 注：Claude Code 兼容的 JavaScript `Workflow`（`pkg/dynworkflow`）及 2026-12-27 的 token 治理修订见 `docs/claude-dynamic-workflow-lean-plan.md`，不要与本文的配置驱动 WorkflowDef 混淆。
 > 末尾给出最小可用(Phase 1)的具体改动清单,可按需实现。
 
 ---

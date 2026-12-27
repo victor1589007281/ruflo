@@ -211,6 +211,11 @@ func RunToolUse(
 	toolUseID := block.ID
 	toolName := block.Name
 	startedAt := time.Now()
+	if tctx != nil {
+		callTctx := *tctx
+		callTctx.ToolUseID = toolUseID
+		tctx = &callTctx
+	}
 	if tctx != nil && tctx.ObserveToolCall != nil {
 		defer func() {
 			obs := ToolCallObservation{

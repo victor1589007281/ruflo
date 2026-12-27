@@ -415,6 +415,9 @@ const (
 	StreamEventToolStart                          // 工具调用开始
 	StreamEventToolDone                           // 工具调用完成
 	StreamEventError                              // 错误
+	StreamEventTaskStarted                        // 后台任务开始 (Dynamic Workflow)
+	StreamEventTaskProgress                       // 后台任务进度 (Dynamic Workflow)
+	StreamEventTaskNotification                   // 后台任务终态通知 (Dynamic Workflow)
 )
 
 // StreamEvent 统一流式事件 (支持 token-by-token 输出)。
@@ -462,6 +465,9 @@ type StreamEvent struct {
 	ToolSource string
 	IsThinking bool  // thinking delta (区别于普通文本)
 	Error      error // Kind=Error 时的错误
+	// Task 载带 Kind=TaskStarted/TaskProgress/TaskNotification 时的任务字段，
+	// 由 pkg/agent 的 Workflow 工具填充，经 RC 翻译为 task_* 规范帧。
+	Task *TaskStreamEvent
 }
 
 // ============================================================================

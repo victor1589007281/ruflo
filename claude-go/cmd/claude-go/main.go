@@ -4917,6 +4917,7 @@ func buildEngine() (*engine.QueryEngine, error) {
 	// 故留引用, 见 `agentTool.SetTraceStore(ts)`。
 	agentTool := agent.NewAgentTool(runAgent)
 	reg.Register(agentTool)
+	reg.Register(agent.NewWorkflowTool(runAgent))
 	// delegate_task 子代理分解工具 (Path B): 规划方把工具密集/可并行的子任务拆给
 	// 在快速执行模型上运行的独立子代理, 报告回主模型综合。模型固定取
 	// tctx.ExecutionModel, 见 pkg/agent/delegate_tool.go。cap=80 为子代理回合数兜底。
@@ -6827,6 +6828,9 @@ func runNestedAgent(ctx context.Context, deps *engineDeps, runAgent agent.RunAge
 	nestedReg.Register(agent.NewDelegateToolWithTrace(runAgent, deps.traceStore, 80))
 
 	nestedCfg := *deps.cfg
+	if strings.TrimSpace(opts.Cwd) != "" {
+		nestedCfg.Cwd = opts.Cwd
+	}
 	client := deps.apiClient
 	// P2 声明: 资产声明的模型 / 回合上限 —— 只在真的声明了时才生效, 且**弱于**
 	// 调用方显式传的 opts (显式参数 > 资产默认: 一个派生点说"这个子任务用快模型"
@@ -6853,6 +6857,21 @@ func runNestedAgent(ctx context.Context, deps *engineDeps, runAgent agent.RunAge
 	}
 	if opts.MaxTurns > 0 {
 		nestedCfg.MaxTurns = opts.MaxTurns
+	}
+	if opts.MaxToolResultChars > 0 {
+		nestedCfg.MaxToolResultChars = opts.MaxToolResultChars
+	}
+	if opts.MetricsWorkflow != "" {
+		nestedCfg.MetricsWorkflow = opts.MetricsWorkflow
+	}
+	if opts.MetricsRole != "" {
+		nestedCfg.MetricsRole = opts.MetricsRole
+	}
+	if opts.MetricsSource != "" {
+		nestedCfg.MetricsSource = opts.MetricsSource
+	}
+	if opts.MetricsPurpose != "" {
+		nestedCfg.MetricsPurpose = opts.MetricsPurpose
 	}
 	perm := deps.permChecker
 	if opts.ReadOnly {
@@ -7028,6 +7047,23 @@ func runNestedAgent(ctx context.Context, deps *engineDeps, runAgent agent.RunAge
 		}
 	}
 
+	if opts.OnEvent != nil || opts.ReturnFinalText {
+		res := agent.ConsumeNestedStream(nested.SubmitStream(ctx, agentPrompt), opts)
+		if res.Err == nil {
+			if term := nested.LastTerminal(); term.Error != nil {
+				res.Err = term.Error
+			} else if term.Reason != "" && term.Reason != "completed" {
+				res.Err = fmt.Errorf("subagent ended with %s", term.Reason)
+			}
+		}
+		if opts.OnResult != nil {
+			opts.OnResult(res)
+		}
+		if res.Err != nil {
+			return "", res.Err
+		}
+		return res.Text, nil
+	}
 	var sb strings.Builder
 	for msg := range nested.SubmitMessage(ctx, agentPrompt) {
 		if msg.Type != types.MessageTypeAssistant {

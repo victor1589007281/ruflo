@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -319,7 +320,7 @@ func Test图外派生_未装配轨迹时行为等价(t *testing.T) {
 		t.Fatalf("runAgent 调用次数 = %d, 期望 1 (观测不得多调一次)", len(gotOpts))
 	}
 	want := RunOptions{SubagentType: "coder", Model: "m1", ReadOnly: true}
-	if gotOpts[0] != want {
+	if !reflect.DeepEqual(gotOpts[0], want) {
 		t.Errorf("RunOptions = %+v, 期望 %+v", gotOpts[0], want)
 	}
 	if gotPrompts[0] != "干活" {
@@ -333,7 +334,7 @@ func Test图外派生_未装配轨迹时行为等价(t *testing.T) {
 	if res2.Content != res.Content || res2.IsError != res.IsError {
 		t.Errorf("装了轨迹后产出不等价: %+v vs %+v", res2, res)
 	}
-	if len(gotOpts) != 1 || gotOpts[0] != want || gotPrompts[0] != "干活" {
+	if len(gotOpts) != 1 || !reflect.DeepEqual(gotOpts[0], want) || gotPrompts[0] != "干活" {
 		t.Errorf("装了轨迹后透传不等价: opts=%+v prompts=%v", gotOpts, gotPrompts)
 	}
 }

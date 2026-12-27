@@ -489,6 +489,13 @@ func (t *CodecWebappTranslator) Translate(msg map[string]any) []map[string]any {
 		}
 		return []map[string]any{{"type": "rc_activity", "activity": activity}}
 
+	case MsgTaskStarted, MsgTaskProgress, MsgTaskNotification:
+		frame := codecWebappShallowCopy(msg)
+		delete(frame, "type")
+		frame["type"] = "system"
+		frame["subtype"] = typ
+		return []map[string]any{frame}
+
 	case MsgTurnQueued:
 		return []map[string]any{{"type": "rc_activity", "activity": map[string]any{"busy": true}}}
 

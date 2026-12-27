@@ -1058,9 +1058,10 @@ func (p *detachedProxy) handleIngest(ctx context.Context, req BridgeIngestReq) (
 	}
 
 	var (
-		emits   []detachedEmitItem
-		results []detachedResultDelivery
-		dropped int
+		emits      []detachedEmitItem
+		results    []detachedResultDelivery
+		taskFrames []detachedEmitItem
+		dropped    int
 	)
 	for _, raw := range req.Frames {
 		var m map[string]any
@@ -1090,6 +1091,9 @@ func (p *detachedProxy) handleIngest(ctx context.Context, req BridgeIngestReq) (
 				}
 			}
 			emits = append(emits, detachedEmitItem{msgType: typ, fields: fields})
+			if isTaskFrameType(typ) {
+				taskFrames = append(taskFrames, detachedEmitItem{msgType: typ, fields: fields})
+			}
 		}
 	}
 
@@ -1111,6 +1115,7 @@ func (p *detachedProxy) handleIngest(ctx context.Context, req BridgeIngestReq) (
 	aliveNow := p.alive && !p.killed
 	p.mu.Unlock()
 	if p.deps.Store != nil {
+		nowMs := time.Now().UnixMilli()
 		if _, err := p.deps.Store.Update(func(s *PersistedState) {
 			if req.Offset > s.RunnerOffset {
 				s.RunnerOffset = req.Offset
@@ -1120,6 +1125,9 @@ func (p *detachedProxy) handleIngest(ctx context.Context, req BridgeIngestReq) (
 			}
 			s.Runner.Pid = p.pid
 			s.Runner.Alive = aliveNow
+			for _, tf := range taskFrames {
+				ApplyTaskFrameToState(s, tf.msgType, tf.fields, nowMs)
+			}
 		}); err != nil {
 			if p.deps.Logf != nil {
 				p.deps.Logf("remotecontrol: detached ingest persist RunnerOffset failed: %v", err)

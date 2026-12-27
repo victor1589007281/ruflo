@@ -49,6 +49,9 @@ var officialClientEventTypes = map[string]bool{
 	MsgInterruptDismissed: true,
 	MsgConfigApplied:      true,
 	MsgActivity:           true,
+	MsgTaskStarted:        true,
+	MsgTaskProgress:       true,
+	MsgTaskNotification:   true,
 	MsgError:              true,
 	MsgTurnQueued:         true,
 }

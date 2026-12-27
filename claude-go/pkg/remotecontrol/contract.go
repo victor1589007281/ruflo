@@ -90,6 +90,9 @@ const (
 	MsgInterruptDismissed = "interrupt_dismissed"
 	MsgConfigApplied      = "config_applied"
 	MsgActivity           = "activity"
+	MsgTaskStarted        = "task_started"
+	MsgTaskProgress       = "task_progress"
+	MsgTaskNotification   = "task_notification"
 	MsgTurnInterruptAck   = "turn_interrupt_ack"
 	MsgRCGap              = "rc_gap"
 	MsgReset              = "reset"
@@ -362,6 +365,7 @@ type PersistedState struct {
 	Contract          ContractStats            `json:"contract"`
 	RCContractVersion int                      `json:"rcContractVersion"`
 	LastTermination   *TerminationInfo         `json:"lastTermination,omitempty"`
+	Activity          ActivityState            `json:"activity"`
 }
 
 // DefaultPersistedState 构造初始空状态（各切片/map 非 nil，便于 JSON 输出 []/{} 而非 null）。
@@ -377,6 +381,7 @@ func DefaultPersistedState(sessionID string) *PersistedState {
 		AllowRules:       []AllowRule{},
 		TurnKeys:         map[string]TurnKeyRecord{},
 		OwnerTrack:       TrackClaudeGo,
+		Activity:         ActivityState{Tasks: []TaskActivity{}},
 		Config: SessionConfig{
 			RunnerMode: RunnerModeInProcess,
 			Executor:   ExecutorNative,

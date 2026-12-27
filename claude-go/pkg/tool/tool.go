@@ -30,6 +30,7 @@ const DelegateToolName = "delegate_task"
 // 不应路由到快速执行模型 (路由例外见 engine.isDelegationResultTurn)。
 var delegationTools = map[string]bool{
 	DelegateToolName: true,
+	"Workflow":       true,
 	"Agent":          true,
 	"Task":           true, // Agent 的遗留别名
 }
@@ -255,6 +256,14 @@ type ToolContext struct {
 	// evidence.md 写成了 /home/victor/evidence.md —— 既污染宿主家目录, 又让
 	// 并发跑的多个任务互相覆盖同一份文件。空串 = 不限制 (改造前行为)。
 	WriteRoot string `json:"writeRoot,omitempty"`
+
+	// ToolUseID 是本次调用的协议 tool_use.id（RunToolUse 按调用写入副本）。
+	// Dynamic Workflow 的 task 帧用它把 task_notification 关联回工具调用。
+	ToolUseID string `json:"-"`
+
+	// StreamEmitter 可在工具执行期间发射额外流式事件（如 Dynamic Workflow 的
+	// task_started / task_progress / task_notification）。nil = 无流式出口。
+	StreamEmitter types.StreamEmitter `json:"-"`
 }
 
 // PathInPlanDir 判定展开后的绝对路径是否位于计划文件目录 (PlanFileDir) 内。

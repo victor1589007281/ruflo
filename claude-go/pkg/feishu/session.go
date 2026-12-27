@@ -869,6 +869,9 @@ func (sm *SessionManager) newProfileRegistry(profile builtin.ToolProfile, opts r
 		// 带轨迹底座 (design/01 §4.8 图外派生可见性): 每次 Agent 工具派生写一条
 		// KindNode/subagent Span。sm.traceStore 为 nil 时与 NewAgentTool 完全等价。
 		reg.Register(agent.NewAgentToolWithTrace(opts.runAgentFn, sm.traceStore))
+		// Dynamic Workflow 仅主会话暴露; 嵌套子代理不注册 Workflow (脚本内
+		// workflow() 由 dynworkflow 运行时负责一层嵌套, 不走工具面递归)。
+		reg.Register(agent.NewWorkflowTool(opts.runAgentFn))
 	}
 	// Advisor 顾问工具: 仅主会话 (chatID 非空) 注册; 嵌套 agent 不注册避免预算翻倍。
 	if advTool := sm.advisorToolFor(opts.chatID); advTool != nil {
@@ -1737,6 +1740,10 @@ func (sm *SessionManager) createSessionWithClient(chatID string, cli *api.Client
 //  4. 执行查询循环，收集所有 assistant 文本
 //  5. 返回合并后的结果
 func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.RunAgentFunc, agentPrompt string, opts agent.RunOptions) (string, error) {
+	nestedCwd := sm.config.Cwd
+	if strings.TrimSpace(opts.Cwd) != "" {
+		nestedCwd = opts.Cwd
+	}
 	permMode := types.PermissionMode(sm.config.PermissionMode)
 	permChecker := permissions.NewChecker(permMode)
 	if opts.ReadOnly {
@@ -1786,7 +1793,7 @@ func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.R
 	// 路径"的翻版)。
 	var hookRunner *hooks.Runner
 	compactor := compact.NewCompactor(nestedAPIClient, contextWindow)
-	promptMgr := prompt.NewManager(sm.config.Cwd)
+	promptMgr := prompt.NewManager(nestedCwd)
 	promptMgr.Model = nestedModel
 	promptMgr.SkillListing = sm.stageSkillListing("", agent.StageDeclFromContext(ctx).Skills)
 
@@ -1980,24 +1987,35 @@ func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.R
 
 	nestedMaxTurns := maxTurnsForStageRun(ctx, maxTurns)
 	cfg := &engine.Config{
-		Model:            model,
-		MaxTokens:        maxTokens,
-		MaxTurns:         nestedMaxTurns,
-		ContextWindow:    contextWindow,
-		Cwd:              sm.config.Cwd,
-		PermissionMode:   permMode,
-		IsNonInteractive: true,
-		Debug:            sm.config.Debug,
-		MetricsSource:    "nested_agent",
-		MetricsPurpose:   nestedPurpose,
-		Workflow:         runMeta.Workflow,
-		Role:             firstNonEmpty(opts.SubagentType, runMeta.Role),
-		Team:             runMeta.Team, // 13.7-P1 池个性化身份 (嵌套子代理继承团队名)
-		EDG:              sm.config.EDG,
+		Model:                  model,
+		MaxTokens:              maxTokens,
+		MaxTurns:               nestedMaxTurns,
+		ContextWindow:          contextWindow,
+		Cwd:                    nestedCwd,
+		PermissionMode:         permMode,
+		IsNonInteractive:       true,
+		Debug:                  sm.config.Debug,
+		MetricsSource:          "nested_agent",
+		MetricsPurpose:         nestedPurpose,
+		Workflow:               runMeta.Workflow,
+		Role:                   firstNonEmpty(opts.SubagentType, runMeta.Role),
+		Team:                   runMeta.Team, // 13.7-P1 池个性化身份 (嵌套子代理继承团队名)
+		EDG:                    sm.config.EDG,
 		DisableNearLimitWrapUp: sm.config.DisableNearLimitWrapUp,
 		NearLimitWrapUpTurns:   sm.config.NearLimitWrapUpTurns,
 		NearLimitWrapUpWallSec: sm.config.NearLimitWrapUpWallSec,
 	}
+	if opts.MaxToolResultChars > 0 {
+		cfg.MaxToolResultChars = opts.MaxToolResultChars
+	}
+	if opts.MetricsSource != "" {
+		cfg.MetricsSource = opts.MetricsSource
+	}
+	if opts.MetricsPurpose != "" {
+		cfg.MetricsPurpose = opts.MetricsPurpose
+	}
+	cfg.MetricsWorkflow = opts.MetricsWorkflow
+	cfg.MetricsRole = opts.MetricsRole
 	// P2 声明三连: 模型 / 回合上限 / 权限档。三者都**只在资产真的声明了**的时候
 	// 才覆盖, 且权限档只能往严里走 (见下)。
 	//
@@ -2076,6 +2094,23 @@ func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.R
 		}
 	}
 
+	if opts.OnEvent != nil || opts.ReturnFinalText {
+		res := agent.ConsumeNestedStream(nested.SubmitStream(ctx, agentPrompt), opts)
+		if res.Err == nil {
+			if term := nested.LastTerminal(); term.Error != nil {
+				res.Err = term.Error
+			} else if term.Reason != "" && term.Reason != "completed" {
+				res.Err = fmt.Errorf("subagent ended with %s", term.Reason)
+			}
+		}
+		if opts.OnResult != nil {
+			opts.OnResult(res)
+		}
+		if res.Err != nil {
+			return "", res.Err
+		}
+		return res.Text, nil
+	}
 	var sb strings.Builder
 	for msg := range nested.SubmitMessage(ctx, agentPrompt) {
 		if msg.Type != types.MessageTypeAssistant {
@@ -2796,8 +2831,8 @@ func (r *sessionAgentRunner) Execute(ctx context.Context, userPrompt string) (st
 		Role:             firstNonEmpty(r.runMeta.Role, r.role),
 		// 13.7-P1 池个性化身份: 团队 stage 的引擎配置带 Team, 池工具经 ToolContext
 		// 拿到 (team, role, asset) 三元组记 trial。
-		Team: r.runMeta.Team,
-		EDG:  r.sm.config.EDG,
+		Team:                   r.runMeta.Team,
+		EDG:                    r.sm.config.EDG,
 		DisableNearLimitWrapUp: r.sm.config.DisableNearLimitWrapUp,
 		NearLimitWrapUpTurns:   r.sm.config.NearLimitWrapUpTurns,
 		NearLimitWrapUpWallSec: r.sm.config.NearLimitWrapUpWallSec,
@@ -3168,4 +3203,3 @@ func buildCodeReasonError(code termreason.Code, source string, maxTurnsLimit int
 	}
 	return termreason.NewReasonError(code, source, msg, cause)
 }
-

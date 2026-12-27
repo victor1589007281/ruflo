@@ -1170,12 +1170,13 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			effectivePerm = *ov.PermModeOverride
 		}
 		tctx := &tool.ToolContext{
-			Cwd:              e.Config.Cwd,
-			PermissionMode:   effectivePerm,
-			MainLoopModel:    e.Config.Model,
-			IsNonInteractive: e.Config.IsNonInteractive,
-			Debug:            e.Config.Debug,
-			Messages:         messages,
+			Cwd:                e.Config.Cwd,
+			PermissionMode:     effectivePerm,
+			MainLoopModel:      e.Config.Model,
+			IsNonInteractive:   e.Config.IsNonInteractive,
+			Debug:              e.Config.Debug,
+			Messages:           messages,
+			MaxToolResultChars: e.maxToolResultChars(),
 			// session 与 owner 同口径 (R-H6): 都走 ctx 优先的解析, 不是各读一处字段。
 			SessionID: e.sessionFrom(ctx), // EnterPlanMode/ExitPlanMode 用会话级 plan flag
 			// owner 与 queryLoop 同口径 (R-H6): 都走 ownerFrom, 不是各读一处字段。
@@ -1347,9 +1348,9 @@ func finalizeNotice(last bool, remaining int, verified []string, instruction str
 // defaultNearLimitWrapUpTurns / defaultNearLimitWrapUpWallSec / nearLimitWrapUpMinMaxTurns
 // 是 P1-5 主循环默认近限收口的默认参数 (仅 queryLoop 使用; RunIsolated 不受影响)。
 const (
-	defaultNearLimitWrapUpTurns    = 2
-	defaultNearLimitWrapUpWallSec  = 90
-	nearLimitWrapUpMinMaxTurns     = 8
+	defaultNearLimitWrapUpTurns   = 2
+	defaultNearLimitWrapUpWallSec = 90
+	nearLimitWrapUpMinMaxTurns    = 8
 )
 
 // wallClockFinalizeNotice 构造墙钟接近 deadline 时的收口提示 (工具已撤, 立即交付)。

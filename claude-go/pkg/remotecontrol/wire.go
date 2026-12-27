@@ -232,6 +232,21 @@ func ClonePersistedState(s *PersistedState) *PersistedState {
 	if out.TurnKeys == nil {
 		out.TurnKeys = map[string]TurnKeyRecord{}
 	}
+	if out.Activity.Tasks == nil {
+		out.Activity.Tasks = []TaskActivity{}
+	}
+	for i := range out.Activity.Tasks {
+		wf := out.Activity.Tasks[i].Workflow
+		if wf == nil {
+			continue
+		}
+		if wf.Phases == nil {
+			wf.Phases = []PhaseActivity{}
+		}
+		if wf.Agents == nil {
+			wf.Agents = []AgentActivity{}
+		}
+	}
 	return &out
 }
 
