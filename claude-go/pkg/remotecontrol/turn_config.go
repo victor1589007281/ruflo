@@ -355,6 +355,9 @@ func (t *TurnController) UpdateConfig(ctx context.Context, patch ConfigPatch) (*
 	}
 
 	t.applyRuntimeConfig(ctx, persisted.Config, modeOrExecChange || modelChange)
+	if modelChange || modeOrExecChange {
+		t.syncSpecConfig(persisted.Config)
+	}
 	if changed || patch.ClearAllowRules {
 		t.publish(MsgConfigApplied, map[string]any{
 			"config":     persisted.Config,
@@ -546,6 +549,48 @@ func (t *TurnController) BindOwner(ownerApp, ownerKey string) (*PersistedState, 
 	}
 	t.writeSpecOwner(ownerApp, ownerKey)
 	return t.Snapshot(), nil
+}
+
+// syncSpecConfig mirrors model/cwd from the live SessionConfig into the
+// persisted session Spec. The engine reads cwd/model from the Spec when it
+// creates a session, so a config-only update otherwise leaves the engine on
+// the old values (e.g. saved workflow lookup under .claude/workflows fails).
+// Host.Ensure evicts a cached idle engine so the next turn rebuilds with the
+// new Spec; skip while a turn is running.
+func (t *TurnController) syncSpecConfig(cfg SessionConfig) {
+	host := t.sessionHost()
+	if host == nil || host.Busy(t.sessionID) {
+		return
+	}
+	existing, err := host.Get(t.sessionID)
+	if err != nil && !errors.Is(err, sessionapi.ErrNotFound) {
+		t.logf("remotecontrol: get Spec for %s failed: %v", t.sessionID, err)
+		return
+	}
+	sp := sessionapi.Spec{}
+	if err == nil {
+		sp = existing
+		if sp.ModelAlias == cfg.Model && sp.Cwd == cfg.Cwd {
+			return
+		}
+	} else {
+		sp.ID = t.sessionID
+		sp.Name = t.sessionID
+	}
+	if sp.ID == "" {
+		sp.ID = t.sessionID
+	}
+	if sp.Name == "" {
+		sp.Name = t.sessionID
+	}
+	if sp.ToolProfile == "" {
+		sp.ToolProfile = "coding"
+	}
+	sp.ModelAlias = cfg.Model
+	sp.Cwd = cfg.Cwd
+	if err := host.Ensure(sp); err != nil {
+		t.logf("remotecontrol: sync Spec for %s failed: %v", t.sessionID, err)
+	}
 }
 
 // ensureSpecForConfig 幂等确保会话 Spec 存在（只在 Spec 不存在时创建）。

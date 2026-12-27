@@ -57,6 +57,10 @@ type RunOptions struct {
 	MaxTurns int
 	// Cwd 非空时覆盖子代理工作目录 (Dynamic Workflow 的 worktree 隔离用)。
 	Cwd string
+	// ToolProfile 非空时指定子代理的工具档位 (chat|research|coding|team|analysis|admin)。
+	// Dynamic Workflow 用它继承父会话档位: 飞书/RC 的 runNestedAgent 默认按角色名启发式
+	// 回退到 chat 档 (无 Read/Bash)，会让 workflow 子代理无法读写文件。
+	ToolProfile string
 	// OnEvent 非空时 runNestedAgent 走流式路径，把子代理的流事件转成进度事件。
 	OnEvent types.StreamEmitter
 	// ReturnFinalText 为 true 时只返回最后一条 assistant 消息的正文

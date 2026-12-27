@@ -56,6 +56,10 @@
 | LLM 指标归组标签 | `pkg/engine/engine.go`（`MetricsWorkflow/MetricsRole` 仅影响指标，不影响角色提示词/EDG）、`pkg/agent/workflow_tool.go`、`cmd/claude-go/main.go`、`pkg/feishu/session.go` | 每次子代理调用在 `llm.jsonl` 打上 `workflow=<workflowName>`、`role=workflow-agent[:<label>]`、`purpose=<runID>`、`source=dynamic_workflow`；不与真实引擎角色/路由混用 |
 | 观测入口（webapp） | `backend/src/lib/tokenDb.ts`、`tokenIngest.ts`、`tokenWorkflows.ts`、`routes/token.ts`、`frontend/src/pages/Token.tsx` | `token_calls` 增 `workflow/role/purpose` 列（增量迁移，不重扫历史）；ingest 同时扫描 `~/.claude-go/metrics`（CLI/宿主）与 `~/rc-serve/state/metrics`（claude-go-rc stateDir），否则 RC 会话的子代理调用会整体漏计；新增 `GET /api/token/workflows`，原生与 claude-go 同一面板展示 workflow→agent 的计费/上下文/缓存命中/工具调用/成本；元数据仅暴露白名单字段（不返回 script/result/summary/logs/promptPreview） |
 | 轻量使用指引 | `WorkflowTool.Description()` | 在工具描述里固化：单代理短生命周期、单页/单模块、≤3–4 文件、目标 35–40K 上下文、Read offset/limit ≤150 行、优先 codeintel/rg、>8KB 自动落盘、共享静态 COMMON 前缀、小结构输出、60–70K 或 60 次工具调用时返回 2–5KB handoff 并由下一个新 agent 续做 |
+| 运行元数据（白名单） | `pkg/agent/workflow_tool.go`（`writeWorkflowRunMetadata`） | 每次 workflow 结束写 `<transcriptDir>/run.json`（schema `claude-go.workflow.run/v1`）：runId/status/时间/阶段/每个 agent 的 state·attempt·model·toolCalls·toolResultBytes·usage 汇总；**不含** prompt、script、result、preview、logs |
+| Workflow 子代理继承工具档位 | `pkg/agent/agent.go`（`RunOptions.ToolProfile`）、`pkg/agent/workflow_tool.go`（`NewWorkflowToolWithProfile`）、`pkg/feishu/session.go`（`profileForRunOptions`） | 修复 RC/飞书嵌套代理按角色名回退到 chat 档（无 Read/Bash）导致 workflow 子代理无法读写文件；父会话档位显式传入，`ReadOnly` 仍收窄为 research，不会放宽父档位 |
+| RC 会话 Spec 同步 cwd/model | `pkg/remotecontrol/turn_config.go`（`syncSpecConfig`） | `UpdateConfig` 改 cwd/model 时同步写回会话 Spec 并 `Host.Ensure`（仅空闲时），否则引擎仍用旧 cwd，`.claude/workflows` 已保存脚本查找失败 |
+| 引擎观测入口（webapp） | `backend/src/lib/dynamicWorkflowView.ts`、`routes/claudego.ts`、`lib/engineFeatures.ts`、`frontend/src/components/DynamicWorkflowPanel.tsx`、`EnginePanel.tsx` | `GET /api/claudego/engine/dynamic-workflow`（向量 `days/source/limit`）：同一口径聚合原生与 claude-go workflow，合并 token.db 指标与两边元数据，输出总体 summary、原生 vs claude-go 总对比、同名 workflow 对比、逐 run 阶段时间线与 agent 明细、缺失元数据提示；Engine 页新增 `dynamic_workflow` 卡片视图 |
 
 ### 3.2 已提供的确定性 / 原生脚本（与 §3.1 配套）
 
@@ -70,19 +74,23 @@
    - 每个 workflow 用 `pipeline`/`parallel` 拆分到“一页/一模块/一检查”一个 agent；
    - 同一 item 的续做通过脚本循环 `agent(handoff)` 完成；运行时已有 `journal.jsonl` + `resumeFromRunId` 保证中断可续；
    - 后续只在脚本/模板层推广，不在运行时硬性截断（遵守不设预算/并发/模型路由限制）。
-2. **Context Assembler（下一阶段，优先做纯确定性部分）**
+   - **状态**：已在 `lean-doc-audit.js` / `lean-doc-update.js` 落地并实测 handoff→continuation。
+2. **Context Assembler（下一阶段，尚未做成独立运行时组件）**
    - 进入每个 agent 的上下文只包含：静态任务说明、本 item 证据切片（≤2–3KB）、共享 facts 子集、必要的 1–4 个文件片段、上一步 handoff；
    - 禁止把全仓统计、全量日志、上一阶段所有结果拼进 prompt；
    - `schema` 输出限制小体积：摘要 ≤600 字 + 路径/行号证据 + 待办，而不是贴大段原文。
-3. **确定性节点与工具层**
+   - **现状**：目前由轻量脚本（facts pack、COMMON 前缀、每页一小 prompt、小 schema、handoff 截断）在提示词/脚本层实现；运行时没有强制上下文裁剪组件。
+3. **确定性节点与工具层（部分落地）**
    - 能由脚本/确定性函数/codeintel 计算的数字和命中列表，一律在 `agent()` 之外算好，不交给模型“数一遍”；
-   - 已有工具结果落盘（内容寻址）与结构化输出是工具层第一版；后续如需要，可在 `pkg/tool` 增加按内容哈希复用的读取缓存（只缓存只读结果、默认关闭，先观测再启用），不改模型路由。
-4. **Planner → DAG → 短 Worker → Verifier/Merger**
+   - 已有工具结果落盘（内容寻址）与结构化输出是工具层第一版；**尚未**实现按内容哈希复用的只读读取缓存（默认关闭、先观测再启用）；不改模型路由。
+4. **Planner → DAG → 短 Worker → Verifier/Merger（约定已给，运行时未强制）**
    - Planner 只产出任务清单/依赖（小 JSON），不读实现细节；
    - Worker 按 item 短事务执行，带 handoff；
    - Verifier 独立小上下文复核证据（path:line），Merger 只做结果去重与汇总，不重读源码。
-5. **观测开关（预留、默认关闭）**
+   - **现状**：由具体 workflow 脚本结构体现；运行时提供 `pipeline/parallel/phase/schema` 但不强制该拓扑。
+5. **观测开关（预留、默认关闭，尚未做成独立开关）**
    - 仅记录 KPI 与阈值触发次数（如 avg context/call、calls/task、tool_result_bytes/task、compactions、handoff 次数、tokens/deliverable）；不参与预算拒绝、并发限制或模型路由。
+   - **现状**：核心 KPI 已由 token.db 统一口径 + Engine → Dynamic Workflow 面板持续观测（始终开启、只读），没有单独的阈值/开关配置项。
 
 ### 3.4 验证清单
 
@@ -91,6 +99,7 @@
 - 真实 workflow 运行后检查：
   - `~/.claude-go/metrics/llm.jsonl` 中出现 `workflow/role/purpose`；
   - webapp `GET /api/token/workflows` 能按 workflow→agent 展示 billing 与 context 两套数字；
+  - `GET /api/claudego/engine/dynamic-workflow` 返回同一 run 的 phases/agents/run.json 明细，且 Engine 页 `dynamic_workflow` 视图可见；
   - 原生 workflow 的 `wf_*.json.totalTokens` 不再当账单使用。
 
 ## 4. 原生 Claude Dynamic Workflow 优化
@@ -136,3 +145,30 @@
 - 工具输出字节/任务：113MB → ≤35MB；
 - 出现 `handoff` 续做且无信息丢失（续做结果包含原任务证据链）；
 - workflow 面板能同时看到 billing 与 context 两套数字，并可按 workflow→agent 展开；错误单独计数。
+
+## 6. 2026-12-27 实测结果（原生 vs claude-go，同一 `lean-doc-audit` 脚本）
+
+所有数字来自 webapp `token.db` 统一口径（同一模型 `opencode:deepseek-v4.1-flash-ws`，参数 `pages=[overview, architecture]`）。
+
+| 指标 | 原生 Claude（`wf_3c8d14de-59e`） | claude-go（`wf_0f37c15da46e`，2 agent） | claude-go（`wf_23d8c0a61403`，schema 重试后续做） |
+|---|---|---|---|
+| status / agents | completed / 2 | completed / 2 | completed / 3 |
+| API calls | 40 | 72 | 73 |
+| tool calls | 84（42/agent） | 69（run.json） | 69 |
+| billing tokens | 2,881,102 | 2,014,764 | 1,928,262 |
+| avg context / call | 69,673 | 27,614 | 26,006 |
+| peak context | 124,155 | 47,585 | 42,321 |
+| cache hit rate | 92.2% | 92.6% | 93.0% |
+| tool_result_bytes | 原生未上报 | 236,787 | 209,890 |
+| duration | 300,842 ms | 254,166 ms | 174,213 ms |
+| cost（USD） | $0.193747 | $0.311482 | $0.309338 |
+| errors | 0 | 0 | 0 |
+
+结论与边界：
+- **原生轻量用法确实显著降低上下文**：与 2026-12-26 历史原生基线（12 个混合 workflow / 71 agent，平均上下文 101.8K、303.7 tool calls/agent、总 billing 886.9M）方向一致；本次受控同脚本 2 页对测中，原生平均上下文从 101.8K 降到 69.7K（约 −32%），但峰值仍 124K，工具调用 42/agent，说明原生长生命周期单 agent 的上下文仍比 claude-go 大得多（claude-go 为 26–27.6K，约 −60%）。
+- **历史基线不是同任务口径**：886.9M 总 billing 与 113MB 工具输出覆盖多个不同 workflow，不能直接和单个 2 页审计的运行成本相除；`lean-doc-audit` 的同脚本原生 vs claude-go 才是严格对照。
+- **本任务下 claude-go 的 token 更省**：billing 低约 30%（2.01M vs 2.88M）、平均上下文低约 60%（27.6K vs 69.7K）、工具调用 69 vs 84、耗时更短。调用次数更多（72 vs 40，包含一次 schema 重试）抵消了一部分批量优势。
+- **成本列不可跨端直接比较**：`token_calls.total_cost` 在原生侧记录 `model=deepseek-v4.1-flash`，claude-go 侧记录 `model=deepseek-v4.1-flash-ws`（`requested_model` 同为 `opencode:deepseek-v4.1-flash-ws`），现有定价表给前者各项单价约为后者的 2 倍（miss $0.30 vs $0.15/M、hit $0.006 vs $0.003/M、output $1.20 vs $0.60/M），导致 claude-go 账面 cost 反而更高（$0.311 vs $0.194）。这是计量映射差异，不是实际模型路由变化（未改路由）；跨端对比以 billing/context 为准。
+- **schema 重试差异**：`wf_23d8c0a61403` 的 architecture agent 第一次返回自然语言而非 JSON，触发 claude-go 校验重试，第二次返回 handoff 后又起 cont2 agent，共 3 agents/73 calls；`wf_0f37c15da46e` 同样经历一次 schema 重试（architecture attempt=2，调用 48 次）但最终 2 agents 完成。原生的结构化输出重试更稳；这是后续可优化点（不涉及预算/并发/模型路由）。
+- **已修复的阻塞缺陷**：首轮 claude-go 跑测（`wf_e675db25533d`，stopped）因 RC/飞书嵌套 agent 工具档位回退到 chat（无 Read/Bash）失败；已修复为 workflow 子代理继承父会话档位。该 stopped 运行仍留在 token.db/面板中作为历史记录，不纳入有效对比。
+- 面板中的 `sameName` 聚合当前会把同一时间窗内所有同名运行（含上述 stopped 的历史运行）一起平均；按精确对比时应以单 run 卡片为准，后续可考虑在面板增加完成态过滤开关。

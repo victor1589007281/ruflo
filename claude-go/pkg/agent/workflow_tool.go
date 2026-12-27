@@ -45,13 +45,22 @@ var (
 // WorkflowTool implements Claude Code's dynamic workflow capability: an embedded
 // JavaScript script orchestrates subagents through agent()/parallel()/pipeline().
 type WorkflowTool struct {
-	runAgent RunAgentFunc
+	runAgent    RunAgentFunc
+	toolProfile string
 }
 
 // NewWorkflowTool creates the Workflow tool backed by the same nested agent
 // runner used by Agent/delegate_task (streaming path with final-text result).
 func NewWorkflowTool(runFn RunAgentFunc) *WorkflowTool {
 	return &WorkflowTool{runAgent: runFn}
+}
+
+// NewWorkflowToolWithProfile creates the Workflow tool for a parent session
+// with a known tool profile. Workflow subagents inherit that profile so a
+// coding session's agents keep Read/Bash/StrReplace instead of falling back to
+// the chat profile in hosts whose nested runner infers profiles heuristically.
+func NewWorkflowToolWithProfile(runFn RunAgentFunc, toolProfile string) *WorkflowTool {
+	return &WorkflowTool{runAgent: runFn, toolProfile: strings.TrimSpace(toolProfile)}
 }
 
 var _ tool.Tool = (*WorkflowTool)(nil)
@@ -280,6 +289,27 @@ func (t *WorkflowTool) Call(ctx context.Context, input json.RawMessage, tctx *to
 			durationMs = res.Duration.Milliseconds()
 		}
 	}
+	// Safe process metadata for the webapp engine observation panel. It
+	// deliberately excludes prompts, scripts, results and logs.
+	finalSnap := emitter.lastSnapshot()
+	if res != nil {
+		finalSnap = res.Snapshot
+	}
+	writeWorkflowRunMetadata(transcriptDir, workflowRunMetadata{
+		runID:        runID,
+		taskID:       taskID,
+		workflowName: meta.Name,
+		description:  desc,
+		status:       status,
+		startedAt:    emitter.start.UnixMilli(),
+		finishedAt:   emitter.start.Add(time.Duration(durationMs) * time.Millisecond).UnixMilli(),
+		durationMs:   durationMs,
+		phaseMeta:    meta.Phases,
+		snapshot:     finalSnap,
+		toolUses:     toolUses,
+		toolBytes:    toolResultBytes,
+		usage:        usage,
+	})
 
 	output := ""
 	if res != nil && runErr == nil && status == "completed" {
@@ -333,6 +363,148 @@ func workflowFinalSummary(status string, res *dynworkflow.Result, output, errTex
 		return clipWorkflowText(errText, 400)
 	}
 	return "Workflow failed"
+}
+
+// workflowRunMetadata is the whitelisted process summary persisted as
+// <transcriptDir>/run.json. It contains only lifecycle/timing/counts; raw
+// prompts, scripts, results, previews and logs are intentionally absent.
+type workflowRunMetadata struct {
+	runID        string
+	taskID       string
+	workflowName string
+	description  string
+	status       string
+	startedAt    int64
+	finishedAt   int64
+	durationMs   int64
+	phaseMeta    []dynworkflow.PhaseMeta
+	snapshot     dynworkflow.Snapshot
+	toolUses     int
+	toolBytes    int
+	usage        types.UsageStats
+}
+
+type workflowRunPhaseMeta struct {
+	Index  int    `json:"index"`
+	Title  string `json:"title"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type workflowRunAgentMeta struct {
+	AgentID         string           `json:"agentId"`
+	Label           string           `json:"label"`
+	PhaseIndex      int              `json:"phaseIndex,omitempty"`
+	PhaseTitle      string           `json:"phaseTitle,omitempty"`
+	Model           string           `json:"model,omitempty"`
+	State           string           `json:"state"`
+	Attempt         int              `json:"attempt,omitempty"`
+	QueuedAt        int64            `json:"queuedAt,omitempty"`
+	StartedAt       int64            `json:"startedAt,omitempty"`
+	FinishedAt      int64            `json:"finishedAt,omitempty"`
+	DurationMs      int64            `json:"durationMs,omitempty"`
+	ToolCalls       int              `json:"toolCalls"`
+	ToolResultBytes int              `json:"toolResultBytes,omitempty"`
+	Usage           types.UsageStats `json:"usage,omitempty"`
+	Error           string           `json:"error,omitempty"`
+}
+
+type workflowRunMetaFile struct {
+	Schema               string                 `json:"schema"`
+	RunID                string                 `json:"runId"`
+	TaskID               string                 `json:"taskId"`
+	WorkflowName         string                 `json:"workflowName"`
+	Description          string                 `json:"description,omitempty"`
+	Status               string                 `json:"status"`
+	StartedAt            int64                  `json:"startedAt"`
+	FinishedAt           int64                  `json:"finishedAt"`
+	DurationMs           int64                  `json:"durationMs"`
+	DefaultModel         string                 `json:"defaultModel,omitempty"`
+	AgentCount           int                    `json:"agentCount"`
+	TotalToolCalls       int                    `json:"totalToolCalls"`
+	TotalToolResultBytes int                    `json:"totalToolResultBytes,omitempty"`
+	Phases               []workflowRunPhaseMeta `json:"phases"`
+	Agents               []workflowRunAgentMeta `json:"agents"`
+	Usage                types.UsageStats       `json:"usage,omitempty"`
+}
+
+func writeWorkflowRunMetadata(dir string, m workflowRunMetadata) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	phaseByIndex := map[int]string{}
+	for _, p := range m.phaseMeta {
+		if p.Title != "" {
+			phaseByIndex[len(phaseByIndex)+1] = p.Title
+		}
+	}
+	phases := make([]workflowRunPhaseMeta, 0, len(m.phaseMeta))
+	for _, p := range m.snapshot.Phases {
+		phases = append(phases, workflowRunPhaseMeta{Index: p.Index, Title: p.Title, Detail: p.Detail})
+		phaseByIndex[p.Index] = p.Title
+	}
+	if len(phases) == 0 {
+		for i, p := range m.phaseMeta {
+			phases = append(phases, workflowRunPhaseMeta{Index: i + 1, Title: p.Title, Detail: p.Detail})
+			phaseByIndex[i+1] = p.Title
+		}
+	}
+	agents := make([]workflowRunAgentMeta, 0, len(m.snapshot.Agents))
+	defaultModel := ""
+	for _, a := range m.snapshot.Agents {
+		u := types.NormalizeUsageStats(a.Tokens, a.Usage)
+		title := a.PhaseTitle
+		if title == "" && a.PhaseIndex > 0 {
+			title = phaseByIndex[a.PhaseIndex]
+		}
+		if defaultModel == "" && a.Model != "" {
+			defaultModel = a.Model
+		}
+		agents = append(agents, workflowRunAgentMeta{
+			AgentID:         a.ID,
+			Label:           a.Label,
+			PhaseIndex:      a.PhaseIndex,
+			PhaseTitle:      title,
+			Model:           a.Model,
+			State:           a.State,
+			Attempt:         a.Attempt,
+			QueuedAt:        a.QueuedAt,
+			StartedAt:       a.StartedAt,
+			FinishedAt:      a.FinishedAt,
+			DurationMs:      a.DurationMs,
+			ToolCalls:       a.ToolCalls,
+			ToolResultBytes: a.ToolResultBytes,
+			Usage:           u,
+			Error:           clipWorkflowText(a.Error, 300),
+		})
+	}
+	f := workflowRunMetaFile{
+		Schema:               "claude-go.workflow.run/v1",
+		RunID:                m.runID,
+		TaskID:               m.taskID,
+		WorkflowName:         m.workflowName,
+		Description:          m.description,
+		Status:               m.status,
+		StartedAt:            m.startedAt,
+		FinishedAt:           m.finishedAt,
+		DurationMs:           m.durationMs,
+		DefaultModel:         defaultModel,
+		AgentCount:           len(agents),
+		TotalToolCalls:       m.toolUses,
+		TotalToolResultBytes: m.toolBytes,
+		Phases:               phases,
+		Agents:               agents,
+		Usage:                types.NormalizeUsageStats(m.usage.TotalTokens, m.usage),
+	}
+	raw, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return
+	}
+	raw = append(raw, '\n')
+	tmp := filepath.Join(dir, "run.json.tmp")
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, filepath.Join(dir, "run.json"))
 }
 
 func formatWorkflowOutput(res *dynworkflow.Result) string {
@@ -449,6 +621,7 @@ func (t *WorkflowTool) workflowAgentFunc(cwd string, parentID types.AgentID, wor
 			Model:              opts.Model,
 			ParentID:           parentID,
 			Cwd:                runCwd,
+			ToolProfile:        t.toolProfile,
 			OnEvent:            forward,
 			ReturnFinalText:    true,
 			MaxToolResultChars: workflowMaxToolResultChars,
@@ -506,6 +679,7 @@ type workflowTaskEmitter struct {
 
 	mu           sync.Mutex
 	lastProgress time.Time
+	lastSnap     dynworkflow.Snapshot
 }
 
 func (e *workflowTaskEmitter) emitTask(kind types.StreamEventKind, task *types.TaskStreamEvent) {
@@ -537,12 +711,26 @@ func (e *workflowTaskEmitter) emitProgressCallback(snap dynworkflow.Snapshot) {
 	e.emitProgress(snap, false)
 }
 
+func (e *workflowTaskEmitter) lastSnapshot() dynworkflow.Snapshot {
+	if e == nil {
+		return dynworkflow.Snapshot{}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastSnap
+}
+
 func (e *workflowTaskEmitter) emitProgress(snap dynworkflow.Snapshot, force bool) {
-	if e == nil || e.emit == nil {
+	if e == nil {
 		return
 	}
 	now := time.Now()
 	e.mu.Lock()
+	e.lastSnap = snap
+	if e.emit == nil {
+		e.mu.Unlock()
+		return
+	}
 	if !force && !e.lastProgress.IsZero() && now.Sub(e.lastProgress) < workflowProgressThrottle {
 		e.mu.Unlock()
 		return

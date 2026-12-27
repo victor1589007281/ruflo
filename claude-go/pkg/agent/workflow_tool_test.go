@@ -31,9 +31,10 @@ const out = await parallel([
 return { out, args }
 `
 	var (
-		mu     sync.Mutex
-		events []types.StreamEvent
-		depths []int
+		mu       sync.Mutex
+		events   []types.StreamEvent
+		depths   []int
+		profiles []string
 	)
 	emit := func(ev types.StreamEvent) {
 		mu.Lock()
@@ -43,6 +44,7 @@ return { out, args }
 	runFn := func(ctx context.Context, prompt string, opts RunOptions) (string, error) {
 		mu.Lock()
 		depths = append(depths, SubagentDepth(ctx))
+		profiles = append(profiles, opts.ToolProfile)
 		mu.Unlock()
 		if opts.OnEvent != nil {
 			opts.OnEvent(types.StreamEvent{Kind: types.StreamEventToolStart, ToolName: "Bash", ToolInput: `{"command":"echo hi"}`})
@@ -56,7 +58,7 @@ return { out, args }
 		}
 		return "r:" + prompt, nil
 	}
-	wt := NewWorkflowTool(runFn)
+	wt := NewWorkflowToolWithProfile(runFn, "coding")
 	if wt.Name() != WorkflowToolName {
 		t.Fatalf("Name = %q", wt.Name())
 	}
@@ -86,7 +88,13 @@ return { out, args }
 
 	mu.Lock()
 	got := append([]types.StreamEvent(nil), events...)
+	gotProfiles := append([]string(nil), profiles...)
 	mu.Unlock()
+	for i, p := range gotProfiles {
+		if p != "coding" {
+			t.Errorf("subagent %d ToolProfile = %q, want coding (inherited from parent)", i, p)
+		}
+	}
 	if len(got) < 4 {
 		t.Fatalf("expected started + progress + notification events, got %d", len(got))
 	}
@@ -108,10 +116,47 @@ return { out, args }
 	}
 	// Transcript artifact layout expected by webapp.
 	dir := first.Task.TranscriptDir
-	for _, name := range []string{"script.js", "journal.jsonl", "output.txt"} {
+	for _, name := range []string{"script.js", "journal.jsonl", "output.txt", "run.json"} {
 		if st, err := os.Stat(filepath.Join(dir, name)); err != nil || st.IsDir() {
 			t.Errorf("missing artifact %s: %v", name, err)
 		}
+	}
+	// run.json is the safe process metadata used by the engine observation
+	// panel. It must carry phases/agents/counts but never prompts/results/script.
+	runMetaRaw, err := os.ReadFile(filepath.Join(dir, "run.json"))
+	if err != nil {
+		t.Fatalf("read run.json: %v", err)
+	}
+	var runMeta struct {
+		Schema         string `json:"schema"`
+		WorkflowName   string `json:"workflowName"`
+		Status         string `json:"status"`
+		AgentCount     int    `json:"agentCount"`
+		TotalToolCalls int    `json:"totalToolCalls"`
+		Phases         []struct {
+			Title string `json:"title"`
+		} `json:"phases"`
+		Agents []struct {
+			Label      string `json:"label"`
+			State      string `json:"state"`
+			PhaseTitle string `json:"phaseTitle"`
+			ToolCalls  int    `json:"toolCalls"`
+		} `json:"agents"`
+	}
+	if err := json.Unmarshal(runMetaRaw, &runMeta); err != nil {
+		t.Fatalf("unmarshal run.json: %v", err)
+	}
+	if runMeta.Schema != "claude-go.workflow.run/v1" || runMeta.WorkflowName != "demo-wf" || runMeta.Status != "completed" {
+		t.Errorf("run.json header = %#v", runMeta)
+	}
+	if runMeta.AgentCount != 2 || runMeta.TotalToolCalls != 2 || len(runMeta.Agents) != 2 {
+		t.Errorf("run.json counts = %#v", runMeta)
+	}
+	if len(runMeta.Phases) == 0 || runMeta.Agents[0].PhaseTitle == "" || runMeta.Agents[0].State == "" {
+		t.Errorf("run.json process metadata incomplete: %#v", runMeta)
+	}
+	if strings.Contains(string(runMetaRaw), "task one") || strings.Contains(string(runMetaRaw), "r:task one") || strings.Contains(string(runMetaRaw), "export const meta") {
+		t.Errorf("run.json leaked prompt/result/script: %s", string(runMetaRaw))
 	}
 	// Task frame sequence: progress with phases and agents, then completed notification.
 	var progressSeen bool

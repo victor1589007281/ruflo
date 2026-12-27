@@ -160,6 +160,18 @@ func TestNestedExplicitProfile_声明只能收窄不能放宽(t *testing.T) {
 
 // TestNestedExplicitProfile_只读派生不会因节点声明而拿到Shell 把上面那条最危险的
 // 组合放到真实输入上跑一遍: opts.ReadOnly=true 的派生 + 节点声明 coding。
+func TestProfileForRunOptions_继承父档位且只读仍收窄为research(t *testing.T) {
+	if got := profileForRunOptions(agent.RunOptions{ToolProfile: "coding"}, agent.RunMetadata{}); got != builtin.ToolProfileCoding {
+		t.Fatalf("显式继承 coding 档得到 %q", got)
+	}
+	if got := profileForRunOptions(agent.RunOptions{ToolProfile: "coding", ReadOnly: true}, agent.RunMetadata{}); got != builtin.ToolProfileResearch {
+		t.Fatalf("只读派生应优先收窄为 research, 实际 %q", got)
+	}
+	if got := profileForRunOptions(agent.RunOptions{ToolProfile: "bogus"}, agent.RunMetadata{}); got != builtin.ToolProfileChat {
+		t.Fatalf("非法档位应回退启发式 chat, 实际 %q", got)
+	}
+}
+
 func TestNestedExplicitProfile_只读派生不会因节点声明而拿到Shell(t *testing.T) {
 	fallback := profileForRunOptions(agent.RunOptions{ReadOnly: true}, agent.RunMetadata{})
 	if fallback != builtin.ToolProfileResearch {

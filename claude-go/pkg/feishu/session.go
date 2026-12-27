@@ -871,7 +871,7 @@ func (sm *SessionManager) newProfileRegistry(profile builtin.ToolProfile, opts r
 		reg.Register(agent.NewAgentToolWithTrace(opts.runAgentFn, sm.traceStore))
 		// Dynamic Workflow 仅主会话暴露; 嵌套子代理不注册 Workflow (脚本内
 		// workflow() 由 dynworkflow 运行时负责一层嵌套, 不走工具面递归)。
-		reg.Register(agent.NewWorkflowTool(opts.runAgentFn))
+		reg.Register(agent.NewWorkflowToolWithProfile(opts.runAgentFn, string(profile)))
 	}
 	// Advisor 顾问工具: 仅主会话 (chatID 非空) 注册; 嵌套 agent 不注册避免预算翻倍。
 	if advTool := sm.advisorToolFor(opts.chatID); advTool != nil {
@@ -1079,6 +1079,12 @@ func profileForRunOptions(opts agent.RunOptions, meta agent.RunMetadata) builtin
 	role := strings.ToLower(firstNonEmpty(opts.SubagentType, meta.Role, meta.Purpose))
 	if opts.ReadOnly || strings.Contains(role, "research") || strings.Contains(role, "review") || strings.Contains(role, "plan") {
 		return builtin.ToolProfileResearch
+	}
+	// Explicit profile from the parent (Dynamic Workflow inherits the session
+	// profile). Keeps the constraint monotonic: the parent's own profile can
+	// never be wider than itself, while ReadOnly still narrows to research.
+	if p := builtin.ToolProfile(strings.TrimSpace(opts.ToolProfile)); p != "" && builtin.ValidToolProfile(p) {
+		return builtin.NormalizeToolProfile(p)
 	}
 	if strings.Contains(role, "coder") || strings.Contains(role, "tester") || strings.Contains(role, "architect") ||
 		strings.Contains(role, "implement") || strings.Contains(role, "build") {
