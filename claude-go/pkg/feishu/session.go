@@ -32,6 +32,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/memory"
 	"github.com/anthropic/claude-go/pkg/permissions"
 	"github.com/anthropic/claude-go/pkg/prompt"
+	"github.com/anthropic/claude-go/pkg/ptc"
 	sessionstore "github.com/anthropic/claude-go/pkg/session"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
 	"github.com/anthropic/claude-go/pkg/sessionworker"
@@ -803,6 +804,11 @@ func (sm *SessionManager) newProfileRegistry(profile builtin.ToolProfile, opts r
 	// / AllowedTools 治理集对它们同样生效 (受限档位可以按需关掉)。
 	builtin.RegisterMemoryToolsWithRemote(reg, sm.memoryStore, sm.memRemote)
 
+	// PTC run_code (程序化工具调用): 默认关闭, 由 CLAUDE_GO_PTC_ENABLED 开关控制。
+	// 注册在 profile/记忆工具之后, 与其它工具同级受 DisabledTools/AllowedTools 治理;
+	// 子调用仍经同一条 RunToolUse 权限/hooks 链并额外校验本 run 的治理边界。
+	ptc.MaybeRegister(reg)
+
 	if opts.includeFeishuTools && opts.chatID != "" && sm.mediaSendFn != nil {
 		reg.Register(NewFeishuSendFileTool(opts.chatID, sm.mediaSendFn))
 	}
@@ -893,11 +899,17 @@ func shortSkillListing(reg *skills.Registry) string {
 // shortSkillListingInDir 带工作目录的变体: paths 声明命中的技能才进清单
 // (第七章缺口修复: SKILL.md paths 从死字段变为运行期可见性条件)。
 func shortSkillListingInDir(reg *skills.Registry, dir string) string {
+	return shortSkillListingInDirBudget(reg, dir, 0)
+}
+
+// shortSkillListingInDirBudget 带上下文窗口的动态预算变体:
+// 描述预算 = min(2% 窗口, 5000 tokens), 名称始终全部写出。
+func shortSkillListingInDirBudget(reg *skills.Registry, dir string, contextWindowTokens int) string {
 	if reg == nil || reg.Count() == 0 {
 		return ""
 	}
 	// 0 = 不设软上限, 由描述字符预算约束; 所有技能名称始终可见 (可发现性)。
-	return reg.FormatShortListingForDir(0, dir)
+	return reg.FormatShortListingForDirWithBudget(0, dir, contextWindowTokens)
 }
 
 // interactiveOnlyTools 在团队 stage 里**结构性不可能用上**的工具。
@@ -940,15 +952,19 @@ func dropInteractiveOnlyTools(reg *tool.Registry) {
 //
 // 角色未声明任何技能时不再倒整个技能库, 只留一句"其余在池里"的指路 (见下)。
 func (sm *SessionManager) roleScopedSkillListing(role string) string {
+	return sm.roleScopedSkillListingBudget(role, 0)
+}
+
+func (sm *SessionManager) roleScopedSkillListingBudget(role string, contextWindowTokens int) string {
 	if sm.skillReg == nil || sm.skillReg.Count() == 0 {
 		return ""
 	}
 	if sm.roleRegistry == nil {
 		// 没有角色注册表就没有"角色相关"这个判据, 此时保持旧行为 (全量短清单),
 		// 不要因为缺一个可选项就把技能面整段抹掉。
-		return shortSkillListingInDir(sm.skillReg, sm.config.Cwd)
+		return shortSkillListingInDirBudget(sm.skillReg, sm.config.Cwd, contextWindowTokens)
 	}
-	out := sm.skillReg.FormatShortListingForNames(sm.roleRegistry.RoleSkills(role))
+	out := sm.skillReg.FormatShortListingForNamesWithBudget(sm.roleRegistry.RoleSkills(role), contextWindowTokens)
 	if out != "" {
 		return out
 	}
@@ -966,7 +982,11 @@ func (sm *SessionManager) roleScopedSkillListing(role string) string {
 // [deprecated] 痕迹同一口径。区分"没注册"与"注册了但不可注入"(shadow/archived)
 // 是有意的: 后者是运维已知的状态, 前者一定是打错了字。
 func (sm *SessionManager) stageSkillListing(role string, extra []string) string {
-	base := sm.roleScopedSkillListing(role)
+	return sm.stageSkillListingBudget(role, extra, 0)
+}
+
+func (sm *SessionManager) stageSkillListingBudget(role string, extra []string, contextWindowTokens int) string {
+	base := sm.roleScopedSkillListingBudget(role, contextWindowTokens)
 	if len(extra) == 0 || sm.skillReg == nil || sm.skillReg.Count() == 0 {
 		return base
 	}
@@ -980,7 +1000,7 @@ func (sm *SessionManager) stageSkillListing(role string, extra []string) string 
 		log.Printf("[Skills] 阶段 (角色 %s) 声明的技能未在注册表里, 这部分声明不生效: %s",
 			role, strings.Join(unknown, ", "))
 	}
-	listed := sm.skillReg.FormatShortListingForNames(extra)
+	listed := sm.skillReg.FormatShortListingForNamesWithBudget(extra, contextWindowTokens)
 	if listed == "" {
 		return base
 	}
@@ -1077,20 +1097,45 @@ func inferFeishuToolProfile(text string) builtin.ToolProfile {
 //	      而不是"这个团队在跑哪种工作流"。
 func profileForRunOptions(opts agent.RunOptions, meta agent.RunMetadata) builtin.ToolProfile {
 	role := strings.ToLower(firstNonEmpty(opts.SubagentType, meta.Role, meta.Purpose))
-	if opts.ReadOnly || strings.Contains(role, "research") || strings.Contains(role, "review") || strings.Contains(role, "plan") {
+	// Dynamic Workflow subagents get the workflow profile when their normal
+	// resolution would land on a profile without Bash (chat/research/team/
+	// analysis). Read-only workflow agents still need shell data processing
+	// (jq/awk/wc/stat), so workflow read-only tools must not drop Bash. Coding
+	// and admin parents keep their own profile (already have Bash + file edits).
+	dynamicWorkflow := opts.MetricsSource == "dynamic_workflow"
+	readOnlyRole := opts.ReadOnly || strings.Contains(role, "research") ||
+		strings.Contains(role, "review") || strings.Contains(role, "plan")
+	if readOnlyRole {
+		if dynamicWorkflow {
+			return builtin.ToolProfileWorkflow
+		}
 		return builtin.ToolProfileResearch
 	}
 	// Explicit profile from the parent (Dynamic Workflow inherits the session
 	// profile). Keeps the constraint monotonic: the parent's own profile can
 	// never be wider than itself, while ReadOnly still narrows to research.
 	if p := builtin.ToolProfile(strings.TrimSpace(opts.ToolProfile)); p != "" && builtin.ValidToolProfile(p) {
-		return builtin.NormalizeToolProfile(p)
+		p = builtin.NormalizeToolProfile(p)
+		if dynamicWorkflow && !profileShipsBash(p) {
+			return builtin.ToolProfileWorkflow
+		}
+		return p
 	}
 	if strings.Contains(role, "coder") || strings.Contains(role, "tester") || strings.Contains(role, "architect") ||
 		strings.Contains(role, "implement") || strings.Contains(role, "build") {
 		return builtin.ToolProfileCoding
 	}
+	if dynamicWorkflow {
+		return builtin.ToolProfileWorkflow
+	}
 	return builtin.ToolProfileChat
+}
+
+// profileShipsBash reports whether a builtin profile already exposes Bash.
+// Dynamic Workflow uses this to avoid downgrading a read-only inherited
+// profile (chat/research/team/analysis) to one without shell access.
+func profileShipsBash(profile builtin.ToolProfile) bool {
+	return builtin.ProfileHasBash(profile)
 }
 
 // profileForTeamRole 按**角色名子串**猜工具档位 —— 21.8.12 P3/W5 的待退役项。
@@ -1544,7 +1589,7 @@ func (sm *SessionManager) createSessionWithClient(chatID string, cli *api.Client
 		promptMgr.CustomPrompt = sm.config.SystemPrompt
 	}
 	promptMgr.Model = cli.Model
-	promptMgr.SkillListing = shortSkillListingInDir(sm.skillReg, effCwd)
+	promptMgr.SkillListing = shortSkillListingInDirBudget(sm.skillReg, effCwd, contextWindow)
 	promptMgr.ProductName = "Claude Code (Go) - Feishu Bot"
 	promptMgr.ShowEnvironmentDate = sm.config.EnvironmentDate
 	promptMgr.HookConfigs = sm.hookConfigs
@@ -1801,7 +1846,7 @@ func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.R
 	compactor := compact.NewCompactor(nestedAPIClient, contextWindow)
 	promptMgr := prompt.NewManager(nestedCwd)
 	promptMgr.Model = nestedModel
-	promptMgr.SkillListing = sm.stageSkillListing("", agent.StageDeclFromContext(ctx).Skills)
+	promptMgr.SkillListing = sm.stageSkillListingBudget("", agent.StageDeclFromContext(ctx).Skills, contextWindow)
 
 	model := nestedModel
 	if opts.Model != "" {
@@ -1920,7 +1965,7 @@ func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.R
 	// 而那条技能的 paths 与这个工作目录不匹配"时, 只有这一行能让它进清单。
 	// 这正是 P2 要的语义: 显式声明 > 目录推断。
 	if assetBind != nil && len(assetBind.Skills) > 0 {
-		extra := sm.skillReg.FormatShortListingForNames(assetBind.Skills)
+		extra := sm.skillReg.FormatShortListingForNamesWithBudget(assetBind.Skills, contextWindow)
 		if strings.TrimSpace(extra) != "" {
 			if promptMgr.SkillListing != "" {
 				promptMgr.SkillListing = promptMgr.SkillListing + "\n" + extra
@@ -2022,6 +2067,7 @@ func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.R
 	}
 	cfg.MetricsWorkflow = opts.MetricsWorkflow
 	cfg.MetricsRole = opts.MetricsRole
+	cfg.ReadCache = opts.ReadCache
 	// P2 声明三连: 模型 / 回合上限 / 权限档。三者都**只在资产真的声明了**的时候
 	// 才覆盖, 且权限档只能往严里走 (见下)。
 	//
@@ -2107,6 +2153,11 @@ func (sm *SessionManager) runNestedAgent(ctx context.Context, runAgentFn agent.R
 				res.Err = term.Error
 			} else if term.Reason != "" && term.Reason != "completed" {
 				res.Err = fmt.Errorf("subagent ended with %s", term.Reason)
+			}
+		}
+		if compactor != nil {
+			if n, _ := compactor.Stats(); n > 0 {
+				res.Compactions = int(n)
 			}
 		}
 		if opts.OnResult != nil {
@@ -2584,6 +2635,8 @@ func mapExplicitToolProfile(s string) builtin.ToolProfile {
 		return builtin.ToolProfileTeam
 	case "analysis":
 		return builtin.ToolProfileAnalysis
+	case "workflow":
+		return builtin.ToolProfileWorkflow
 	case "admin":
 		return builtin.ToolProfileAdmin
 	default:
@@ -2775,7 +2828,7 @@ func (r *sessionAgentRunner) Execute(ctx context.Context, userPrompt string) (st
 	promptMgr.Model = modelOverride
 	// 角色相关技能才列出; 其余走统一池按需检索 (见 roleScopedSkillListing 注释)。
 	// 阶段声明的技能并入 (不替换角色技能) —— 见 stageSkillListing。
-	promptMgr.SkillListing = r.sm.stageSkillListing(r.role, agent.StageDeclFromContext(ctx).Skills)
+	promptMgr.SkillListing = r.sm.stageSkillListingBudget(r.role, agent.StageDeclFromContext(ctx).Skills, contextWindow)
 
 	// 角色提示词: 优先使用外部传入的, 再尝试从 RoleRegistry 获取 (含专属 Skills)
 	effectivePrompt := r.systemPrompt

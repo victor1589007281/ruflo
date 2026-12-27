@@ -214,6 +214,11 @@ func RunToolUse(
 	if tctx != nil {
 		callTctx := *tctx
 		callTctx.ToolUseID = toolUseID
+		// 让工具内部发起的子调用 (PTC run_code) 拿到与本层相同的 hook runner,
+		// 即使装配方只把 hookRunner 传给 RunTools 而没有预先填 ToolContext。
+		if callTctx.ToolHookRunner == nil && hookRunner != nil {
+			callTctx.ToolHookRunner = hookRunner
+		}
 		tctx = &callTctx
 	}
 	if tctx != nil && tctx.ObserveToolCall != nil {
@@ -389,15 +394,33 @@ func RunToolUse(
 	}
 	var result *ToolResult
 	var err error
-	if tctx != nil && tctx.Idempotency != nil && IdempotentOf(t) {
-		key := types.IdempotencyKey(toolName, block.Input)
-		result, _, err = tctx.Idempotency.Do(ctx, key, func() (*ToolResult, error) {
-			return callWithTimeout(ctx, TimeoutOf(t), callFn)
-		})
-	} else {
-		result, err = callWithTimeout(ctx, TimeoutOf(t), callFn)
+	cacheActive := tctx != nil && tctx.ReadCache != nil
+	cacheHit := false
+	if cacheActive {
+		if cached, ok := tctx.ReadCache.Lookup(toolName, block.Input, tctx.Cwd); ok {
+			result = cached
+			cacheHit = true
+		}
+	}
+	var cacheNotice string
+	if !cacheHit {
+		if tctx != nil && tctx.Idempotency != nil && IdempotentOf(t) {
+			key := types.IdempotencyKey(toolName, block.Input)
+			result, _, err = tctx.Idempotency.Do(ctx, key, func() (*ToolResult, error) {
+				return callWithTimeout(ctx, TimeoutOf(t), callFn)
+			})
+		} else {
+			result, err = callWithTimeout(ctx, TimeoutOf(t), callFn)
+		}
+		if cacheActive && err == nil && result != nil {
+			cacheNotice = tctx.ReadCache.AfterCall(toolName, block.Input, tctx.Cwd, t.IsReadOnly(block.Input), result)
+		}
 	}
 	if err != nil {
+		if cacheActive {
+			// 失败调用也可能已经有部分副作用；按可能写入处理并失效缓存。
+			tctx.ReadCache.AfterCall(toolName, block.Input, tctx.Cwd, false, nil)
+		}
 		content := fmt.Sprintf("工具执行错误: %v", err)
 		if errors.Is(err, ErrToolTimedOut) {
 			// 超时单独给一句可执行的建议：模型看到"执行错误"会原样重试，而重试一个
@@ -417,7 +440,15 @@ func RunToolUse(
 		_ = hookRunner.RunPostToolUseHooks(toolName, block.Input, result.Content, result.IsError)
 	}
 
-	content := applyResultByteLimit(toolName, block.Input, result.Content, tctx, ResultLimitOf(t))
+	resultContent := result.Content
+	if cacheNotice != "" {
+		if strings.TrimSpace(resultContent) == "" {
+			resultContent = cacheNotice
+		} else {
+			resultContent = strings.TrimSpace(resultContent) + "\n\n" + cacheNotice
+		}
+	}
+	content := applyResultByteLimit(toolName, block.Input, resultContent, tctx, ResultLimitOf(t))
 	if preHookContext != "" {
 		content = preHookContext + "\n\n" + content
 	}

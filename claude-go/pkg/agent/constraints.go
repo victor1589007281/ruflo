@@ -61,6 +61,9 @@ const (
 	ProfileCoding   = "coding"
 	ProfileTeam     = "team"
 	ProfileAnalysis = "analysis"
+	// ProfileWorkflow is the Dynamic Workflow subagent profile: research/read
+	// surface plus unrestricted Bash.
+	ProfileWorkflow = "workflow"
 	ProfileAdmin    = "admin"
 )
 
@@ -99,6 +102,7 @@ var profileCaps = map[string]Capability{
 	ProfileAnalysis: CapReadFS | CapReadIndex | CapNet,
 	ProfileTeam:     CapReadFS | CapReadIndex | CapWriteIndex | CapTask | CapInteract,
 	ProfileResearch: CapReadFS | CapReadIndex | CapWriteIndex | CapTask | CapNet | CapInteract | CapPlan,
+	ProfileWorkflow: CapReadFS | CapReadIndex | CapWriteIndex | CapTask | CapNet | CapInteract | CapPlan | CapExec,
 	ProfileCoding:   CapReadFS | CapWriteFS | CapExec | CapReadIndex | CapWriteIndex | CapTask | CapInteract | CapPlan,
 	ProfileAdmin:    CapAll,
 }

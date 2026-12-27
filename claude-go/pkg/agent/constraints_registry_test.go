@@ -97,7 +97,7 @@ func TestProfileCaps_每个工具都已分类(t *testing.T) {
 	// 否则档位偏序 (Narrow 的判据) 会静默失真。
 	for _, p := range []builtin.ToolProfile{
 		builtin.ToolProfileChat, builtin.ToolProfileAnalysis, builtin.ToolProfileTeam,
-		builtin.ToolProfileResearch, builtin.ToolProfileCoding, builtin.ToolProfileAdmin,
+		builtin.ToolProfileResearch, builtin.ToolProfileWorkflow, builtin.ToolProfileCoding, builtin.ToolProfileAdmin,
 	} {
 		for _, name := range realProfileTools(t, p) {
 			if _, ok := toolNameCaps[name]; !ok {
@@ -111,7 +111,7 @@ func TestProfileCaps_每个工具都已分类(t *testing.T) {
 func TestProfileCaps_与真实注册表双向一致(t *testing.T) {
 	profiles := []builtin.ToolProfile{
 		builtin.ToolProfileChat, builtin.ToolProfileAnalysis, builtin.ToolProfileTeam,
-		builtin.ToolProfileResearch, builtin.ToolProfileCoding, builtin.ToolProfileAdmin,
+		builtin.ToolProfileResearch, builtin.ToolProfileWorkflow, builtin.ToolProfileCoding, builtin.ToolProfileAdmin,
 	}
 	// 每个档位的"特权工具集" (剔除不占位的成型类工具)。
 	privileged := map[builtin.ToolProfile]map[string]bool{}
@@ -159,7 +159,8 @@ func TestProfileCaps_档位名与builtin常量逐字一致(t *testing.T) {
 	pairs := map[string]builtin.ToolProfile{
 		agent.ProfileChat: builtin.ToolProfileChat, agent.ProfileResearch: builtin.ToolProfileResearch,
 		agent.ProfileCoding: builtin.ToolProfileCoding, agent.ProfileTeam: builtin.ToolProfileTeam,
-		agent.ProfileAnalysis: builtin.ToolProfileAnalysis, agent.ProfileAdmin: builtin.ToolProfileAdmin,
+		agent.ProfileAnalysis: builtin.ToolProfileAnalysis, agent.ProfileWorkflow: builtin.ToolProfileWorkflow,
+		agent.ProfileAdmin: builtin.ToolProfileAdmin,
 	}
 	if len(pairs) != len(agent.KnownProfiles()) {
 		t.Fatalf("档位数量不一致: 本包 %d, 对照 %d", len(agent.KnownProfiles()), len(pairs))

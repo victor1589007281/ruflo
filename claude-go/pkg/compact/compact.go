@@ -144,6 +144,13 @@ type CompactionStats struct {
 	// Recompacted 是否因约束丢失触发过重压 (至多一次)。
 	Recompacted bool
 
+	// EarlierFiles / EarlierCommands / EarlierArtifacts 是确定性 checkpoint 回读
+	// 块的内容计数 (不从 LLM 摘要推断): 摘要折叠了多少历史文件引用、Bash 命令
+	// 账本条目, 以及有多少条大工具结果落盘为 full_artifact 引用。
+	EarlierFiles     int
+	EarlierCommands  int
+	EarlierArtifacts int
+
 	// Stub 折叠边界上 tool_result 的折叠计数。
 	//
 	// **当前恒为 {0 0 0}**: 折叠边界的产物是 [boundary, summary, ...tail], 其中
@@ -337,6 +344,14 @@ func (c *Compactor) compactLocked(ctx context.Context, messages []types.Message,
 		}
 	}
 
+	// 确定性回读块: 摘要由 LLM 写, 但 earlier files / 已核验命令 / 失败死路 /
+	// 大工具结果 artifact 由消息历史直接算出并附在摘要后。LLM 漏写的证据不会
+	// 随历史一起丢失 (借鉴 MiniMax Code checkpoint compaction)。
+	readback := collectCheckpointReadback(toCompress, c.refStore)
+	st.EarlierFiles = len(readback.Files)
+	st.EarlierCommands = len(readback.Commands)
+	st.EarlierArtifacts = len(readback.Refs)
+
 	summaryText, err := c.summarize(ctx, toCompress, nil)
 	if err != nil {
 		return nil, st, fmt.Errorf("压缩请求失败: %w", err)
@@ -369,6 +384,9 @@ func (c *Compactor) compactLocked(ctx context.Context, messages []types.Message,
 		}
 	}
 
+	if readback.Text != "" {
+		summaryText = summaryText + "\n\n" + readback.Text
+	}
 	st.SummaryTokens = len(summaryText) / 4 // 与 estimateTokens 同口径
 
 	// 构建压缩后的消息序列
@@ -431,9 +449,7 @@ func (c *Compactor) summarize(ctx context.Context, toCompress []types.Message, r
 	// 重压时把约束块放在**最前面**: 后面的历史正文极长 (可达数万字符), 把要求
 	// 压在末尾会让它在长上下文里被稀释 —— 而这正是上一次漏掉它的同一个成因。
 	sb.WriteString(constraintPromptBlock(retryMissing))
-	sb.WriteString("Please provide a concise summary of the following conversation. ")
-	sb.WriteString("Focus on: key decisions made, files modified, current state of the task, and important context. ")
-	sb.WriteString("Be specific about file paths, function names, and technical details. ")
+	sb.WriteString(checkpointPrompt)
 	// 常规路径也显式提一句约束保留 —— 让重压成为**例外**而非常规路径。多数约束
 	// 靠这一句就够了, 重压只兜住剩下的。
 	sb.WriteString("Preserve all hard constraints and prohibitions stated by the user verbatim.\n\n")

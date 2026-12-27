@@ -172,6 +172,35 @@ func TestProfileForRunOptions_继承父档位且只读仍收窄为research(t *te
 	}
 }
 
+// Dynamic Workflow read-only agents must still get Bash for data processing
+// (jq/awk/wc/stat). Non-workflow read-only agents keep the stricter research
+// profile so the general security boundary is unchanged.
+func TestProfileForRunOptions_workflow只读保留Bash(t *testing.T) {
+	cases := []struct {
+		name string
+		opts agent.RunOptions
+		meta agent.RunMetadata
+		want builtin.ToolProfile
+	}{
+		{"workflow + research parent", agent.RunOptions{MetricsSource: "dynamic_workflow", ToolProfile: "research"}, agent.RunMetadata{}, builtin.ToolProfileWorkflow},
+		{"workflow + analysis parent", agent.RunOptions{MetricsSource: "dynamic_workflow", ToolProfile: "analysis"}, agent.RunMetadata{}, builtin.ToolProfileWorkflow},
+		{"workflow + chat parent", agent.RunOptions{MetricsSource: "dynamic_workflow", ToolProfile: "chat"}, agent.RunMetadata{}, builtin.ToolProfileWorkflow},
+		{"workflow + readOnly", agent.RunOptions{MetricsSource: "dynamic_workflow", ReadOnly: true}, agent.RunMetadata{}, builtin.ToolProfileWorkflow},
+		{"workflow + reviewer role", agent.RunOptions{MetricsSource: "dynamic_workflow", SubagentType: "reviewer"}, agent.RunMetadata{}, builtin.ToolProfileWorkflow},
+		{"workflow default", agent.RunOptions{MetricsSource: "dynamic_workflow"}, agent.RunMetadata{}, builtin.ToolProfileWorkflow},
+		{"workflow + coding parent keeps coding", agent.RunOptions{MetricsSource: "dynamic_workflow", ToolProfile: "coding"}, agent.RunMetadata{}, builtin.ToolProfileCoding},
+		{"workflow + coder role keeps coding", agent.RunOptions{MetricsSource: "dynamic_workflow", SubagentType: "coder"}, agent.RunMetadata{}, builtin.ToolProfileCoding},
+		{"workflow + admin parent keeps admin", agent.RunOptions{MetricsSource: "dynamic_workflow", ToolProfile: "admin"}, agent.RunMetadata{}, builtin.ToolProfileAdmin},
+		{"non-workflow readOnly stays research", agent.RunOptions{ReadOnly: true}, agent.RunMetadata{}, builtin.ToolProfileResearch},
+		{"non-workflow reviewer stays research", agent.RunOptions{SubagentType: "reviewer"}, agent.RunMetadata{}, builtin.ToolProfileResearch},
+	}
+	for _, c := range cases {
+		if got := profileForRunOptions(c.opts, c.meta); got != c.want {
+			t.Errorf("%s: got %q want %q", c.name, got, c.want)
+		}
+	}
+}
+
 func TestNestedExplicitProfile_只读派生不会因节点声明而拿到Shell(t *testing.T) {
 	fallback := profileForRunOptions(agent.RunOptions{ReadOnly: true}, agent.RunMetadata{})
 	if fallback != builtin.ToolProfileResearch {

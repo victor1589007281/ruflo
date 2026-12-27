@@ -15,6 +15,7 @@ func TestMapExplicitToolProfile(t *testing.T) {
 		"  team  ": builtin.ToolProfileTeam,   // 两侧空白容错
 		"analysis": builtin.ToolProfileAnalysis,
 		"research": builtin.ToolProfileResearch,
+		"workflow": builtin.ToolProfileWorkflow,
 		"chat":     builtin.ToolProfileChat,
 		"admin":    builtin.ToolProfileAdmin,
 	} {

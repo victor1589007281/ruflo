@@ -79,6 +79,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/metrics"
 	"github.com/anthropic/claude-go/pkg/permissions"
 	"github.com/anthropic/claude-go/pkg/prompt"
+	"github.com/anthropic/claude-go/pkg/ptc"
 	"github.com/anthropic/claude-go/pkg/remotecontrol"
 	"github.com/anthropic/claude-go/pkg/sandbox"
 	"github.com/anthropic/claude-go/pkg/search"
@@ -2765,6 +2766,7 @@ func toolsCmd() *cobra.Command {
 		Run: func(cmd *cobra.Command, args []string) {
 			reg := tool.NewRegistry()
 			builtin.RegisterBaseTools(reg, nil)
+			ptc.MaybeRegister(reg)
 
 			fmt.Println("Available Tools:")
 			fmt.Println("================")
@@ -4684,7 +4686,7 @@ func buildEngine() (*engine.QueryEngine, error) {
 	}
 	if skillReg.Count() > 0 {
 		// 0 = 不设软上限, 由描述字符预算约束; 所有技能名称始终可见, 保证 Skill 工具可被正确调用。
-		promptMgr.SkillListing = skillReg.FormatShortListingForDir(0, cwd) // paths 命中的技能才进清单 (第七章缺口修复)
+		promptMgr.SkillListing = skillReg.FormatShortListingForDirWithBudget(0, cwd, contextWindow) // paths 命中的技能才进清单 (第七章缺口修复)
 	}
 
 	effectiveMaxTokens := flagMaxTokens
@@ -4881,6 +4883,9 @@ func buildEngine() (*engine.QueryEngine, error) {
 
 	reg := tool.NewRegistry()
 	todoTool := builtin.RegisterBaseTools(reg, nil)
+	// PTC run_code: 默认关闭, CLAUDE_GO_PTC_ENABLED 开启; 子调用与主循环共用
+	// 同一条权限/hooks/治理链。
+	ptc.MaybeRegister(reg)
 	// H1-3: 把待办清单接到压缩器上。压缩会把摘要之前的历史整个折掉 —— 包括模型
 	// 写过的 TodoWrite 调用 —— 于是"还剩什么没做完"在压缩后对模型不可见。
 	// 传的是 Snapshot (有序) 而不是 GetTodos (map 顺序随机): 这份清单每轮重发,
@@ -5077,7 +5082,7 @@ func buildEngine() (*engine.QueryEngine, error) {
 		cliPoolPolicy.SetTraceStore(ts)
 		// 13.7-P2 L1 配给第二段: coldStart 回灌后后验可见, SkillListing 重渲染
 		// (启动时快照 + 逐轮重建读同一字段, 引擎下轮即用新序)。
-		promptMgr.SkillListing = skillReg.FormatShortListingForDir(0, cwd)
+		promptMgr.SkillListing = skillReg.FormatShortListingForDirWithBudget(0, cwd, contextWindow)
 	}
 	if ttl := tracestore.TTLFromEnv(); ttl > 0 {
 		// 每小时扫一次足够: trace 文件按 run 落, 清理粒度是"整个文件过期"。
@@ -6114,7 +6119,11 @@ func (r *cliAgentRunner) stageDeclSkillListing() string {
 		log.Printf("[Skills] 阶段 %q 声明的技能未在注册表里, 这部分声明不生效: %s",
 			r.stage, strings.Join(unknown, ", "))
 	}
-	return reg.FormatShortListingForNames(r.stageDecl.Skills)
+	contextWindow := 0
+	if r.eng != nil && r.eng.Config != nil {
+		contextWindow = r.eng.Config.ContextWindow
+	}
+	return reg.FormatShortListingForNamesWithBudget(r.stageDecl.Skills, contextWindow)
 }
 
 // isolatedPositiveEnv 读取规划调用方显式下发的正整数；缺失/非法/负数都回到
@@ -6813,10 +6822,17 @@ func runNestedAgent(ctx context.Context, deps *engineDeps, runAgent agent.RunAge
 		assetBind = &agentbind.AssetBinding{} // 空读数: 下面的声明一律空, 走基线
 	}
 	if assetBind.HasToolProfile {
-		builtin.RegisterProfileToolsWithStore(nestedReg, nil, nil, assetBind.ToolProfile)
+		nestedProfile := assetBind.ToolProfile
+		if opts.MetricsSource == "dynamic_workflow" && !builtin.ProfileHasBash(nestedProfile) {
+			// Dynamic Workflow read-only subagents keep Bash (data processing);
+			// explicit tool allow/deny lists still apply below.
+			nestedProfile = builtin.ToolProfileWorkflow
+		}
+		builtin.RegisterProfileToolsWithStore(nestedReg, nil, nil, nestedProfile)
 	} else {
 		builtin.RegisterBaseTools(nestedReg, nil)
 	}
+	ptc.MaybeRegister(nestedReg)
 	mcp.RegisterMCPTools(nestedReg, deps.mcpConns)
 	if deps.skillReg != nil && deps.skillReg.Count() > 0 {
 		nestedReg.Register(skills.NewSkillTool(deps.skillReg))
@@ -6978,7 +6994,7 @@ func runNestedAgent(ctx context.Context, deps *engineDeps, runAgent agent.RunAge
 	// 继承来的那份是父会话的池视图, 整个换掉等于资产声明顺带撤销了父会话的技能面。
 	// 没有技能池 (deps.skillReg 为空) 时组装器已经报过 unknown_name, 这里不重复留痕。
 	if len(assetBind.Skills) > 0 && deps.skillReg != nil {
-		if extra := deps.skillReg.FormatShortListingForNames(assetBind.Skills); strings.TrimSpace(extra) != "" {
+		if extra := deps.skillReg.FormatShortListingForNamesWithBudget(assetBind.Skills, nestedCfg.ContextWindow); strings.TrimSpace(extra) != "" {
 			if nestedPromptMgr.SkillListing != "" {
 				nestedPromptMgr.SkillListing = nestedPromptMgr.SkillListing + "\n" + extra
 			} else {
@@ -7048,12 +7064,21 @@ func runNestedAgent(ctx context.Context, deps *engineDeps, runAgent agent.RunAge
 	}
 
 	if opts.OnEvent != nil || opts.ReturnFinalText {
+		compactionsBefore := int64(0)
+		if deps.compactor != nil {
+			compactionsBefore, _ = deps.compactor.Stats()
+		}
 		res := agent.ConsumeNestedStream(nested.SubmitStream(ctx, agentPrompt), opts)
 		if res.Err == nil {
 			if term := nested.LastTerminal(); term.Error != nil {
 				res.Err = term.Error
 			} else if term.Reason != "" && term.Reason != "completed" {
 				res.Err = fmt.Errorf("subagent ended with %s", term.Reason)
+			}
+		}
+		if deps.compactor != nil {
+			if now, _ := deps.compactor.Stats(); now > compactionsBefore {
+				res.Compactions = int(now - compactionsBefore)
 			}
 		}
 		if opts.OnResult != nil {

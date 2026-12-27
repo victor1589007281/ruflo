@@ -164,8 +164,14 @@ func (r *Registry) ActiveInDir(dir string) []*Skill {
 // FormatShortListingForDir FormatShortListing 的目录相关变体。
 // dir 为空时与原方法完全一致 (不过滤 paths)。
 func (r *Registry) FormatShortListingForDir(limit int, dir string) string {
+	return r.FormatShortListingForDirWithBudget(limit, dir, 0)
+}
+
+// FormatShortListingForDirWithBudget 是 FormatShortListingForDir 的动态预算版本:
+// 描述预算随上下文窗口伸缩 (见 ShortListingBudgetRunes)。
+func (r *Registry) FormatShortListingForDirWithBudget(limit int, dir string, contextWindowTokens int) string {
 	if dir == "" {
-		return r.FormatShortListing(limit)
+		return r.FormatShortListingWithBudget(limit, contextWindowTokens)
 	}
 	skillsAll := r.ModelVisibleActive()
 	filtered := make([]*Skill, 0, len(skillsAll))
@@ -177,5 +183,5 @@ func (r *Registry) FormatShortListingForDir(limit int, dir string) string {
 	r.sortForListing(filtered) // 13.7-P2 L1 配给: 与 FormatShortListing 同一排序语义
 	// 与全量清单**同一个渲染器**: 此前这里自己拼一遍循环, 结果漏掉了末尾那句
 	// "Use the Skill tool ..." —— 模型看得到清单却不知道要用 Skill 工具去加载它。
-	return renderShortListing(filtered, limit)
+	return renderShortListingBudget(filtered, limit, ShortListingBudgetRunes(contextWindowTokens))
 }

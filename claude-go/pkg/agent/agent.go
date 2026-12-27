@@ -79,6 +79,9 @@ type RunOptions struct {
 	MetricsRole     string
 	MetricsSource   string
 	MetricsPurpose  string
+	// ReadCache 可选的运行级只读工具缓存（由 Workflow 运行创建并共享给所有
+	// 子代理）；nil 时各子代理独立，不改变既有行为。
+	ReadCache *tool.ToolReadCache
 }
 
 // AgentTool Agent/Task 工具实现

@@ -54,7 +54,7 @@ func findBotTool(t *testing.T, reg *tool.Registry, name string) tool.Tool {
 func TestBotBridgeRegisteredInAllProfilesAndBase(t *testing.T) {
 	profiles := []builtin.ToolProfile{
 		builtin.ToolProfileChat, builtin.ToolProfileResearch, builtin.ToolProfileCoding,
-		builtin.ToolProfileTeam, builtin.ToolProfileAnalysis, builtin.ToolProfileAdmin,
+		builtin.ToolProfileTeam, builtin.ToolProfileAnalysis, builtin.ToolProfileWorkflow, builtin.ToolProfileAdmin,
 	}
 	for _, p := range profiles {
 		reg := tool.NewRegistry()

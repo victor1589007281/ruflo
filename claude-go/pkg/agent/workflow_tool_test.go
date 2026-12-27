@@ -54,7 +54,7 @@ return { out, args }
 			opts.OnEvent(types.StreamEvent{Kind: types.StreamEventToolDone, ToolName: "Bash"})
 		}
 		if opts.OnResult != nil {
-			opts.OnResult(NestedStreamResult{Text: "r:" + prompt, Tokens: 12, ToolUses: 1})
+			opts.OnResult(NestedStreamResult{Text: "r:" + prompt, Tokens: 12, ToolUses: 1, Compactions: 1})
 		}
 		return "r:" + prompt, nil
 	}
@@ -133,7 +133,13 @@ return { out, args }
 		Status         string `json:"status"`
 		AgentCount     int    `json:"agentCount"`
 		TotalToolCalls int    `json:"totalToolCalls"`
-		Phases         []struct {
+		Compactions    int    `json:"compactions"`
+		ReadCache      struct {
+			Hits     int `json:"hits"`
+			Misses   int `json:"misses"`
+			BashCall int `json:"bashCalls"`
+		} `json:"readCache"`
+		Phases []struct {
 			Title string `json:"title"`
 		} `json:"phases"`
 		Agents []struct {
@@ -151,6 +157,12 @@ return { out, args }
 	}
 	if runMeta.AgentCount != 2 || runMeta.TotalToolCalls != 2 || len(runMeta.Agents) != 2 {
 		t.Errorf("run.json counts = %#v", runMeta)
+	}
+	if runMeta.Compactions != 2 {
+		t.Errorf("run.json compactions = %d, want 2", runMeta.Compactions)
+	}
+	if runMeta.ReadCache.Hits != 0 || runMeta.ReadCache.Misses != 0 {
+		t.Errorf("run.json readCache unexpectedly non-zero: %#v", runMeta.ReadCache)
 	}
 	if len(runMeta.Phases) == 0 || runMeta.Agents[0].PhaseTitle == "" || runMeta.Agents[0].State == "" {
 		t.Errorf("run.json process metadata incomplete: %#v", runMeta)

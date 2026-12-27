@@ -264,6 +264,19 @@ type ToolContext struct {
 	// StreamEmitter 可在工具执行期间发射额外流式事件（如 Dynamic Workflow 的
 	// task_started / task_progress / task_notification）。nil = 无流式出口。
 	StreamEmitter types.StreamEmitter `json:"-"`
+
+	// ReadCache 是跨子代理共享的只读查询结果缓存 (Dynamic Workflow 运行级)。
+	// nil = 关闭 (默认，行为不变)。
+	ReadCache *ToolReadCache `json:"-"`
+
+	// ToolHookRunner 给"工具内部再发起子工具调用"的工具 (如 PTC run_code) 用:
+	// 子调用必须走同一条 RunToolUse 闸门链, 需要拿到本 run 的 pre/post hooks。
+	// 与 RunTools 传入的 hookRunner 同源 (engine 在构造 ToolContext 时注入 e.HookRunner)。
+	ToolHookRunner HookRunner `json:"-"`
+	// ToolAllowed 给"工具内部再发起子工具调用"的工具用: 子调用除了走
+	// RunToolUse 的权限/钩子链, 还必须遵守本 run 的 DisabledTools/AllowedTools
+	// 治理边界 (与引擎 toolExposed/ToolGateHook 同源)。nil = 不额外限制。
+	ToolAllowed func(name string) bool `json:"-"`
 }
 
 // PathInPlanDir 判定展开后的绝对路径是否位于计划文件目录 (PlanFileDir) 内。

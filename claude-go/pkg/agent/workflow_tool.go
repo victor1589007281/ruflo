@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/dynworkflow"
@@ -241,6 +242,8 @@ func (t *WorkflowTool) Call(ctx context.Context, input json.RawMessage, tctx *to
 
 	// The workflow itself is the parent of every subagent it launches.
 	runCtx := withSubagentDepth(ctx, SubagentDepth(ctx)+1)
+	readCache := tool.NewToolReadCache()
+	var workflowCompactions atomic.Int64
 	runOpts := dynworkflow.Options{
 		Script:          script,
 		Args:            argsVal,
@@ -250,7 +253,7 @@ func (t *WorkflowTool) Call(ctx context.Context, input json.RawMessage, tctx *to
 		TranscriptDir:   transcriptDir,
 		Cwd:             cwd,
 		ResumeDir:       resumeDir,
-		RunAgent:        t.workflowAgentFunc(cwd, parentID, meta.Name, runID),
+		RunAgent:        t.workflowAgentFunc(cwd, parentID, meta.Name, runID, readCache, &workflowCompactions),
 		OnProgress:      emitter.emitProgressCallback,
 		ResolveWorkflow: func(_ context.Context, name string) (string, error) { return resolveSavedWorkflow(cwd, name) },
 	}
@@ -309,6 +312,8 @@ func (t *WorkflowTool) Call(ctx context.Context, input json.RawMessage, tctx *to
 		toolUses:     toolUses,
 		toolBytes:    toolResultBytes,
 		usage:        usage,
+		compactions:  int(workflowCompactions.Load()),
+		readCache:    readCache.Stats(),
 	})
 
 	output := ""
@@ -382,6 +387,8 @@ type workflowRunMetadata struct {
 	toolUses     int
 	toolBytes    int
 	usage        types.UsageStats
+	compactions  int
+	readCache    tool.ReadCacheStats
 }
 
 type workflowRunPhaseMeta struct {
@@ -422,6 +429,8 @@ type workflowRunMetaFile struct {
 	AgentCount           int                    `json:"agentCount"`
 	TotalToolCalls       int                    `json:"totalToolCalls"`
 	TotalToolResultBytes int                    `json:"totalToolResultBytes,omitempty"`
+	Compactions          int                    `json:"compactions,omitempty"`
+	ReadCache            tool.ReadCacheStats    `json:"readCache"`
 	Phases               []workflowRunPhaseMeta `json:"phases"`
 	Agents               []workflowRunAgentMeta `json:"agents"`
 	Usage                types.UsageStats       `json:"usage,omitempty"`
@@ -491,6 +500,8 @@ func writeWorkflowRunMetadata(dir string, m workflowRunMetadata) {
 		AgentCount:           len(agents),
 		TotalToolCalls:       m.toolUses,
 		TotalToolResultBytes: m.toolBytes,
+		Compactions:          m.compactions,
+		ReadCache:            m.readCache,
 		Phases:               phases,
 		Agents:               agents,
 		Usage:                types.NormalizeUsageStats(m.usage.TotalTokens, m.usage),
@@ -524,7 +535,7 @@ func formatWorkflowOutput(res *dynworkflow.Result) string {
 	return string(raw)
 }
 
-func (t *WorkflowTool) workflowAgentFunc(cwd string, parentID types.AgentID, workflowName, runID string) dynworkflow.AgentFunc {
+func (t *WorkflowTool) workflowAgentFunc(cwd string, parentID types.AgentID, workflowName, runID string, readCache *tool.ToolReadCache, compactions *atomic.Int64) dynworkflow.AgentFunc {
 	return func(ctx context.Context, prompt string, opts dynworkflow.AgentOptions) (dynworkflow.AgentResult, error) {
 		runCwd := cwd
 		var cleanup func()
@@ -629,6 +640,7 @@ func (t *WorkflowTool) workflowAgentFunc(cwd string, parentID types.AgentID, wor
 			MetricsRole:        workflowMetricRole(opts.Label),
 			MetricsSource:      "dynamic_workflow",
 			MetricsPurpose:     runID,
+			ReadCache:          readCache,
 			OnResult: func(res NestedStreamResult) {
 				captured = res
 				hasCapture = true
@@ -642,6 +654,9 @@ func (t *WorkflowTool) workflowAgentFunc(cwd string, parentID types.AgentID, wor
 		text, err := t.runAgent(ctx, prompt, runOpts)
 		out := dynworkflow.AgentResult{Text: text}
 		if hasCapture {
+			if captured.Compactions > 0 && compactions != nil {
+				compactions.Add(int64(captured.Compactions))
+			}
 			out.Usage = types.NormalizeUsageStats(captured.Tokens, captured.Usage)
 			out.Tokens = out.Usage.TotalTokens
 			out.ToolUses = captured.ToolUses

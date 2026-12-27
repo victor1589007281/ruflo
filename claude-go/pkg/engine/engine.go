@@ -321,6 +321,10 @@ type Config struct {
 	// artifact 并返回摘要/续读坐标。Dynamic Workflow 子代理用 8192 控制上下文。
 	MaxToolResultChars int
 
+	// ReadCache 可选的运行级只读工具结果缓存；由 Dynamic Workflow 运行共享给
+	// 所有子代理，普通会话保持 nil (行为不变)。
+	ReadCache *tool.ToolReadCache
+
 	// TaskRoster 提供"还剩什么没做完"的快照, 压缩时会被嵌进摘要 (H1-3)。
 	//
 	// 用函数签名而不是具体类型: 提供服务的是 pkg/tool/builtin 的 TodoWriteTool,
@@ -607,6 +611,20 @@ func (e *QueryEngine) exposedAPITools(allTools []types.APITool, runAllow map[str
 // "plan_next 不在本会话允许的工具清单内" 的假拒绝, 再收到引擎的受理回执;
 // 两条矛盾结果足以让模型放弃交图 (--allowed-tools 的只读托管 agent 正是
 // 最需要 EDG 的场景)。返回的 map 只读, 调用方不得修改。
+// toolAllowedFunc 把本 run 的治理边界 (DisabledTools + 有效 AllowedTools) 转成
+// 供工具内子调用使用的判定闭包, 与 toolExposed/ToolGateHook 共用同一判据; 没有
+// 任何过滤时返回 nil (子调用不受额外限制)。
+func (e *QueryEngine) toolAllowedFunc(allow map[string]bool) func(string) bool {
+	if e == nil || e.Config == nil {
+		return nil
+	}
+	if len(e.Config.DisabledTools) == 0 && allow == nil {
+		return nil
+	}
+	cfg := e.Config
+	return func(name string) bool { return cfg.toolExposedWith(allow, name) }
+}
+
 func (e *QueryEngine) toolGateAllowlist() map[string]bool {
 	if e == nil || e.Config == nil || e.Config.AllowedTools == nil {
 		return nil
@@ -814,6 +832,16 @@ func NewQueryEngine(
 //	P1: PromptCache, Budget, Trajectory (若已配置 MemoryStore)
 //
 // StopSignal/HeavyMode 需单独设置 Config.EnableStopSignal=true。
+// toolHookRunner 把引擎持有的 hooks.Runner 以 nil-safe 方式转成工具层接口,
+// 供 PTC run_code 子调用共用同一套 pre/post hooks。e.HookRunner 为 nil 时返回 nil,
+// 避免把 typed-nil 装进接口后子调用误判为非 nil。
+func (e *QueryEngine) toolHookRunner() tool.HookRunner {
+	if e == nil || e.HookRunner == nil {
+		return nil
+	}
+	return e.HookRunner
+}
+
 func (e *QueryEngine) EnableFrontierOptimizations() {
 	if e == nil || e.Config == nil {
 		return

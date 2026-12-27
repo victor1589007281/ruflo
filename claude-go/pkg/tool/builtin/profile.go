@@ -13,6 +13,11 @@ const (
 	ToolProfileCoding   ToolProfile = "coding"
 	ToolProfileTeam     ToolProfile = "team"
 	ToolProfileAnalysis ToolProfile = "analysis" // 只读分析/调研角色: 最精简工具集, 降低每轮工具 schema 体积
+	// ToolProfileWorkflow is the Dynamic Workflow subagent profile: the
+	// read/research surface plus full Bash (not a whitelist or read-only
+	// subset). Workflow agents often need shell data processing (jq/awk/wc),
+	// so read-only workflows must not lose Bash.
+	ToolProfileWorkflow ToolProfile = "workflow"
 	ToolProfileAdmin    ToolProfile = "admin"
 )
 
@@ -20,7 +25,7 @@ const (
 // NormalizeToolProfile returns a safe profile default.
 func NormalizeToolProfile(profile ToolProfile) ToolProfile {
 	switch profile {
-	case ToolProfileChat, ToolProfileResearch, ToolProfileCoding, ToolProfileTeam, ToolProfileAnalysis, ToolProfileAdmin:
+	case ToolProfileChat, ToolProfileResearch, ToolProfileCoding, ToolProfileTeam, ToolProfileAnalysis, ToolProfileWorkflow, ToolProfileAdmin:
 		return profile
 	default:
 		return ToolProfileChat
@@ -38,7 +43,19 @@ func NormalizeToolProfile(profile ToolProfile) ToolProfile {
 // 过 Valid 再决定"作废并留痕"还是"接受并归一"。
 func ValidToolProfile(profile ToolProfile) bool {
 	switch profile {
-	case ToolProfileChat, ToolProfileResearch, ToolProfileCoding, ToolProfileTeam, ToolProfileAnalysis, ToolProfileAdmin:
+	case ToolProfileChat, ToolProfileResearch, ToolProfileCoding, ToolProfileTeam, ToolProfileAnalysis, ToolProfileWorkflow, ToolProfileAdmin:
+		return true
+	default:
+		return false
+	}
+}
+
+// ProfileHasBash reports whether a normalized profile registers Bash at all.
+// Dynamic Workflow uses it to upgrade read-only subagent profiles to
+// ToolProfileWorkflow, which keeps Bash for shell data processing.
+func ProfileHasBash(profile ToolProfile) bool {
+	switch NormalizeToolProfile(profile) {
+	case ToolProfileCoding, ToolProfileWorkflow, ToolProfileAdmin:
 		return true
 	default:
 		return false
@@ -61,7 +78,7 @@ func ValidToolProfile(profile ToolProfile) bool {
 // given profile. Admin intentionally preserves the historical all-tools behavior.
 func RegisterProfileToolsWithStore(reg *tool.Registry, store *TaskStore, searcher WebSearcher, profile ToolProfile) (*TodoWriteTool, *TaskStore) {
 	registerBotBridgeTools(reg)
-	switch NormalizeToolProfile(profile) {
+	switch p := NormalizeToolProfile(profile); p {
 	case ToolProfileAdmin:
 		return RegisterBaseToolsWithStore(reg, store, searcher)
 	case ToolProfileChat:
@@ -69,7 +86,7 @@ func RegisterProfileToolsWithStore(reg *tool.Registry, store *TaskStore, searche
 		registerCodeIntelReadTools(reg) // 精准代码定位 (GitNexus/Graphify), 零 LLM token 建索引
 		reg.Register(NewToolSearchTool(reg))
 		return nil, store
-	case ToolProfileResearch:
+	case ToolProfileResearch, ToolProfileWorkflow:
 		registerReadSearchTools(reg)
 		registerCodeIntelTools(reg)
 		todoTool := NewTodoWriteTool()
@@ -85,6 +102,16 @@ func RegisterProfileToolsWithStore(reg *tool.Registry, store *TaskStore, searche
 		reg.Register(NewToolSearchTool(reg))
 		// 决策图入口: 注册进档位, 引擎在 EDG 关闭时再从广告面过滤掉。
 		reg.Register(NewPlanNextTool())
+		if p == ToolProfileWorkflow {
+			// Dynamic Workflow read-only agents still get full Bash: scripts
+			// frequently need data processing (jq/awk/wc/stat) and restricting
+			// it to a whitelist or read-only subset breaks real workflows.
+			// Governance (DisabledTools/AllowedTools) and hooks still apply.
+			reg.Register(NewBashTool())
+			// Workflow subagents use schema output (StructuredOutput), which
+			// the research profile does not need.
+			reg.Register(NewStructuredOutputTool())
+		}
 		return todoTool, store
 	case ToolProfileTeam:
 		registerReadSearchTools(reg)

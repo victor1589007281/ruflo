@@ -491,11 +491,36 @@ func (r *Registry) FormatListing() string {
 	return sb.String()
 }
 
-// shortListingDescBudget 是精简清单中"描述"部分的总字符(rune)预算。
-// 名称不计入预算且永远写出; 描述在预算耗尽后被丢弃(仅留名称),
+// shortListingDescBudget 是精简清单中"描述"部分的后备(rune)预算 (未知 context
+// window 时使用)。名称不计入预算且永远写出; 描述在预算耗尽后被丢弃(仅留名称),
 // 这样技能数量增长时 prompt 体积可控, 同时所有技能始终可被发现。
-// ~2400 runes ≈ 600 tokens, 足以容纳数十个技能的描述。
 const shortListingDescBudget = 2400
+
+// 动态清单预算 (借鉴 MiniMax Code 技能目录预算): 描述预算 = min(2% 上下文窗口,
+// 5000 tokens), 按 1 token ≈ 4 runes 折算。固定 2400 runes 在长上下文模型上过于
+// 吝啬 (技能描述总分不上预算), 在短上下文模型上又不能随窗口收缩, 于是改为随
+// 上下文窗口伸缩并设上限。名称仍然永远全部写出。
+const (
+	shortListingBudgetPct      = 2
+	shortListingBudgetMaxToken = 5000
+)
+
+// ShortListingBudgetRunes 返给给定上下文窗口 (tokens) 的精简清单描述预算 (runes)。
+// contextWindowTokens <= 0 表示未知, 回落固定 2400 runes 保持旧行为。
+func ShortListingBudgetRunes(contextWindowTokens int) int {
+	if contextWindowTokens <= 0 {
+		return shortListingDescBudget
+	}
+	tokens := contextWindowTokens * shortListingBudgetPct / 100
+	if tokens > shortListingBudgetMaxToken {
+		tokens = shortListingBudgetMaxToken
+	}
+	runes := tokens * 4
+	if runes < shortListingDescBudget {
+		runes = shortListingDescBudget
+	}
+	return runes
+}
 
 // truncateRunes 按 rune 截断, 避免切坏多字节 UTF-8 (如中文描述)。
 func truncateRunes(s string, max int) string {
@@ -517,9 +542,15 @@ func truncateRunes(s string, max int) string {
 //   - 描述受字符预算约束, 预算耗尽后只保留名称, 保证清单体积随技能增长平滑可控;
 //   - limit (>0) 作为"展示完整描述的技能数"软上限; <=0 表示不设上限, 仅由预算约束。
 func (r *Registry) FormatShortListing(limit int) string {
+	return r.FormatShortListingWithBudget(limit, 0)
+}
+
+// FormatShortListingWithBudget 与 FormatShortListing 相同, 但描述预算随上下文窗口
+// 动态伸缩 (2% 窗口, 上限 5000 tokens)。contextWindowTokens<=0 时等同旧行为。
+func (r *Registry) FormatShortListingWithBudget(limit, contextWindowTokens int) string {
 	skills := r.ModelVisibleActive() // 已按名称确定性排序; 排除 shadow/archived 与模型不可调用
 	r.sortForListing(skills)         // 13.7-P2 L1 配给: 有 ranker 时描述位按后验优先分配
-	return renderShortListing(skills, limit)
+	return renderShortListingBudget(skills, limit, ShortListingBudgetRunes(contextWindowTokens))
 }
 
 // FormatShortListingForNames 只列出给定名字的技能 (仍按名称确定性排序)。
@@ -533,6 +564,11 @@ func (r *Registry) FormatShortListing(limit int) string {
 // 池成员, 需要时 pool_search 检索 + pool_load 展开即可 —— 池对技能这一路此前
 // 形同虚设, 恰恰因为清单本来就全量可见, 没人需要去搜。
 func (r *Registry) FormatShortListingForNames(names []string) string {
+	return r.FormatShortListingForNamesWithBudget(names, 0)
+}
+
+// FormatShortListingForNamesWithBudget 是 FormatShortListingForNames 的动态预算版本。
+func (r *Registry) FormatShortListingForNamesWithBudget(names []string, contextWindowTokens int) string {
 	if len(names) == 0 {
 		return ""
 	}
@@ -548,7 +584,7 @@ func (r *Registry) FormatShortListingForNames(names []string) string {
 		return ""
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return renderShortListing(out, 0)
+	return renderShortListingBudget(out, 0, ShortListingBudgetRunes(contextWindowTokens))
 }
 
 // renderShortListing 把技能列表渲染成精简清单: 每条只写名字, 描述受 limit 与共享预算约束。
@@ -564,8 +600,15 @@ func (r *Registry) FormatShortListingForNames(names []string) string {
 //	设计权衡：不做"每条的固定配额", 而是共享预算先到先得。固定配额在条目多时会把每条都
 //	  压成残缺描述, 共享预算则保证排在前面 (按名字排序, 确定性) 的条目有完整描述。
 func renderShortListing(skills []*Skill, limit int) string {
+	return renderShortListingBudget(skills, limit, shortListingDescBudget)
+}
+
+func renderShortListingBudget(skills []*Skill, limit int, descBudget int) string {
 	if len(skills) == 0 {
 		return ""
+	}
+	if descBudget <= 0 {
+		descBudget = shortListingDescBudget
 	}
 	if limit <= 0 || limit > len(skills) {
 		limit = len(skills)
@@ -576,7 +619,7 @@ func renderShortListing(skills []*Skill, limit int) string {
 	// 实测 43 个技能时 weread-skills / technical-diagrams / openmontage 的描述全被
 	// 挤掉, 而它们恰恰是最需要靠描述来路由的一类 (名字本身不说明用途)。
 	// 均分让每个技能都拿到有信息量的份额; 份额上限仍是 140 (超过就不是"清单"了)。
-	per := shortListingDescBudget / limit
+	per := descBudget / limit
 	if per > 140 {
 		per = 140
 	}

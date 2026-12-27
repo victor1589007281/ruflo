@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -335,9 +336,38 @@ type toolSearchInput struct {
 	MaxResults *int   `json:"max_results,omitempty"`
 }
 
-// ToolSearchTool 在注册表中按关键词搜索工具（名称与描述子串匹配，不区分大小写）。
+const (
+	toolSearchDefaultMax      = 20
+	toolSearchHardMax         = 50
+	toolSearchMaxOutputChars  = 8192
+	toolSearchDescChars       = 240
+	toolSearchSelectDescChars = 600
+)
+
+// ToolSearchTool 在注册表中检索已注册工具。
+//
+// 检索语法 (借鉴 MiniMax Code ToolSearch):
+//   - 普通查询: BM25 + 词面覆盖两路召回, RRF 融合 + 精确子串加权;
+//   - `select:A,B`: 精确选择工具 (按名字/别名), 返回较长描述;
+//   - `ns:<namespace>` / `namespace:<namespace>`: 按命名空间过滤 (mcp__server__
+//     的 server 或工具名前缀), 可与普通查询组合;
+//   - `/regex/`: 对 名称+描述 做不区分大小写的正则匹配。
+//
+// 输出有动态字符预算: 不超 toolSearchMaxOutputChars, 超出时截断并提示细化查询。
 type ToolSearchTool struct {
 	reg *tool.Registry
+
+	// 目录快照缓存: 同一注册表指纹 (名称+描述) 内复用文档语料, 避免每次检索重算
+	// BM25 词袋; 指纹变化 (工具动态加载/移除) 时自动刷新。
+	mu        sync.Mutex
+	cachedKey string
+	cached    []toolSearchEntry
+}
+
+type toolSearchEntry struct {
+	name string
+	desc string
+	ns   string
 }
 
 // NewToolSearchTool 构造工具搜索器；reg 为当前会话可用的工具注册表。
@@ -350,7 +380,7 @@ func (t *ToolSearchTool) Name() string { return ToolSearchToolName }
 
 // Description 返回工具描述: 按关键词在名称与描述中搜索已注册工具。
 func (t *ToolSearchTool) Description() string {
-	return `按关键词在已注册工具的名称与描述中搜索，返回匹配列表（用于工具发现）。`
+	return `在已注册工具中检索。支持普通关键词（BM25 排序）、select:A,B 精确选择、ns:<命名空间> 过滤、/regex/ 正则。只返回名称与摘要，schema 请通过现有工具/池加载。`
 }
 
 // InputSchema 返回入参 schema: query 必填, max_results 可选(默认 20)。
@@ -358,8 +388,8 @@ func (t *ToolSearchTool) InputSchema() json.RawMessage {
 	return json.RawMessage(`{
 		"type": "object",
 		"properties": {
-			"query": {"type": "string", "description": "搜索关键词（子串匹配）"},
-			"max_results": {"type": "integer", "description": "可选，默认 20，最大返回条数"}
+			"query": {"type": "string", "description": "查询：关键词 / select:A,B / ns:<命名空间> 关键词 / /regex/"},
+			"max_results": {"type": "integer", "description": "可选，默认 20，最大 50"}
 		},
 		"required": ["query"]
 	}`)
@@ -376,36 +406,266 @@ func (t *ToolSearchTool) CheckPermissions(_ json.RawMessage, _ *tool.ToolContext
 	return nil
 }
 
-// Call 在注册表中按子串匹配名称或描述, 返回至多 max 条结果。
+func toolSearchNamespace(name string) string {
+	if strings.HasPrefix(name, "mcp__") {
+		rest := strings.TrimPrefix(name, "mcp__")
+		if i := strings.Index(rest, "__"); i > 0 {
+			return "mcp__" + rest[:i]
+		}
+	}
+	return ""
+}
+
+func (t *ToolSearchTool) catalog() []toolSearchEntry {
+	all := t.reg.All()
+	var keyBuilder strings.Builder
+	entries := make([]toolSearchEntry, 0, len(all))
+	for _, tl := range all {
+		name, desc := tl.Name(), tl.Description()
+		keyBuilder.WriteString(name)
+		keyBuilder.WriteByte(0)
+		keyBuilder.WriteString(desc)
+		keyBuilder.WriteByte(0)
+		entries = append(entries, toolSearchEntry{
+			name: name,
+			desc: desc,
+			ns:   toolSearchNamespace(name),
+		})
+	}
+	key := keyBuilder.String()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cachedKey == key && t.cached != nil {
+		return t.cached
+	}
+	t.cachedKey = key
+	t.cached = entries
+	return entries
+}
+
+func toolSearchMatchesNamespace(e toolSearchEntry, ns string) bool {
+	ns = strings.ToLower(strings.TrimSpace(ns))
+	if ns == "" {
+		return true
+	}
+	if e.ns != "" && strings.EqualFold(e.ns, ns) {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(e.ns), "mcp__") && strings.EqualFold(strings.TrimPrefix(e.ns, "mcp__"), ns) {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(e.name), ns)
+}
+
+func toolSearchFormatLine(e toolSearchEntry, descChars int) string {
+	desc := strings.Join(strings.Fields(e.desc), " ")
+	runes := []rune(desc)
+	if len(runes) > descChars {
+		desc = string(runes[:descChars]) + "…"
+	}
+	if desc == "" {
+		return "- " + e.name
+	}
+	return fmt.Sprintf("- %s: %s", e.name, desc)
+}
+
+// Call 在注册表中检索工具，返回受动态字节预算约束的匹配列表。
 func (t *ToolSearchTool) Call(_ context.Context, input json.RawMessage, _ *tool.ToolContext) (*tool.ToolResult, error) {
 	var in toolSearchInput
 	if err := json.Unmarshal(input, &in); err != nil {
 		return &tool.ToolResult{Content: fmt.Sprintf("输入解析错误: %v", err), IsError: true}, nil
 	}
-	q := strings.TrimSpace(strings.ToLower(in.Query))
-	if q == "" {
+	query := strings.TrimSpace(in.Query)
+	if query == "" {
 		return &tool.ToolResult{Content: "query 不能为空", IsError: true}, nil
-	}
-	max := 20
-	if in.MaxResults != nil && *in.MaxResults > 0 {
-		max = *in.MaxResults
 	}
 	if t.reg == nil {
 		return &tool.ToolResult{Content: "内部错误: ToolRegistry 未注入", IsError: true}, nil
 	}
-	var lines []string
-	for _, toolInst := range t.reg.All() {
-		name := strings.ToLower(toolInst.Name())
-		desc := strings.ToLower(toolInst.Description())
-		if strings.Contains(name, q) || strings.Contains(desc, q) {
-			lines = append(lines, fmt.Sprintf("- %s: %s", toolInst.Name(), toolInst.Description()))
-			if len(lines) >= max {
-				break
+	maxResults := toolSearchDefaultMax
+	if in.MaxResults != nil && *in.MaxResults > 0 {
+		maxResults = *in.MaxResults
+	}
+	if maxResults > toolSearchHardMax {
+		maxResults = toolSearchHardMax
+	}
+
+	entries := t.catalog()
+	lowerQuery := strings.ToLower(query)
+
+	// 1) select:A,B 精确选择。
+	if strings.HasPrefix(lowerQuery, "select:") {
+		raw := strings.TrimSpace(query[len("select:"):])
+		fields := strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\t' || r == '\n'
+		})
+		var selected []toolSearchEntry
+		var missing []string
+		for _, name := range fields {
+			found := false
+			// 精确名在前, 别名/大小写不敏感在后。
+			if tl, ok := t.reg.Get(name); ok {
+				for _, e := range entries {
+					if e.name == tl.Name() {
+						selected = append(selected, e)
+						found = true
+						break
+					}
+				}
+			}
+			if !found {
+				for _, e := range entries {
+					if strings.EqualFold(e.name, name) {
+						selected = append(selected, e)
+						found = true
+						break
+					}
+				}
+			}
+			if !found {
+				missing = append(missing, name)
 			}
 		}
+		if len(selected) == 0 {
+			return &tool.ToolResult{Content: fmt.Sprintf("未找到 select 指定的工具: %s", strings.Join(missing, ", "))}, nil
+		}
+		lines := make([]string, 0, len(selected)+1)
+		for _, e := range selected {
+			lines = append(lines, toolSearchFormatLine(e, toolSearchSelectDescChars))
+		}
+		if len(missing) > 0 {
+			lines = append(lines, fmt.Sprintf("- 未找到: %s", strings.Join(missing, ", ")))
+		}
+		return &tool.ToolResult{Content: toolSearchBudgetJoin(lines, len(selected))}, nil
 	}
-	if len(lines) == 0 {
+
+	// 2) ns:/namespace: 过滤。
+	nsFilter := ""
+	if idx := strings.Index(strings.ToLower(query), "ns:"); idx >= 0 {
+		rest := query[idx+len("ns:"):]
+		nsFilter, rest = splitFirstField(rest)
+		query = strings.TrimSpace(query[:idx] + " " + rest)
+	} else if idx := strings.Index(strings.ToLower(query), "namespace:"); idx >= 0 {
+		rest := query[idx+len("namespace:"):]
+		nsFilter, rest = splitFirstField(rest)
+		query = strings.TrimSpace(query[:idx] + " " + rest)
+	}
+	filtered := make([]toolSearchEntry, 0, len(entries))
+	if nsFilter != "" {
+		for _, e := range entries {
+			if toolSearchMatchesNamespace(e, nsFilter) {
+				filtered = append(filtered, e)
+			}
+		}
+	} else {
+		filtered = append(filtered, entries...)
+	}
+
+	// 3) /regex/ 正则匹配。
+	if len(query) >= 2 && strings.HasPrefix(query, "/") && strings.HasSuffix(query, "/") {
+		pattern := query[1 : len(query)-1]
+		re, err := regexp.Compile("(?i)" + pattern)
+		if err != nil {
+			return &tool.ToolResult{Content: fmt.Sprintf("无效正则 /%s/: %v", pattern, err), IsError: true}, nil
+		}
+		var lines []string
+		total := 0
+		for _, e := range filtered {
+			if re.MatchString(e.name) || re.MatchString(e.desc) {
+				total++
+				if len(lines) < maxResults {
+					lines = append(lines, toolSearchFormatLine(e, toolSearchDescChars))
+				}
+			}
+		}
+		if total == 0 {
+			return &tool.ToolResult{Content: fmt.Sprintf("未找到与 /%s/ 匹配的工具。", pattern)}, nil
+		}
+		return &tool.ToolResult{Content: toolSearchBudgetJoin(lines, total)}, nil
+	}
+
+	// 4) 普通查询: 空查询 (仅 ns 过滤) 列出命名空间内工具; 非空走 BM25 + 覆盖 + 子串。
+	total := len(filtered)
+	if query == "" {
+		lines := make([]string, 0, min(len(filtered), maxResults))
+		for i := 0; i < len(filtered) && i < maxResults; i++ {
+			lines = append(lines, toolSearchFormatLine(filtered[i], toolSearchDescChars))
+		}
+		return &tool.ToolResult{Content: toolSearchBudgetJoin(lines, total)}, nil
+	}
+
+	docs := make([]tool.Doc, len(filtered))
+	for i, e := range filtered {
+		docs[i] = tool.Doc{Name: e.name, Text: e.desc}
+	}
+	var subMatches []tool.Ranked
+	for i, e := range filtered {
+		if strings.Contains(strings.ToLower(e.name+" "+e.desc), lowerQuery) {
+			subMatches = append(subMatches, tool.Ranked{Idx: i, Score: 1})
+		}
+	}
+	lists := [][]tool.Ranked{
+		tool.RankBM25(query, docs),
+		tool.RankCoverage(query, docs),
+		subMatches,
+	}
+	fused := tool.FuseRRF(lists)
+	if len(fused) == 0 {
 		return &tool.ToolResult{Content: fmt.Sprintf("未找到与 %q 匹配的工具。", in.Query)}, nil
 	}
-	return &tool.ToolResult{Content: strings.Join(lines, "\n")}, nil
+	total = len(fused)
+	lines := make([]string, 0, min(len(fused), maxResults))
+	for i := 0; i < len(fused) && i < maxResults; i++ {
+		idx := fused[i].Idx
+		if idx >= 0 && idx < len(filtered) {
+			lines = append(lines, toolSearchFormatLine(filtered[idx], toolSearchDescChars))
+		}
+	}
+	return &tool.ToolResult{Content: toolSearchBudgetJoin(lines, total)}, nil
+}
+
+func splitFirstField(s string) (field, rest string) {
+	s = strings.TrimSpace(s)
+	for i, r := range s {
+		if r == ' ' || r == '\t' || r == '\n' {
+			return s[:i], s[i:]
+		}
+	}
+	return s, ""
+}
+
+// toolSearchBudgetJoin 拼接结果并施加动态输出预算 (字符数上限)。
+// total 是命中总数, 用于在截断时提示还有多少条未展示。
+func toolSearchBudgetJoin(lines []string, total int) string {
+	var sb strings.Builder
+	written := 0
+	shown := 0
+	for _, line := range lines {
+		if shown > 0 && sb.Len()+len(line)+1 > toolSearchMaxOutputChars {
+			break
+		}
+		if sb.Len()+len(line)+1 > toolSearchMaxOutputChars {
+			// 单行超预算: 硬截断, 保证绝不突破上限。
+			lineRunes := []rune(line)
+			if len(lineRunes) > toolSearchMaxOutputChars {
+				line = string(lineRunes[:toolSearchMaxOutputChars])
+			}
+		}
+		if shown > 0 {
+			sb.WriteByte('\n')
+			written++
+		}
+		sb.WriteString(line)
+		written += len(line)
+		shown++
+	}
+	remaining := total - shown
+	if remaining > 0 {
+		note := fmt.Sprintf("\n[还有 %d 条未显示；可用更精确的 query 或 max_results 缩小结果]", remaining)
+		if sb.Len()+len(note) <= toolSearchMaxOutputChars {
+			sb.WriteString(note)
+		}
+	}
+	return sb.String()
 }

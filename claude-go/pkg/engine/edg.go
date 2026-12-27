@@ -937,6 +937,8 @@ func (e *QueryEngine) newToolContext(ctx context.Context, messages []types.Messa
 		SessionID:             e.sessionFrom(ctx), OwnerID: e.ownerFrom(ctx), PlanFileDir: e.Config.PlanFileDir,
 		Team: e.Config.Team, Role: e.Config.Role, Confirmed: ov.Confirmation, Idempotency: ov.Idempotency,
 		Sandbox: e.toolSandbox(ctx), StreamEmitter: types.StreamEmitterFromContext(ctx),
+		ReadCache: e.Config.ReadCache, ToolHookRunner: e.toolHookRunner(),
+		ToolAllowed: e.toolAllowedFunc(e.Config.ToolAllowlist(ov)),
 	}
 	applyInteractor(tctx, ov)
 	// 若 ctx 上带有本 run 的 RunOverrides（例如 RunIsolated 子代理派生 ctx），以 ctx 为准，

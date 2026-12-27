@@ -1180,14 +1180,17 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			// session 与 owner 同口径 (R-H6): 都走 ctx 优先的解析, 不是各读一处字段。
 			SessionID: e.sessionFrom(ctx), // EnterPlanMode/ExitPlanMode 用会话级 plan flag
 			// owner 与 queryLoop 同口径 (R-H6): 都走 ownerFrom, 不是各读一处字段。
-			OwnerID:     e.ownerFrom(ctx),
-			PlanFileDir: e.Config.PlanFileDir, // ExitPlanMode 将计划落盘供实施阶段读取
-			Team:        e.Config.Team,        // 13.7-P1 池个性化身份 (与 queryLoop 同口径)
-			Role:        e.Config.Role,
-			GlobalPerm:  runGlobalPerm(e.PermChecker, effectivePerm, ov),
-			WriteClaim:  claim, // H3-4 并发写占用: 本次 run 的写者身份
-			BashMerge:   bashMerge,
-			WriteRoot:   writeRoot,
+			OwnerID:        e.ownerFrom(ctx),
+			PlanFileDir:    e.Config.PlanFileDir, // ExitPlanMode 将计划落盘供实施阶段读取
+			Team:           e.Config.Team,        // 13.7-P1 池个性化身份 (与 queryLoop 同口径)
+			Role:           e.Config.Role,
+			GlobalPerm:     runGlobalPerm(e.PermChecker, effectivePerm, ov),
+			WriteClaim:     claim, // H3-4 并发写占用: 本次 run 的写者身份
+			BashMerge:      bashMerge,
+			WriteRoot:      writeRoot,
+			ReadCache:      e.Config.ReadCache,
+			ToolHookRunner: e.toolHookRunner(),
+			ToolAllowed:    e.toolAllowedFunc(runAllow),
 			// R-H9 闸门接线: RunIsolated 与 queryLoop 必须同源。ov 是 RunIsolated
 			// 入口从本 run 的 ctx 解析的（与主循环同一套 RunOverrides），这里直接
 			// 用它，避免再读一次 ctx 时读到别的 run 的值。

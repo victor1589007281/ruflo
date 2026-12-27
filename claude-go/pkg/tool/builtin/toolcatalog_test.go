@@ -16,7 +16,7 @@ import (
 func TestToolNameCatalog与真实注册一致(t *testing.T) {
 	for _, p := range []ToolProfile{
 		ToolProfileChat, ToolProfileResearch, ToolProfileCoding,
-		ToolProfileTeam, ToolProfileAnalysis, ToolProfileAdmin,
+		ToolProfileTeam, ToolProfileAnalysis, ToolProfileWorkflow, ToolProfileAdmin,
 	} {
 		catalog := ToolNameCatalog(p)
 
@@ -114,7 +114,7 @@ func TestAdmin档是各档位的并集(t *testing.T) {
 		t.Fatal("admin 目录为空 —— 下面每条都会假绿")
 	}
 	for _, p := range []ToolProfile{
-		ToolProfileChat, ToolProfileResearch, ToolProfileCoding, ToolProfileTeam, ToolProfileAnalysis,
+		ToolProfileChat, ToolProfileResearch, ToolProfileCoding, ToolProfileTeam, ToolProfileAnalysis, ToolProfileWorkflow,
 	} {
 		for _, n := range ToolNameCatalog(p) {
 			if !admin[n] {
@@ -132,5 +132,29 @@ func TestToolNameCatalog不报假名(t *testing.T) {
 		if strings.TrimSpace(n) != n || n == "" {
 			t.Errorf("目录里有非法条目 %q", n)
 		}
+	}
+}
+
+// TestWorkflowProfile_HasBashUnrestricted 钉住用户明确要求: Dynamic Workflow
+// 的只读工具档不能限制 Bash（可能用于 jq/awk/wc/stat 等数据处理）。
+func TestWorkflowProfile_HasBashUnrestricted(t *testing.T) {
+	reg := tool.NewRegistry()
+	RegisterProfileToolsWithStore(reg, nil, nil, ToolProfileWorkflow)
+	for _, name := range []string{"Read", "Grep", "Bash", "StructuredOutput", "ToolSearch"} {
+		if _, ok := reg.Get(name); !ok {
+			t.Errorf("workflow 档缺少 %s", name)
+		}
+	}
+	if _, ok := reg.Get("Write"); ok {
+		t.Error("workflow 只读档不应注册 Write")
+	}
+	if ProfileHasBash(ToolProfileWorkflow) != true || ProfileHasBash(ToolProfileAnalysis) != false {
+		t.Errorf("ProfileHasBash(workflow)=%v analysis=%v", ProfileHasBash(ToolProfileWorkflow), ProfileHasBash(ToolProfileAnalysis))
+	}
+	// 非 workflow 的只读 analysis 档仍不带 Bash，保证通用安全边界没被这次需求放宽。
+	analysis := tool.NewRegistry()
+	RegisterProfileToolsWithStore(analysis, nil, nil, ToolProfileAnalysis)
+	if _, ok := analysis.Get("Bash"); ok {
+		t.Error("analysis 档不应因 workflow 需求获得 Bash")
 	}
 }

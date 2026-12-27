@@ -17,7 +17,10 @@ type NestedStreamResult struct {
 	ToolResultBytes int
 	Usage           types.UsageStats
 	Transcript      [][]byte
-	Err             error
+	// Compactions is the number of context compaction windows opened by this
+	// subagent engine (0 when none). Used by Dynamic Workflow observability.
+	Compactions int
+	Err         error
 }
 
 // ConsumeNestedStream drains a nested agent's stream channel, forwarding raw
