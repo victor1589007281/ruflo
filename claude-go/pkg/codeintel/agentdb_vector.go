@@ -46,12 +46,55 @@ const (
 	agentDBDefaultBranch   = "main"
 	agentDBManifestPrefix  = "agentdb_manifest_"
 	agentDBMaxErrBodyBytes = 4096
+
+	// 向量集合构建选项（仅首次创建集合时生效）与租户过滤配置。
+	agentDBIndexingEffortEnv      = "CODEINTEL_AGENTDB_INDEXING_EFFORT"
+	agentDBQuantizationEnv        = "CODEINTEL_AGENTDB_QUANTIZATION"
+	agentDBRescoreFactorEnv       = "CODEINTEL_AGENTDB_RESCORE_FACTOR"
+	agentDBRequireTenantFilterEnv = "CODEINTEL_AGENTDB_REQUIRE_TENANT_FILTER"
+	agentDBTenantFieldEnv         = "CODEINTEL_AGENTDB_TENANT_FIELD"
+	agentDBTenantValueEnv         = "CODEINTEL_AGENTDB_TENANT_VALUE"
+
+	agentDBDefaultIndexingEffort = "medium" // 等价于旧默认 M=16 / ef_construction=200
+	agentDBDefaultQuantization   = "sq8"    // 新集合默认 SQ8 + rescore；设为 none 关闭
+	agentDBDefaultRescoreFactor  = 4
+	agentDBMaxRescoreFactor      = 1024
+	agentDBDefaultTenantField    = "owner_id"
+
+	agentDBVectorStatsKey = "vector_stats"
 )
+
+// agentDBVectorConfig 是创建集合并执行租户过滤所需的不可变配置。
+// 每个 client 在构造时解析一次环境变量：同一 client 的所有操作（包括后台
+// 冷构建 goroutine）复用这份配置，不在异步路径里重复读 env，避免竞态与中途漂移。
+type agentDBVectorConfig struct {
+	IndexingEffort      string
+	Quantization        string
+	RescoreFactor       int
+	RequireTenantFilter bool
+	TenantField         string
+	TenantValue         string
+}
+
+func (cfg agentDBVectorConfig) tenantEnabled() bool {
+	return cfg.TenantValue != ""
+}
+
+// manifestTenant 返回写入 manifest 的租户身份；未配置租户时两者都为空，
+// 让旧 manifest（无租户字段）与默认无租户配置保持兼容复用。
+func (cfg agentDBVectorConfig) manifestTenant() (field, value string) {
+	if cfg.TenantValue == "" {
+		return "", ""
+	}
+	return cfg.TenantField, cfg.TenantValue
+}
 
 // agentDBVectorClient 只封装 agentDB HTTP 向量协议。
 type agentDBVectorClient struct {
 	baseURL string
 	hc      *http.Client
+	cfg     agentDBVectorConfig
+	cfgErr  error
 }
 
 type agentDBPoint struct {
@@ -73,12 +116,29 @@ type agentDBRawHit struct {
 	Payload map[string]interface{} `json:"payload"`
 }
 
+// agentDBSearchStats 对齐 agentDB 向量检索响应的 stats 对象。
+// partial/budget_exhausted/filterApprox 用来区分“没有更多匹配”与“预算耗尽
+// 或带过滤近似检索提前返回”；quantized/rescored 反映本次是否走 SQ8+rescore。
+type agentDBSearchStats struct {
+	Partial         bool `json:"partial"`
+	Scanned         int  `json:"scanned"`
+	Total           int  `json:"total"`
+	Exact           bool `json:"exact"`
+	FilterApprox    bool `json:"filterApprox"`
+	VisitedCount    int  `json:"visited_count"`
+	BudgetExhausted bool `json:"budget_exhausted"`
+	Quantized       bool `json:"quantized"`
+	Rescored        int  `json:"rescored"`
+}
+
 type agentDBManifest struct {
-	Provider   string            `json:"provider"`
-	Collection string            `json:"collection"`
-	Dimension  int               `json:"dimension"`
-	Points     map[string]string `json:"points"` // pointID(十进制字符串) -> SymbolDoc.Hash
-	UpdatedAt  time.Time         `json:"updated_at"`
+	Provider    string            `json:"provider"`
+	Collection  string            `json:"collection"`
+	Dimension   int               `json:"dimension"`
+	TenantField string            `json:"tenant_field,omitempty"`
+	TenantValue string            `json:"tenant_value,omitempty"`
+	Points      map[string]string `json:"points"` // pointID(十进制字符串) -> SymbolDoc.Hash
+	UpdatedAt   time.Time         `json:"updated_at"`
 }
 
 // useAgentDBVectorStore 判断向量库后端是否被显式切到 agentdb（默认 false）。
@@ -86,14 +146,113 @@ func useAgentDBVectorStore() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv(agentDBVectorStoreEnv)), "agentdb")
 }
 
+// resolveAgentDBVectorConfig 解析并严格校验向量客户端环境变量。
+// 非法值必须返回清晰错误，绝不静默回退到默认值。
+func resolveAgentDBVectorConfig() (agentDBVectorConfig, error) {
+	cfg := agentDBVectorConfig{
+		IndexingEffort: agentDBDefaultIndexingEffort,
+		Quantization:   agentDBDefaultQuantization,
+		RescoreFactor:  agentDBDefaultRescoreFactor,
+		TenantField:    agentDBDefaultTenantField,
+	}
+	if raw := strings.TrimSpace(os.Getenv(agentDBIndexingEffortEnv)); raw != "" {
+		effort := strings.ToLower(raw)
+		switch effort {
+		case "low", "medium", "high":
+			cfg.IndexingEffort = effort
+		default:
+			return cfg, fmt.Errorf("%s 非法值 %q（仅支持 low|medium|high）", agentDBIndexingEffortEnv, raw)
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv(agentDBQuantizationEnv)); raw != "" {
+		q := strings.ToLower(raw)
+		switch q {
+		case "none", "sq8":
+			cfg.Quantization = q
+		default:
+			return cfg, fmt.Errorf("%s 非法值 %q（仅支持 none|sq8）", agentDBQuantizationEnv, raw)
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv(agentDBRescoreFactorEnv)); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > agentDBMaxRescoreFactor {
+			return cfg, fmt.Errorf("%s 非法值 %q（必须为 1..%d 的整数）", agentDBRescoreFactorEnv, raw, agentDBMaxRescoreFactor)
+		}
+		cfg.RescoreFactor = n
+	}
+	if raw := strings.TrimSpace(os.Getenv(agentDBRequireTenantFilterEnv)); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return cfg, fmt.Errorf("%s 非法值 %q（仅支持 true|false）", agentDBRequireTenantFilterEnv, raw)
+		}
+		cfg.RequireTenantFilter = b
+	}
+	if raw := strings.TrimSpace(os.Getenv(agentDBTenantFieldEnv)); raw != "" {
+		field := strings.ToLower(raw)
+		switch field {
+		case "owner_id", "tenant_id":
+			cfg.TenantField = field
+		default:
+			return cfg, fmt.Errorf("%s 非法值 %q（仅支持 owner_id|tenant_id）", agentDBTenantFieldEnv, raw)
+		}
+	}
+	cfg.TenantValue = strings.TrimSpace(os.Getenv(agentDBTenantValueEnv))
+	if err := cfg.validate(); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+func (cfg agentDBVectorConfig) validate() error {
+	switch cfg.IndexingEffort {
+	case "low", "medium", "high":
+	default:
+		return fmt.Errorf("%s 非法值 %q（仅支持 low|medium|high）", agentDBIndexingEffortEnv, cfg.IndexingEffort)
+	}
+	switch cfg.Quantization {
+	case "none", "sq8":
+	default:
+		return fmt.Errorf("%s 非法值 %q（仅支持 none|sq8）", agentDBQuantizationEnv, cfg.Quantization)
+	}
+	if cfg.RescoreFactor < 1 || cfg.RescoreFactor > agentDBMaxRescoreFactor {
+		return fmt.Errorf("%s 非法值 %d（必须为 1..%d 的整数）", agentDBRescoreFactorEnv, cfg.RescoreFactor, agentDBMaxRescoreFactor)
+	}
+	switch cfg.TenantField {
+	case "owner_id", "tenant_id":
+	default:
+		return fmt.Errorf("%s 非法值 %q（仅支持 owner_id|tenant_id）", agentDBTenantFieldEnv, cfg.TenantField)
+	}
+	if cfg.RequireTenantFilter && cfg.TenantValue == "" {
+		return fmt.Errorf("%s=true 时必须设置非空的 %s；拒绝发出无租户过滤的向量检索", agentDBRequireTenantFilterEnv, agentDBTenantValueEnv)
+	}
+	return nil
+}
+
+// newAgentDBVectorClient 供测试与内部直接构造使用：配置在构造时按 env 解析
+// 并固化到 client；若 env 非法，错误会保存在 client 上，所有网络操作都先返回
+// 该错误而不会静默按默认值发请求。
 func newAgentDBVectorClient(baseURL string, timeout time.Duration) *agentDBVectorClient {
+	cfg, err := resolveAgentDBVectorConfig()
+	c := newAgentDBVectorClientWithConfig(baseURL, timeout, cfg)
+	if err != nil {
+		c.cfgErr = err
+	}
+	return c
+}
+
+func newAgentDBVectorClientWithConfig(baseURL string, timeout time.Duration, cfg agentDBVectorConfig) *agentDBVectorClient {
 	if timeout <= 0 {
 		timeout = agentDBHTTPTimeout
 	}
-	return &agentDBVectorClient{
+	c := &agentDBVectorClient{
 		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		hc:      &http.Client{Timeout: timeout},
+		cfg:     cfg,
 	}
+	if err := cfg.validate(); err != nil {
+		c.cfgErr = err
+	}
+	return c
 }
 
 func newAgentDBVectorClientFromEnv() (*agentDBVectorClient, error) {
@@ -101,7 +260,18 @@ func newAgentDBVectorClientFromEnv() (*agentDBVectorClient, error) {
 	if u == "" {
 		return nil, fmt.Errorf("%s=agentdb 已启用，但未设置 %s（例如 http://127.0.0.1:19190）；拒绝静默退回空结果", agentDBVectorStoreEnv, agentDBBaseURLEnv)
 	}
-	return newAgentDBVectorClient(u, agentDBHTTPTimeout), nil
+	cfg, err := resolveAgentDBVectorConfig()
+	if err != nil {
+		return nil, err
+	}
+	return newAgentDBVectorClientWithConfig(u, agentDBHTTPTimeout, cfg), nil
+}
+
+func (c *agentDBVectorClient) config() (agentDBVectorConfig, error) {
+	if c.cfgErr != nil {
+		return agentDBVectorConfig{}, c.cfgErr
+	}
+	return c.cfg, nil
 }
 
 // agentDBCollectionName 按 repo + branch 生成稳定集合名：ci_ + sha256 前 16 位十六进制。
@@ -121,6 +291,9 @@ func (c *agentDBVectorClient) collectionURL(coll, suffix string) string {
 }
 
 func (c *agentDBVectorClient) doJSON(ctx context.Context, method, fullURL string, body interface{}) (int, []byte, error) {
+	if c.cfgErr != nil {
+		return 0, nil, c.cfgErr
+	}
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -160,14 +333,29 @@ func non2xxError(op string, code int, body []byte) error {
 // 严格只接受：2xx、409、或响应 body 含 "already exists"（大小写不敏感）的 400；
 // 其它 4xx/5xx（包括普通 400 维度错误）一律返回明确 error。若响应暴露的维度与期望不符也报错。
 func (c *agentDBVectorClient) ensureCollection(ctx context.Context, coll string, dim int) error {
+	cfg, err := c.config()
+	if err != nil {
+		return err
+	}
 	if dim <= 0 {
 		return fmt.Errorf("agentdb ensureCollection 维度非法: %d", dim)
 	}
+	// 注意：indexing_effort/quantization/rescore_factor/require_tenant_filter
+	// 只在集合首次创建时生效；已存在集合（409）不会因这些选项变化而重建。
+	indexedFields := []string{"source_id", "file"}
+	if cfg.tenantEnabled() {
+		// 租户字段加入倒排，让等值过滤可以走索引下推而不是回退扫图。
+		indexedFields = append(indexedFields, cfg.TenantField)
+	}
 	body := map[string]interface{}{
-		"name":      coll,
-		"dimension": dim,
-		"metric":    agentDBMetric,
-		"metadata":  map[string]interface{}{"indexed_fields": []string{"source_id", "file"}},
+		"name":                  coll,
+		"dimension":             dim,
+		"metric":                agentDBMetric,
+		"indexing_effort":       cfg.IndexingEffort,
+		"quantization":          cfg.Quantization,
+		"rescore_factor":        cfg.RescoreFactor,
+		"require_tenant_filter": cfg.RequireTenantFilter,
+		"metadata":              map[string]interface{}{"indexed_fields": indexedFields},
 	}
 	code, raw, err := c.doJSON(ctx, http.MethodPost, c.baseURL+agentDBCollectionsPath, body)
 	if err != nil {
@@ -280,7 +468,16 @@ func (c *agentDBVectorClient) dropCollection(ctx context.Context, coll string) e
 }
 
 // upsertPoints 按 200-500 批大小（默认 256）分批写入向量与 payload。
+// 配置了租户值时，客户端在此统一写入 payload 租户字段（同步与后台构建路径共用），
+// 复制 payload 而不修改调用方传入的 map。
 func (c *agentDBVectorClient) upsertPoints(ctx context.Context, coll string, points []agentDBPoint) error {
+	cfg, err := c.config()
+	if err != nil {
+		return err
+	}
+	if cfg.tenantEnabled() {
+		points = withAgentDBTenantPayload(points, cfg.TenantField, cfg.TenantValue)
+	}
 	for start := 0; start < len(points); start += agentDBUpsertBatchSize {
 		end := start + agentDBUpsertBatchSize
 		if end > len(points) {
@@ -298,8 +495,34 @@ func (c *agentDBVectorClient) upsertPoints(ctx context.Context, coll string, poi
 	return nil
 }
 
+func withAgentDBTenantPayload(points []agentDBPoint, field, value string) []agentDBPoint {
+	out := make([]agentDBPoint, len(points))
+	for i, p := range points {
+		payload := make(map[string]interface{}, len(p.Payload)+1)
+		for k, v := range p.Payload {
+			payload[k] = v
+		}
+		payload[field] = value
+		p.Payload = payload
+		out[i] = p
+	}
+	return out
+}
+
 // searchSimilar 检索并返回按相似度（1 - cosine distance）从高到低排序的结果。
 func (c *agentDBVectorClient) searchSimilar(ctx context.Context, coll string, vec []float32, topK int) ([]agentDBSearchResult, error) {
+	results, _, err := c.searchSimilarWithStats(ctx, coll, vec, topK)
+	return results, err
+}
+
+// searchSimilarWithStats 与 searchSimilar 相同，并额外返回 agentDB 的检索统计。
+// 配置了租户值时，请求体携带 payload 等值 filter（字段名对齐 agentDB 协议：
+// owner_id 或 tenant_id）。
+func (c *agentDBVectorClient) searchSimilarWithStats(ctx context.Context, coll string, vec []float32, topK int) ([]agentDBSearchResult, *agentDBSearchStats, error) {
+	cfg, err := c.config()
+	if err != nil {
+		return nil, nil, err
+	}
 	if topK <= 0 {
 		topK = semanticDefaultTopN
 	}
@@ -308,20 +531,24 @@ func (c *agentDBVectorClient) searchSimilar(ctx context.Context, coll string, ve
 		"top_k":          topK,
 		"max_candidates": agentDBMaxCandidates,
 	}
+	if cfg.tenantEnabled() {
+		body["filter"] = map[string]interface{}{cfg.TenantField: cfg.TenantValue}
+	}
 	code, raw, err := c.doJSON(ctx, http.MethodPost, c.collectionURL(coll, agentDBSearchSuffix), body)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if code < 200 || code >= 300 {
-		return nil, non2xxError("search", code, raw)
+		return nil, nil, non2xxError("search", code, raw)
 	}
 	var resp struct {
-		Hits    []agentDBRawHit `json:"hits"`
-		Results []agentDBRawHit `json:"results"`
-		Points  []agentDBRawHit `json:"points"`
+		Hits    []agentDBRawHit     `json:"hits"`
+		Results []agentDBRawHit     `json:"results"`
+		Points  []agentDBRawHit     `json:"points"`
+		Stats   *agentDBSearchStats `json:"stats"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, fmt.Errorf("agentdb search 响应解析失败: %w", err)
+		return nil, nil, fmt.Errorf("agentdb search 响应解析失败: %w", err)
 	}
 	hits := resp.Hits
 	if hits == nil {
@@ -342,7 +569,7 @@ func (c *agentDBVectorClient) searchSimilar(ctx context.Context, coll string, ve
 		}
 		return out[i].ID < out[j].ID
 	})
-	return out, nil
+	return out, resp.Stats, nil
 }
 
 // deletePoints 优先批量 POST /points/delete；服务端不支持（404）时回退逐条 DELETE /points/{id}。
@@ -442,6 +669,10 @@ func (e *Engine) semanticSearchAgentDB(query string, topN int) (*QueryResult, er
 	if err != nil {
 		return nil, err
 	}
+	cfg, err := client.config()
+	if err != nil {
+		return nil, err
+	}
 	provider, providerNote, err := selectProvider(&http.Client{Timeout: 3 * time.Second})
 	if err != nil {
 		return nil, err
@@ -474,7 +705,8 @@ func (e *Engine) semanticSearchAgentDB(query string, topN int) (*QueryResult, er
 	}
 
 	manifest := loadAgentDBManifest(e.repoPath, coll)
-	desired, pendingDocs, pendingIDs := agentDBPendingPlan(manifest, docs, provider.Name(), dim, repo, branch)
+	tenantField, tenantValue := cfg.manifestTenant()
+	desired, pendingDocs, pendingIDs := agentDBPendingPlanForTenant(manifest, docs, provider.Name(), dim, repo, branch, tenantField, tenantValue)
 
 	bgState := getSemanticBgState(repo)
 	bgRunning, bgErr := semanticBgStatus(bgState)
@@ -485,11 +717,12 @@ func (e *Engine) semanticSearchAgentDB(query string, topN int) (*QueryResult, er
 			building = tryStartSemanticBg(bgState, e.agentDBBackgroundBuildFn(client, provider, coll, branch, dim))
 			_, bgErr = semanticBgStatus(bgState)
 		}
-		results, err := client.searchSimilar(ctx, coll, qv[0], topN)
+		results, stats, err := client.searchSimilarWithStats(ctx, coll, qv[0], topN)
 		if err != nil {
 			return nil, err
 		}
 		resMap := agentDBHitsMap(results, coll, provider, providerNote, len(docs))
+		attachAgentDBSearchStats(resMap, stats)
 		resMap["reused_vectors"] = len(docs) - len(pendingDocs)
 		resMap["upserted"] = 0
 		resMap["deleted"] = 0
@@ -506,11 +739,12 @@ func (e *Engine) semanticSearchAgentDB(query string, topN int) (*QueryResult, er
 	if err != nil {
 		return nil, err
 	}
-	results, err := client.searchSimilar(ctx, coll, qv[0], topN)
+	results, stats, err := client.searchSimilarWithStats(ctx, coll, qv[0], topN)
 	if err != nil {
 		return nil, err
 	}
 	resMap := agentDBHitsMap(results, coll, provider, providerNote, len(docs))
+	attachAgentDBSearchStats(resMap, stats)
 	resMap["reused_vectors"] = len(docs) - len(pendingDocs)
 	resMap["upserted"] = len(pendingDocs)
 	resMap["deleted"] = deletedCount
@@ -521,7 +755,14 @@ func (e *Engine) semanticSearchAgentDB(query string, topN int) (*QueryResult, er
 
 // agentDBPendingPlan 按 manifest 中 pointID -> hash 对比当前语料，求出期望全集与待嵌入增量。
 func agentDBPendingPlan(manifest *agentDBManifest, docs []SymbolDoc, providerName string, dim int, repo, branch string) (map[string]string, []SymbolDoc, []uint64) {
-	reusable := manifest != nil && manifest.Provider == providerName && manifest.Dimension == dim
+	return agentDBPendingPlanForTenant(manifest, docs, providerName, dim, repo, branch, "", "")
+}
+
+// agentDBPendingPlanForTenant 在 hash 对比之外要求 manifest 记录的租户身份与当前
+// 配置一致：启用/切换/移除租户字段或值时，旧点 payload 不可复用，必须全部重写。
+// 无租户配置与旧 manifest（无 tenant_* 字段）仍可复用。
+func agentDBPendingPlanForTenant(manifest *agentDBManifest, docs []SymbolDoc, providerName string, dim int, repo, branch, tenantField, tenantValue string) (map[string]string, []SymbolDoc, []uint64) {
+	reusable := agentDBManifestReusable(manifest, providerName, dim, tenantField, tenantValue)
 	desired := make(map[string]string, len(docs))
 	var pendingDocs []SymbolDoc
 	var pendingIDs []uint64
@@ -536,6 +777,23 @@ func agentDBPendingPlan(manifest *agentDBManifest, docs []SymbolDoc, providerNam
 		pendingIDs = append(pendingIDs, id)
 	}
 	return desired, pendingDocs, pendingIDs
+}
+
+func agentDBManifestReusable(m *agentDBManifest, providerName string, dim int, tenantField, tenantValue string) bool {
+	if m == nil || m.Provider != providerName || m.Dimension != dim {
+		return false
+	}
+	return agentDBManifestTenantMatches(m, tenantField, tenantValue)
+}
+
+func agentDBManifestTenantMatches(m *agentDBManifest, tenantField, tenantValue string) bool {
+	if m == nil || m.TenantValue != tenantValue {
+		return false
+	}
+	if tenantValue == "" {
+		return true
+	}
+	return m.TenantField == tenantField
 }
 
 func agentDBBatchPoints(docs []SymbolDoc, ids []uint64, vecs [][]float32, repo, branch string) []agentDBPoint {
@@ -562,6 +820,10 @@ func agentDBBatchPoints(docs []SymbolDoc, ids []uint64, vecs [][]float32, repo, 
 
 // syncAgentDBUpsert 同步小增量嵌入 + upsert + 清理已删除符号 + 原子更新 manifest。
 func syncAgentDBUpsert(ctx context.Context, client *agentDBVectorClient, provider EmbeddingProvider, coll, repo, branch string, dim int, manifest *agentDBManifest, docs []SymbolDoc, desired map[string]string, pendingDocs []SymbolDoc, pendingIDs []uint64) (int, error) {
+	cfg, err := client.config()
+	if err != nil {
+		return 0, err
+	}
 	batchSize := semanticEmbedBatchSize()
 	for startIdx := 0; startIdx < len(pendingDocs); startIdx += batchSize {
 		endIdx := startIdx + batchSize
@@ -590,8 +852,10 @@ func syncAgentDBUpsert(ctx context.Context, client *agentDBVectorClient, provide
 		return 0, err
 	}
 
+	tenantField, tenantValue := cfg.manifestTenant()
 	newManifest := &agentDBManifest{
-		Provider: provider.Name(), Collection: coll, Dimension: dim, Points: desired,
+		Provider: provider.Name(), Collection: coll, Dimension: dim,
+		TenantField: tenantField, TenantValue: tenantValue, Points: desired,
 	}
 	if !manifest.contentEqual(newManifest) {
 		newManifest.UpdatedAt = time.Now()
@@ -642,6 +906,29 @@ func agentDBHitsMap(results []agentDBSearchResult, coll string, provider Embeddi
 	return resultsMap
 }
 
+func (s *agentDBSearchStats) asMap() map[string]interface{} {
+	return map[string]interface{}{
+		"partial":          s.Partial,
+		"scanned":          s.Scanned,
+		"total":            s.Total,
+		"exact":            s.Exact,
+		"filterApprox":     s.FilterApprox,
+		"visited_count":    s.VisitedCount,
+		"budget_exhausted": s.BudgetExhausted,
+		"quantized":        s.Quantized,
+		"rescored":         s.Rescored,
+	}
+}
+
+// attachAgentDBSearchStats 把 agentDB 检索 stats 暴露到 QueryResult results 的
+// vector_stats 键（与其它 *_stats 字段一致使用 map，便于调用方按字段名消费）；
+// 服务端未返回 stats（旧版本/简化 mock）时保持键缺省，避免伪造零值。
+func attachAgentDBSearchStats(resultsMap map[string]interface{}, stats *agentDBSearchStats) {
+	if stats != nil {
+		resultsMap[agentDBVectorStatsKey] = stats.asMap()
+	}
+}
+
 // agentDBBackgroundBuildFn 构造非阻塞冷构建函数：使用独立 bgCtx（与查询 HTTP 生命周期解耦），
 // 每批之间 sleep 限速，每 CODEINTEL_SEMANTIC_CHECKPOINT_BATCHES 批落盘一次增量 manifest checkpoint，
 // 重启或失败后重跑可凭 manifest 断点续嵌。调用时重新扫描语料与 manifest 以获得最新视图。
@@ -649,6 +936,10 @@ func (e *Engine) agentDBBackgroundBuildFn(client *agentDBVectorClient, provider 
 	repoPath := e.repoPath
 	repo := filepath.Clean(e.repoPath)
 	return func(ctx context.Context) error {
+		cfg, err := client.config()
+		if err != nil {
+			return err
+		}
 		docs, err := extractSymbolDocs(repoPath)
 		if err != nil {
 			return fmt.Errorf("后台语料扫描失败: %w", err)
@@ -656,12 +947,13 @@ func (e *Engine) agentDBBackgroundBuildFn(client *agentDBVectorClient, provider 
 		if err := client.ensureCollection(ctx, coll, dim); err != nil {
 			return err
 		}
+		tenantField, tenantValue := cfg.manifestTenant()
 		manifest := loadAgentDBManifest(repoPath, coll)
-		desired, pendingDocs, pendingIDs := agentDBPendingPlan(manifest, docs, provider.Name(), dim, repo, branch)
+		desired, pendingDocs, pendingIDs := agentDBPendingPlanForTenant(manifest, docs, provider.Name(), dim, repo, branch, tenantField, tenantValue)
 
 		// pointsMap 只记录确认已在远端 upsert 过的 pointID -> hash，供中途 checkpoint 断点续传。
 		pointsMap := make(map[string]string, len(desired))
-		if manifest != nil && manifest.Provider == provider.Name() && manifest.Dimension == dim {
+		if agentDBManifestReusable(manifest, provider.Name(), dim, tenantField, tenantValue) {
 			for k, h := range manifest.Points {
 				if _, stillWanted := desired[k]; stillWanted {
 					pointsMap[k] = h
@@ -671,6 +963,7 @@ func (e *Engine) agentDBBackgroundBuildFn(client *agentDBVectorClient, provider 
 		saveManifest := func(points map[string]string) error {
 			m := &agentDBManifest{
 				Provider: provider.Name(), Collection: coll, Dimension: dim,
+				TenantField: tenantField, TenantValue: tenantValue,
 				Points: points, UpdatedAt: time.Now(),
 			}
 			return writeJSONAtomicFile(agentDBManifestPath(repoPath, coll), mustJSON(m))
@@ -735,7 +1028,9 @@ func (m *agentDBManifest) contentEqual(other *agentDBManifest) bool {
 	if m == nil || other == nil {
 		return m == other
 	}
-	if m.Provider != other.Provider || m.Dimension != other.Dimension || len(m.Points) != len(other.Points) {
+	if m.Provider != other.Provider || m.Dimension != other.Dimension ||
+		m.TenantField != other.TenantField || m.TenantValue != other.TenantValue ||
+		len(m.Points) != len(other.Points) {
 		return false
 	}
 	for k, v := range m.Points {

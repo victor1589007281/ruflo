@@ -31,6 +31,22 @@ type mockAgentDBServer struct {
 	lastSearchReq map[string]interface{}
 	collBodies    []map[string]interface{}
 	singleDelIDs  []string
+	searchStats   map[string]interface{} // 非 nil 时覆盖默认 search stats 响应
+}
+
+// clearAgentDBVectorConfigEnv 清空 agentDB 向量配置环境变量，保证测试不依赖宿主机 env。
+func clearAgentDBVectorConfigEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		agentDBIndexingEffortEnv,
+		agentDBQuantizationEnv,
+		agentDBRescoreFactorEnv,
+		agentDBRequireTenantFilterEnv,
+		agentDBTenantFieldEnv,
+		agentDBTenantValueEnv,
+	} {
+		t.Setenv(k, "")
+	}
 }
 
 func newMockAgentDB(t *testing.T) (*mockAgentDBServer, *httptest.Server) {
@@ -145,7 +161,15 @@ func newMockAgentDB(t *testing.T) (*mockAgentDBServer, *httptest.Server) {
 					"id": pr.id, "score": pr.dist, "payload": m.points[strconv.FormatUint(pr.id, 10)].Payload,
 				})
 			}
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{"hits": hits})
+			stats := m.searchStats
+			if stats == nil {
+				stats = map[string]interface{}{
+					"partial": false, "scanned": len(pairs), "total": len(m.points), "exact": true,
+					"filterApprox": false, "visited_count": len(pairs), "budget_exhausted": false,
+					"quantized": true, "rescored": len(hits),
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"hits": hits, "stats": stats})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -161,6 +185,7 @@ func ioReadAllBody(r *http.Request) ([]byte, error) {
 }
 
 func TestAgentDBProtocolClient(t *testing.T) {
+	clearAgentDBVectorConfigEnv(t)
 	ctx := context.Background()
 	m, srv := newMockAgentDB(t)
 	c := newAgentDBVectorClient(srv.URL, 2*time.Second)
@@ -197,6 +222,18 @@ func TestAgentDBProtocolClient(t *testing.T) {
 	}
 	if cb["metadata"].(map[string]interface{})["indexed_fields"] == nil {
 		t.Fatalf("create metadata.indexed_fields missing: %#v", cb)
+	}
+	if cb["indexing_effort"] != agentDBDefaultIndexingEffort ||
+		cb["quantization"] != agentDBDefaultQuantization ||
+		cb["rescore_factor"].(float64) != float64(agentDBDefaultRescoreFactor) {
+		t.Fatalf("default create options wrong (want medium/sq8/4): %#v", cb)
+	}
+	if v, ok := cb["require_tenant_filter"]; !ok || v != false {
+		t.Fatalf("default require_tenant_filter must be explicitly false: %#v", cb)
+	}
+	fields := cb["metadata"].(map[string]interface{})["indexed_fields"].([]interface{})
+	if len(fields) != 2 || fields[0] != "source_id" || fields[1] != "file" {
+		t.Fatalf("default metadata.indexed_fields wrong: %#v", fields)
 	}
 
 	// 2) upsertPoints 分批（超过 256 条 -> >=2 次调用），ID 为 uint64，payload 无大文本
@@ -265,6 +302,7 @@ func TestAgentDBProtocolClient(t *testing.T) {
 }
 
 func TestSemanticSearchAgentDBEndToEndAndDefaultOff(t *testing.T) {
+	clearAgentDBVectorConfigEnv(t)
 	repo := semWriteTinyRepo(t)
 	m, adbSrv := newMockAgentDB(t)
 	ollamaSrv, embedCalls := semMockOllama(t, []string{"e2e-embed:latest"}, http.StatusOK)
@@ -373,5 +411,518 @@ func TestSemanticSearchAgentDBEndToEndAndDefaultOff(t *testing.T) {
 	t.Setenv("CODEINTEL_AGENTDB_URL", "")
 	if _, err := eng.SemanticSearch("alpha", 3); err == nil || !strings.Contains(err.Error(), agentDBBaseURLEnv) {
 		t.Fatalf("missing agentDB URL must return actionable error, got %v", err)
+	}
+}
+
+func TestAgentDBVectorConfigResolution(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		clearAgentDBVectorConfigEnv(t)
+		cfg, err := resolveAgentDBVectorConfig()
+		if err != nil {
+			t.Fatalf("default config must resolve: %v", err)
+		}
+		if cfg.IndexingEffort != "medium" || cfg.Quantization != "sq8" || cfg.RescoreFactor != 4 ||
+			cfg.RequireTenantFilter || cfg.TenantField != "owner_id" || cfg.TenantValue != "" {
+			t.Fatalf("default config wrong: %+v", cfg)
+		}
+	})
+
+	t.Run("overrides", func(t *testing.T) {
+		clearAgentDBVectorConfigEnv(t)
+		t.Setenv(agentDBIndexingEffortEnv, " HIGH ")
+		t.Setenv(agentDBQuantizationEnv, "none")
+		t.Setenv(agentDBRescoreFactorEnv, "1024")
+		t.Setenv(agentDBRequireTenantFilterEnv, "true")
+		t.Setenv(agentDBTenantFieldEnv, "tenant_id")
+		t.Setenv(agentDBTenantValueEnv, "  acme  ")
+		cfg, err := resolveAgentDBVectorConfig()
+		if err != nil {
+			t.Fatalf("valid overrides must resolve: %v", err)
+		}
+		if cfg.IndexingEffort != "high" || cfg.Quantization != "none" || cfg.RescoreFactor != 1024 ||
+			!cfg.RequireTenantFilter || cfg.TenantField != "tenant_id" || cfg.TenantValue != "acme" {
+			t.Fatalf("override config wrong: %+v", cfg)
+		}
+	})
+
+	t.Run("invalid values", func(t *testing.T) {
+		cases := []struct {
+			name string
+			env  map[string]string
+			want string
+		}{
+			{"bad indexing effort", map[string]string{agentDBIndexingEffortEnv: "turbo"}, agentDBIndexingEffortEnv},
+			{"bad quantization", map[string]string{agentDBQuantizationEnv: "pq"}, agentDBQuantizationEnv},
+			{"rescore zero", map[string]string{agentDBRescoreFactorEnv: "0"}, agentDBRescoreFactorEnv},
+			{"rescore too large", map[string]string{agentDBRescoreFactorEnv: "1025"}, agentDBRescoreFactorEnv},
+			{"rescore not int", map[string]string{agentDBRescoreFactorEnv: "4x"}, agentDBRescoreFactorEnv},
+			{"bad require bool", map[string]string{agentDBRequireTenantFilterEnv: "sometimes"}, agentDBRequireTenantFilterEnv},
+			{"bad tenant field", map[string]string{agentDBTenantFieldEnv: "org_id"}, agentDBTenantFieldEnv},
+			{"require without tenant value", map[string]string{
+				agentDBRequireTenantFilterEnv: "true",
+				agentDBTenantValueEnv:         "   ",
+			}, agentDBTenantValueEnv},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clearAgentDBVectorConfigEnv(t)
+				for k, v := range tc.env {
+					t.Setenv(k, v)
+				}
+				_, err := resolveAgentDBVectorConfig()
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("invalid env must return clear error mentioning %s, got %v", tc.want, err)
+				}
+			})
+		}
+	})
+}
+
+func TestAgentDBInvalidEnvFailsBeforeAnyRequest(t *testing.T) {
+	clearAgentDBVectorConfigEnv(t)
+	m, srv := newMockAgentDB(t)
+	t.Setenv(agentDBBaseURLEnv, srv.URL)
+	t.Setenv(agentDBIndexingEffortEnv, "turbo")
+
+	if _, err := newAgentDBVectorClientFromEnv(); err == nil || !strings.Contains(err.Error(), agentDBIndexingEffortEnv) {
+		t.Fatalf("newAgentDBVectorClientFromEnv must reject invalid env, got %v", err)
+	}
+	// 直接构造函数也必须把同一错误保留下来，并在任何网络请求前返回。
+	c := newAgentDBVectorClient(srv.URL, 2*time.Second)
+	ctx := context.Background()
+	if err := c.ensureCollection(ctx, "ci_bad", 4); err == nil || !strings.Contains(err.Error(), agentDBIndexingEffortEnv) {
+		t.Fatalf("ensureCollection must fail on invalid env, got %v", err)
+	}
+	if _, _, err := c.searchSimilarWithStats(ctx, "ci_bad", []float32{1, 0, 0, 0}, 1); err == nil || !strings.Contains(err.Error(), agentDBIndexingEffortEnv) {
+		t.Fatalf("search must fail on invalid env, got %v", err)
+	}
+	if err := c.upsertPoints(ctx, "ci_bad", []agentDBPoint{{ID: 1, Vector: []float32{1, 0, 0, 0}}}); err == nil || !strings.Contains(err.Error(), agentDBIndexingEffortEnv) {
+		t.Fatalf("upsert must fail on invalid env, got %v", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.createCount != 0 || m.upsertCalls != 0 || m.searchCalls != 0 {
+		t.Fatalf("invalid env must not issue requests: create=%d upsert=%d search=%d", m.createCount, m.upsertCalls, m.searchCalls)
+	}
+}
+
+func TestAgentDBCollectionOptionsEnvOverrides(t *testing.T) {
+	cases := []struct {
+		name        string
+		env         map[string]string
+		wantEffort  string
+		wantQuant   string
+		wantRescore float64
+		wantRequire bool
+		wantFields  []string
+	}{
+		{
+			name: "low-none",
+			env: map[string]string{
+				agentDBIndexingEffortEnv: "low",
+				agentDBQuantizationEnv:   "none",
+				agentDBRescoreFactorEnv:  "1",
+			},
+			wantEffort: "low", wantQuant: "none", wantRescore: 1, wantRequire: false,
+			wantFields: []string{"source_id", "file"},
+		},
+		{
+			name: "high-sq8-tenant",
+			env: map[string]string{
+				agentDBIndexingEffortEnv:      "high",
+				agentDBQuantizationEnv:        "sq8",
+				agentDBRescoreFactorEnv:       "1024",
+				agentDBRequireTenantFilterEnv: "true",
+				agentDBTenantFieldEnv:         "tenant_id",
+				agentDBTenantValueEnv:         "acme",
+			},
+			wantEffort: "high", wantQuant: "sq8", wantRescore: 1024, wantRequire: true,
+			wantFields: []string{"source_id", "file", "tenant_id"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearAgentDBVectorConfigEnv(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			m, srv := newMockAgentDB(t)
+			c := newAgentDBVectorClient(srv.URL, 2*time.Second)
+			ctx := context.Background()
+			if err := c.ensureCollection(ctx, "ci_opts", 8); err != nil {
+				t.Fatalf("ensureCollection failed: %v", err)
+			}
+			if err := c.ensureCollection(ctx, "ci_opts", 8); err != nil {
+				t.Fatalf("existing collection 409 must still be ignored: %v", err)
+			}
+			if m.createCount != 2 {
+				t.Fatalf("expected 2 create attempts, got %d", m.createCount)
+			}
+			cb := m.collBodies[0]
+			if cb["indexing_effort"] != tc.wantEffort || cb["quantization"] != tc.wantQuant ||
+				cb["rescore_factor"].(float64) != tc.wantRescore {
+				t.Fatalf("create options wrong: %#v", cb)
+			}
+			v, ok := cb["require_tenant_filter"]
+			if !ok || v != tc.wantRequire {
+				t.Fatalf("require_tenant_filter wrong: want %v body=%#v", tc.wantRequire, cb)
+			}
+			fields := cb["metadata"].(map[string]interface{})["indexed_fields"].([]interface{})
+			if len(fields) != len(tc.wantFields) {
+				t.Fatalf("indexed_fields = %#v, want %#v", fields, tc.wantFields)
+			}
+			for i, want := range tc.wantFields {
+				if fields[i] != want {
+					t.Fatalf("indexed_fields[%d] = %v, want %q (%#v)", i, fields[i], want, fields)
+				}
+			}
+		})
+	}
+}
+
+func TestAgentDBTenantConfigPayloadAndSearchFilter(t *testing.T) {
+	cases := []struct {
+		name        string
+		tenantField string
+		wantField   string
+		tenantValue string
+		require     bool
+	}{
+		{"default owner_id", "", "owner_id", "alice", true},
+		{"tenant_id override value only", "tenant_id", "tenant_id", "team-b", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearAgentDBVectorConfigEnv(t)
+			t.Setenv(agentDBRequireTenantFilterEnv, strconv.FormatBool(tc.require))
+			if tc.tenantField != "" {
+				t.Setenv(agentDBTenantFieldEnv, tc.tenantField)
+			}
+			t.Setenv(agentDBTenantValueEnv, tc.tenantValue)
+
+			m, srv := newMockAgentDB(t)
+			c := newAgentDBVectorClient(srv.URL, 2*time.Second)
+			ctx := context.Background()
+			if err := c.ensureCollection(ctx, "ci_tenant", 4); err != nil {
+				t.Fatalf("ensureCollection failed: %v", err)
+			}
+			cb := m.collBodies[0]
+			if cb["require_tenant_filter"] != tc.require {
+				t.Fatalf("require_tenant_filter = %v, want %v", cb["require_tenant_filter"], tc.require)
+			}
+
+			origPayload := map[string]interface{}{"source_id": "a.go", "file": "a.go"}
+			points := []agentDBPoint{{ID: 42, Vector: []float32{1, 0, 0, 0}, Payload: origPayload}}
+			if err := c.upsertPoints(ctx, "ci_tenant", points); err != nil {
+				t.Fatalf("upsertPoints failed: %v", err)
+			}
+			if _, mutated := origPayload[tc.wantField]; mutated {
+				t.Fatalf("upsertPoints must not mutate caller payload map")
+			}
+			m.mu.Lock()
+			items := m.lastUpsertReq["items"].([]interface{})
+			gotPayload := items[0].(map[string]interface{})["payload"].(map[string]interface{})
+			m.mu.Unlock()
+			if gotPayload[tc.wantField] != tc.tenantValue {
+				t.Fatalf("upsert payload missing tenant field %s=%q: %#v", tc.wantField, tc.tenantValue, gotPayload)
+			}
+			if gotPayload["source_id"] != "a.go" {
+				t.Fatalf("upsert payload lost base fields: %#v", gotPayload)
+			}
+
+			res, stats, err := c.searchSimilarWithStats(ctx, "ci_tenant", []float32{1, 0, 0, 0}, 2)
+			if err != nil {
+				t.Fatalf("searchSimilarWithStats failed: %v", err)
+			}
+			if len(res) != 1 || stats == nil {
+				t.Fatalf("unexpected search result: res=%#v stats=%#v", res, stats)
+			}
+			m.mu.Lock()
+			filter, _ := m.lastSearchReq["filter"].(map[string]interface{})
+			m.mu.Unlock()
+			if len(filter) != 1 || filter[tc.wantField] != tc.tenantValue {
+				t.Fatalf("search request filter = %#v, want {%s: %s}", filter, tc.wantField, tc.tenantValue)
+			}
+		})
+	}
+
+	t.Run("require without value errors", func(t *testing.T) {
+		clearAgentDBVectorConfigEnv(t)
+		m, srv := newMockAgentDB(t)
+		t.Setenv(agentDBBaseURLEnv, srv.URL)
+		t.Setenv(agentDBRequireTenantFilterEnv, "true")
+		t.Setenv(agentDBTenantValueEnv, "   ")
+
+		if _, err := newAgentDBVectorClientFromEnv(); err == nil ||
+			!strings.Contains(err.Error(), agentDBRequireTenantFilterEnv) ||
+			!strings.Contains(err.Error(), agentDBTenantValueEnv) {
+			t.Fatalf("require tenant filter without value must error clearly, got %v", err)
+		}
+		c := newAgentDBVectorClient(srv.URL, time.Second)
+		ctx := context.Background()
+		if err := c.ensureCollection(ctx, "ci_tenant", 4); err == nil {
+			t.Fatalf("ensureCollection must reject require-without-value")
+		}
+		if err := c.upsertPoints(ctx, "ci_tenant", []agentDBPoint{{ID: 1, Vector: []float32{1, 0, 0, 0}}}); err == nil {
+			t.Fatalf("upsert must reject require-without-value")
+		}
+		if _, err := c.searchSimilar(ctx, "ci_tenant", []float32{1, 0, 0, 0}, 1); err == nil {
+			t.Fatalf("search must reject require-without-value instead of sending unfiltered request")
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.createCount != 0 || m.upsertCalls != 0 || m.searchCalls != 0 {
+			t.Fatalf("require-without-value must not issue requests: create=%d upsert=%d search=%d", m.createCount, m.upsertCalls, m.searchCalls)
+		}
+	})
+}
+
+func TestAgentDBSearchStatsParsedAndExposed(t *testing.T) {
+	clearAgentDBVectorConfigEnv(t)
+	m, srv := newMockAgentDB(t)
+	m.mu.Lock()
+	m.searchStats = map[string]interface{}{
+		"partial": true, "scanned": 17, "total": 99, "exact": false,
+		"filterApprox": true, "visited_count": 53, "budget_exhausted": true,
+		"quantized": true, "rescored": 7,
+	}
+	m.mu.Unlock()
+	repo := semWriteTinyRepo(t)
+	ollamaSrv, _ := semMockOllama(t, []string{"stats-embed:latest"}, http.StatusOK)
+	t.Setenv("CODEINTEL_VECTOR_STORE", "agentdb")
+	t.Setenv("CODEINTEL_AGENTDB_URL", srv.URL)
+	t.Setenv("CODEINTEL_SEMANTIC_CACHE_DIR", t.TempDir())
+	t.Setenv("CODEINTEL_EMBED_BASE", ollamaSrv.URL)
+	t.Setenv("CODEINTEL_EMBED_MODEL", "stats-embed")
+
+	eng := NewEngine(repo)
+	qr, err := eng.SemanticSearch("alpha compute", 3)
+	if err != nil {
+		t.Fatalf("SemanticSearch failed: %v", err)
+	}
+	rm, ok := qr.Results.(map[string]interface{})
+	if !ok {
+		t.Fatalf("Results must be map, got %T", qr.Results)
+	}
+	for _, k := range []string{"hits", "corpus", "provider", "vector_store", "collection", "score_note", "note"} {
+		if _, ok := rm[k]; !ok {
+			t.Fatalf("existing result key %q missing: %#v", k, rm)
+		}
+	}
+	stats, ok := rm[agentDBVectorStatsKey].(map[string]interface{})
+	if !ok {
+		t.Fatalf("results[%s] must be map[string]interface{}, got %T", agentDBVectorStatsKey, rm[agentDBVectorStatsKey])
+	}
+	wantStats := map[string]interface{}{
+		"partial": true, "scanned": 17, "total": 99, "exact": false,
+		"filterApprox": true, "visited_count": 53, "budget_exhausted": true,
+		"quantized": true, "rescored": 7,
+	}
+	if len(stats) != len(wantStats) {
+		t.Fatalf("parsed stats = %#v, want %#v", stats, wantStats)
+	}
+	for k, want := range wantStats {
+		if stats[k] != want {
+			t.Fatalf("stats[%q] = %#v, want %#v (all=%#v)", k, stats[k], want, stats)
+		}
+	}
+
+	// 工具输出 JSON 中必须保留 vector_stats 字段名与全部统计字段。
+	rawOut := MarshalQueryResultsForTool(qr)
+	var decoded map[string]interface{}
+	if err := json.Unmarshal([]byte(rawOut), &decoded); err != nil {
+		t.Fatalf("tool output JSON invalid: %v", err)
+	}
+	vs, ok := decoded[agentDBVectorStatsKey].(map[string]interface{})
+	if !ok {
+		t.Fatalf("tool output missing vector_stats object: %s", rawOut)
+	}
+	if vs["partial"] != true || vs["scanned"].(float64) != 17 || vs["total"].(float64) != 99 ||
+		vs["exact"] != false || vs["filterApprox"] != true || vs["visited_count"].(float64) != 53 ||
+		vs["budget_exhausted"] != true || vs["quantized"] != true || vs["rescored"].(float64) != 7 {
+		t.Fatalf("vector_stats JSON fields wrong: %#v", vs)
+	}
+}
+
+func TestSemanticSearchAgentDBTenantConfigSyncAndBackground(t *testing.T) {
+	t.Run("sync", func(t *testing.T) {
+		clearAgentDBVectorConfigEnv(t)
+		repo := semWriteTinyRepo(t)
+		m, srv := newMockAgentDB(t)
+		ollamaSrv, _ := semMockOllama(t, []string{"tenant-embed:latest"}, http.StatusOK)
+		t.Setenv("CODEINTEL_VECTOR_STORE", "agentdb")
+		t.Setenv("CODEINTEL_AGENTDB_URL", srv.URL)
+		t.Setenv("CODEINTEL_SEMANTIC_CACHE_DIR", t.TempDir())
+		t.Setenv("CODEINTEL_EMBED_BASE", ollamaSrv.URL)
+		t.Setenv("CODEINTEL_EMBED_MODEL", "tenant-embed")
+		t.Setenv(agentDBRequireTenantFilterEnv, "true")
+		t.Setenv(agentDBTenantFieldEnv, "owner_id")
+		t.Setenv(agentDBTenantValueEnv, "alice")
+
+		eng := NewEngine(repo)
+		qr, err := eng.SemanticSearch("alpha compute", 3)
+		if err != nil {
+			t.Fatalf("SemanticSearch failed: %v", err)
+		}
+		rm := qr.Results.(map[string]interface{})
+		if rm[agentDBVectorStatsKey] == nil {
+			t.Fatalf("agentDB results must expose vector_stats: %#v", rm)
+		}
+		m.mu.Lock()
+		upsertCalls := m.upsertCalls
+		searchCalls := m.searchCalls
+		items := m.lastUpsertReq["items"].([]interface{})
+		filter, _ := m.lastSearchReq["filter"].(map[string]interface{})
+		cb := m.collBodies[0]
+		m.mu.Unlock()
+		if upsertCalls == 0 || searchCalls != 1 || len(items) == 0 {
+			t.Fatalf("expected upsert+search, got upsert=%d search=%d items=%d", upsertCalls, searchCalls, len(items))
+		}
+		for _, it := range items {
+			payload := it.(map[string]interface{})["payload"].(map[string]interface{})
+			if payload["owner_id"] != "alice" {
+				t.Fatalf("sync upsert payload missing tenant owner_id=alice: %#v", payload)
+			}
+		}
+		if filter["owner_id"] != "alice" {
+			t.Fatalf("sync search request filter wrong: %#v", filter)
+		}
+		if cb["require_tenant_filter"] != true || cb["indexing_effort"] != "medium" || cb["quantization"] != "sq8" {
+			t.Fatalf("create body missing tenant/options: %#v", cb)
+		}
+
+		// 相同租户配置下语料未变：manifest 记录租户身份，第二次查询不应重复 upsert。
+		q2, err := eng.SemanticSearch("beta", 3)
+		if err != nil {
+			t.Fatalf("second SemanticSearch failed: %v", err)
+		}
+		if q2.Results.(map[string]interface{})["vector_stats"] == nil {
+			t.Fatalf("second query must also expose vector_stats")
+		}
+		m.mu.Lock()
+		upsertAfter2 := m.upsertCalls
+		m.mu.Unlock()
+		if upsertAfter2 != upsertCalls {
+			t.Fatalf("unchanged tenant manifest should reuse vectors: upsert %d -> %d", upsertCalls, upsertAfter2)
+		}
+	})
+
+	t.Run("background", func(t *testing.T) {
+		clearAgentDBVectorConfigEnv(t)
+		repo := semWriteTinyRepo(t)
+		cleanRepo := filepath.Clean(repo)
+		m, srv := newMockAgentDB(t)
+		ollamaSrv, _ := semMockOllama(t, []string{"tenant-embed:latest"}, http.StatusOK)
+		t.Setenv("CODEINTEL_VECTOR_STORE", "agentdb")
+		t.Setenv("CODEINTEL_AGENTDB_URL", srv.URL)
+		t.Setenv("CODEINTEL_SEMANTIC_CACHE_DIR", t.TempDir())
+		t.Setenv("CODEINTEL_EMBED_BASE", ollamaSrv.URL)
+		t.Setenv("CODEINTEL_EMBED_MODEL", "tenant-embed")
+		t.Setenv("CODEINTEL_SEMANTIC_SYNC_MAX_PENDING", "0")
+		t.Setenv(agentDBRequireTenantFilterEnv, "true")
+		t.Setenv(agentDBTenantValueEnv, "bg-tenant")
+		t.Cleanup(func() {
+			closeAllSemanticBackgroundBuilds()
+			waitSemanticBgIdle(t, cleanRepo, 10*time.Second)
+		})
+
+		eng := NewEngine(repo)
+		qr, err := eng.SemanticSearch("alpha compute", 2)
+		if err != nil {
+			t.Fatalf("SemanticSearch (background) failed: %v", err)
+		}
+		rm := qr.Results.(map[string]interface{})
+		if rm["building"] != true {
+			t.Fatalf("expected building:true for background path: %#v", rm)
+		}
+		if rm[agentDBVectorStatsKey] == nil {
+			t.Fatalf("background-path query must expose vector_stats: %#v", rm)
+		}
+		m.mu.Lock()
+		filter, _ := m.lastSearchReq["filter"].(map[string]interface{})
+		m.mu.Unlock()
+		if filter == nil || filter["owner_id"] != "bg-tenant" {
+			t.Fatalf("background-path search filter wrong: %#v", filter)
+		}
+
+		waitSemanticBgIdle(t, cleanRepo, 10*time.Second)
+		st := getSemanticBgState(cleanRepo)
+		if _, bgErr := semanticBgStatus(st); bgErr != "" {
+			t.Fatalf("background build failed: %s", bgErr)
+		}
+		m.mu.Lock()
+		items := m.lastUpsertReq["items"].([]interface{})
+		m.mu.Unlock()
+		if len(items) == 0 {
+			t.Fatalf("background build did not upsert points")
+		}
+		for _, it := range items {
+			payload := it.(map[string]interface{})["payload"].(map[string]interface{})
+			if payload["owner_id"] != "bg-tenant" {
+				t.Fatalf("background upsert payload missing tenant owner_id=bg-tenant: %#v", payload)
+			}
+		}
+	})
+}
+
+func TestSemanticSearchAgentDBTenantConfigChangeReupserts(t *testing.T) {
+	clearAgentDBVectorConfigEnv(t)
+	repo := semWriteTinyRepo(t)
+	m, srv := newMockAgentDB(t)
+	ollamaSrv, _ := semMockOllama(t, []string{"tenant-embed:latest"}, http.StatusOK)
+	t.Setenv("CODEINTEL_VECTOR_STORE", "agentdb")
+	t.Setenv("CODEINTEL_AGENTDB_URL", srv.URL)
+	t.Setenv("CODEINTEL_SEMANTIC_CACHE_DIR", t.TempDir())
+	t.Setenv("CODEINTEL_EMBED_BASE", ollamaSrv.URL)
+	t.Setenv("CODEINTEL_EMBED_MODEL", "tenant-embed")
+	eng := NewEngine(repo)
+
+	if _, err := eng.SemanticSearch("alpha", 3); err != nil {
+		t.Fatalf("initial SemanticSearch failed: %v", err)
+	}
+	m.mu.Lock()
+	upsertAfter1 := m.upsertCalls
+	firstPayload := m.lastUpsertReq["items"].([]interface{})[0].(map[string]interface{})["payload"].(map[string]interface{})
+	m.mu.Unlock()
+	if upsertAfter1 == 0 {
+		t.Fatalf("initial query should upsert vectors")
+	}
+	if _, has := firstPayload["owner_id"]; has {
+		t.Fatalf("no-tenant payload must not contain owner_id: %#v", firstPayload)
+	}
+
+	// 之后启用租户：旧 manifest 记录无租户身份，必须全量重写 payload 后再带过滤检索。
+	t.Setenv(agentDBRequireTenantFilterEnv, "true")
+	t.Setenv(agentDBTenantValueEnv, "alice")
+	if _, err := eng.SemanticSearch("alpha", 3); err != nil {
+		t.Fatalf("tenant SemanticSearch failed: %v", err)
+	}
+	m.mu.Lock()
+	upsertAfter2 := m.upsertCalls
+	items := m.lastUpsertReq["items"].([]interface{})
+	filter, _ := m.lastSearchReq["filter"].(map[string]interface{})
+	m.mu.Unlock()
+	if upsertAfter2 <= upsertAfter1 {
+		t.Fatalf("enabling tenant config must force re-upsert: upsert %d -> %d", upsertAfter1, upsertAfter2)
+	}
+	for _, it := range items {
+		payload := it.(map[string]interface{})["payload"].(map[string]interface{})
+		if payload["owner_id"] != "alice" {
+			t.Fatalf("re-upserted payload missing tenant owner_id=alice: %#v", payload)
+		}
+	}
+	if filter["owner_id"] != "alice" {
+		t.Fatalf("search after enabling tenant must carry filter, got %#v", filter)
+	}
+
+	// 相同租户配置再次查询：manifest 已记录 tenant，复用不再 upsert。
+	if _, err := eng.SemanticSearch("alpha", 3); err != nil {
+		t.Fatalf("repeat tenant SemanticSearch failed: %v", err)
+	}
+	m.mu.Lock()
+	upsertAfter3 := m.upsertCalls
+	m.mu.Unlock()
+	if upsertAfter3 != upsertAfter2 {
+		t.Fatalf("unchanged tenant manifest should reuse vectors: upsert %d -> %d", upsertAfter2, upsertAfter3)
 	}
 }
