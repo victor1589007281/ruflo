@@ -6877,6 +6877,9 @@ func runNestedAgent(ctx context.Context, deps *engineDeps, runAgent agent.RunAge
 	if opts.MaxToolResultChars > 0 {
 		nestedCfg.MaxToolResultChars = opts.MaxToolResultChars
 	}
+	if opts.ReadCache != nil {
+		nestedCfg.ReadCache = opts.ReadCache
+	}
 	if opts.MetricsWorkflow != "" {
 		nestedCfg.MetricsWorkflow = opts.MetricsWorkflow
 	}
