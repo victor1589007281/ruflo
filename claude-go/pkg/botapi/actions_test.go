@@ -2,6 +2,7 @@ package botapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -138,6 +139,66 @@ func TestApproveBatchFiltersIrreversibleAndActionIDIdempotency(t *testing.T) {
 	_, nudgeCalls, _, _ := tEnv.rt.counts()
 	if nudgeCalls != 1 {
 		t.Fatalf("idempotent nudge should call runtime once, got %d", nudgeCalls)
+	}
+}
+
+func TestFailedActionIsRetriedNotReplayedFromCache(t *testing.T) {
+	tEnv := newTestEnv(t, nil)
+	srv := tEnv.srv
+	ctx := context.Background()
+	uid := "u_retry"
+
+	// A transient runtime failure with a stable actionId must not poison retries.
+	tEnv.rt.nudgeErr = errors.New("rc: workers_active")
+	first := decodeResp[botcontract.ActionResponse](t, doSigned(t, srv, "POST", "/api/bot/actions", uid, botcontract.ActionRequest{
+		ActionID: "nudge-retry-1", Kind: "nudge", SubjectKey: "sub_1",
+	}))
+	if first.OK || first.Message != "rc: workers_active" {
+		t.Fatalf("first call should surface transient failure: %+v", first)
+	}
+
+	// Retrying with the same actionId after the cause is gone must dispatch again.
+	tEnv.rt.nudgeErr = nil
+	second := decodeResp[botcontract.ActionResponse](t, doSigned(t, srv, "POST", "/api/bot/actions", uid, botcontract.ActionRequest{
+		ActionID: "nudge-retry-1", Kind: "nudge", SubjectKey: "sub_1",
+	}))
+	if !second.OK {
+		t.Fatalf("retry should succeed: %+v", second)
+	}
+	_, nudgeCalls, _, _ := tEnv.rt.counts()
+	if nudgeCalls != 2 {
+		t.Fatalf("failed action must not be replayed from cache, nudge calls = %d", nudgeCalls)
+	}
+
+	// After success, idempotent replay returns the cached successful response.
+	third := decodeResp[botcontract.ActionResponse](t, doSigned(t, srv, "POST", "/api/bot/actions", uid, botcontract.ActionRequest{
+		ActionID: "nudge-retry-1", Kind: "nudge", SubjectKey: "sub_1",
+	}))
+	if !third.OK {
+		t.Fatalf("cached success replay failed: %+v", third)
+	}
+	_, nudgeCalls, _, _ = tEnv.rt.counts()
+	if nudgeCalls != 2 {
+		t.Fatalf("successful action should be cached, nudge calls = %d", nudgeCalls)
+	}
+
+	// Legacy poisoned receipt already stored in bot.db is ignored and replaced.
+	if err := tEnv.st.SaveActionResult(ctx, uid, "nudge-legacy-fail", "nudge", &botcontract.ActionResponse{OK: false, Message: "legacy cached failure"}); err != nil {
+		t.Fatal(err)
+	}
+	recovered := decodeResp[botcontract.ActionResponse](t, doSigned(t, srv, "POST", "/api/bot/actions", uid, botcontract.ActionRequest{
+		ActionID: "nudge-legacy-fail", Kind: "nudge", SubjectKey: "sub_1",
+	}))
+	if !recovered.OK {
+		t.Fatalf("legacy failed receipt should not block retry: %+v", recovered)
+	}
+	stored, err := tEnv.st.FindActionResult(ctx, uid, "nudge-legacy-fail")
+	if err != nil || !stored.OK {
+		t.Fatalf("legacy failed receipt should be replaced by success: %+v err=%v", stored, err)
+	}
+	_, nudgeCalls, _, _ = tEnv.rt.counts()
+	if nudgeCalls != 3 {
+		t.Fatalf("legacy failed receipt should trigger a real dispatch, nudge calls = %d", nudgeCalls)
 	}
 }
 

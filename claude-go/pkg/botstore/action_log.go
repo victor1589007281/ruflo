@@ -2,7 +2,9 @@ package botstore
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/botcontract"
@@ -24,8 +26,10 @@ func (s *Store) FindActionResult(ctx context.Context, userID, actionID string) (
 	return &out, nil
 }
 
-// SaveActionResult stores an action receipt idempotently (INSERT OR IGNORE on
-// UNIQUE(user_id, action_id)): an existing receipt is never overwritten.
+// SaveActionResult stores an action receipt idempotently on
+// UNIQUE(user_id, action_id): an existing successful receipt is never
+// overwritten, but a failed receipt may be replaced by a later successful
+// result so retries with the same actionID are not permanently poisoned.
 func (s *Store) SaveActionResult(ctx context.Context, userID, actionID, kind string, res *botcontract.ActionResponse) error {
 	if res == nil {
 		return botcontract.ErrInvalidInput
@@ -35,8 +39,24 @@ func (s *Store) SaveActionResult(ctx context.Context, userID, actionID, kind str
 		return err
 	}
 	return s.MutateTx(ctx, userID, func(t *Tx) error {
-		_, err := t.conn.ExecContext(ctx,
-			`INSERT OR IGNORE INTO receipts (id, user_id, action_id, kind, response_json, created_at) VALUES (?,?,?,?,?,?)`,
+		var oldRaw string
+		err := t.conn.QueryRowContext(ctx,
+			`SELECT response_json FROM receipts WHERE user_id = ? AND action_id = ?`, userID, actionID).Scan(&oldRaw)
+		switch {
+		case err == nil:
+			var old botcontract.ActionResponse
+			if json.Unmarshal([]byte(oldRaw), &old) == nil && old.OK {
+				return nil
+			}
+			if _, err := t.conn.ExecContext(ctx,
+				`DELETE FROM receipts WHERE user_id = ? AND action_id = ?`, userID, actionID); err != nil {
+				return err
+			}
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		_, err = t.conn.ExecContext(ctx,
+			`INSERT INTO receipts (id, user_id, action_id, kind, response_json, created_at) VALUES (?,?,?,?,?,?)`,
 			newID("rc"), userID, actionID, kind, string(raw), nowISO())
 		return err
 	})

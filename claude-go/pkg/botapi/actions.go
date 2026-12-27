@@ -22,9 +22,11 @@ func (s *Server) executeAction(ctx context.Context, userID string, req botcontra
 }
 
 func (s *Server) executeActionWithOpts(ctx context.Context, userID string, req botcontract.ActionRequest, fromChat bool) botcontract.ActionResponse {
-	// 1. 幂等：同一 user 的 actionId 命中缓存直接返回。
+	// 1. 幂等：同一 user 的 actionId 命中成功缓存直接返回。
+	// 失败响应不缓存：dispatch 等动作可能因 workers_active 这类瞬时错误失败，
+	// 调用方用同一 actionId 重试时应该重新执行，而不是永远回放旧错误。
 	if req.ActionID != "" {
-		if cached, err := s.store.FindActionResult(ctx, userID, req.ActionID); err == nil && cached != nil {
+		if cached, err := s.store.FindActionResult(ctx, userID, req.ActionID); err == nil && cached != nil && cached.OK {
 			return *cached
 		}
 	}
@@ -35,8 +37,8 @@ func (s *Server) executeActionWithOpts(ctx context.Context, userID string, req b
 		res.Seq, _ = s.store.LatestSeq(ctx, userID)
 	}
 
-	// 保存幂等结果（INSERT OR IGNORE 防并发重复写）。
-	if req.ActionID != "" {
+	// 只保存成功结果；旧版留下的失败回执会在成功后被覆盖（见 SaveActionResult）。
+	if req.ActionID != "" && res.OK {
 		if err := s.store.SaveActionResult(ctx, userID, req.ActionID, req.Kind, &res); err != nil {
 			log.Printf("[botapi] SaveActionResult failed: %v", err)
 		}

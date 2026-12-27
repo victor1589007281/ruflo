@@ -568,6 +568,29 @@ func TestConfirmTokensAndReceipts(t *testing.T) {
 	if _, err := s.FindActionResult(ctx, "u2", "act-1"); !errors.Is(err, botcontract.ErrNotFound) {
 		t.Fatalf("receipt should be scoped to user: %v", err)
 	}
+	// Failed receipts are not terminal: a later success replaces the failure,
+	// after which the successful receipt is once again immutable.
+	if err := s.SaveActionResult(ctx, "u1", "act-fail", "dispatch", &botcontract.ActionResponse{OK: false, Message: "workers_active"}); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := s.FindActionResult(ctx, "u1", "act-fail")
+	if err != nil || failed.OK || failed.Message != "workers_active" {
+		t.Fatalf("failed receipt round-trip wrong: %+v err=%v", failed, err)
+	}
+	if err := s.SaveActionResult(ctx, "u1", "act-fail", "dispatch", &botcontract.ActionResponse{OK: true, Summary: "recovered", Seq: 21}); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := s.FindActionResult(ctx, "u1", "act-fail")
+	if err != nil || !recovered.OK || recovered.Summary != "recovered" || recovered.Seq != 21 {
+		t.Fatalf("successful retry should replace failed receipt: %+v err=%v", recovered, err)
+	}
+	if err := s.SaveActionResult(ctx, "u1", "act-fail", "dispatch", &botcontract.ActionResponse{OK: false, Summary: "late failure"}); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := s.FindActionResult(ctx, "u1", "act-fail")
+	if err != nil || !kept.OK || kept.Summary != "recovered" {
+		t.Fatalf("successful receipt should stay immutable: %+v err=%v", kept, err)
+	}
 
 	// Confirm tokens: sha256 stored, not plaintext.
 	if err := s.CreateConfirmToken(ctx, "u1", "plain-secret-123", "hashA", "删除 5 项", time.Now().Add(time.Minute)); err != nil {
