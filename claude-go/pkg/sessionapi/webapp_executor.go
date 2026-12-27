@@ -378,11 +378,17 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 	if pm := strings.TrimSpace(spec.PermissionMode); pm != "" {
 		body["permMode"] = pm
 	}
-	// 轨道与执行器一致性：一旦声明了 executor（native/claude-cli），必须钉在 RC 轨道，
-	// 避免 webapp 默认 bunny 轨道绕过 /rc/config 与 native runner。
+	// 执行器与轨道一致性：native 与 bunny 轨道兼容，尊重显式 executionTrack；
+	// claude-cli 等非 native 执行器仍必须钉在 RC 轨道，避免绕过 /rc/config。
 	if execType != "" {
 		body["executor"] = execType
-		body["executionTrack"] = "rc"
+		et := strings.TrimSpace(spec.ExecutionTrack)
+		if execType != "native" {
+			et = "rc"
+		}
+		if et != "" {
+			body["executionTrack"] = et
+		}
 	} else if et := strings.TrimSpace(spec.ExecutionTrack); et != "" {
 		body["executionTrack"] = et
 	}
@@ -392,6 +398,9 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 	}
 	if spec.MaxTurns > 0 {
 		body["maxTurns"] = spec.MaxTurns
+	}
+	if spec.MaxTurnsUnlimited {
+		body["maxTurnsUnlimited"] = true
 	}
 	if spec.MaxTokens > 0 {
 		body["maxTokens"] = spec.MaxTokens
@@ -407,6 +416,15 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 	}
 	if an := strings.TrimSpace(spec.AgentName); an != "" {
 		body["agentName"] = an
+	}
+	if sp := strings.TrimSpace(spec.SessionPolicy); sp != "" {
+		body["sessionPolicy"] = sp
+	}
+	if spec.AutoPlan != nil {
+		body["autoPlan"] = *spec.AutoPlan
+	}
+	if tp := strings.TrimSpace(spec.ToolProfile); tp != "" {
+		body["toolProfile"] = tp
 	}
 	if spec.AllowedTools != nil {
 		body["allowedTools"] = append([]string{}, (*spec.AllowedTools)...)

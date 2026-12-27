@@ -227,6 +227,93 @@ func (t *StateStoreTranscript) Delete() error {
 	return nil
 }
 
+// TranscriptMessageKey 返回一条消息跨 transcript 合并时的去重键。
+//
+// 优先 UUID（引擎为每条消息生成，跨 worker 共享父历史时同一 UUID 会出现多次）；
+// UUID 缺失但 CreatedAt 非零时用类型/内容/时间兜底；两者都缺返回空串，
+// 表示不参与去重 —— 宁可在历史里保留重复，也不误删合法的重复消息。
+func TranscriptMessageKey(m types.Message) string {
+	if m.UUID != "" {
+		return "u:" + m.UUID
+	}
+	if m.CreatedAt.IsZero() {
+		return ""
+	}
+	raw, err := json.Marshal(struct {
+		Type       types.MessageType    `json:"type"`
+		Content    []types.ContentBlock `json:"content,omitempty"`
+		StopReason string               `json:"stopReason,omitempty"`
+		CreatedAt  time.Time            `json:"createdAt"`
+	}{m.Type, m.Content, m.StopReason, m.CreatedAt})
+	if err != nil {
+		return ""
+	}
+	return "m:" + string(raw)
+}
+
+// MergeTranscriptMessages 按输入顺序合并多份历史，并按去重键保留首次出现的消息。
+//
+// 典型用法：bunny → RC 交接时，父会话 transcript 与各 worker transcript 都包含
+// 同一段父会话种子历史，合并后必须只保留一份，且不得改动调用方传入的切片。
+func MergeTranscriptMessages(base []types.Message, extras ...[]types.Message) []types.Message {
+	total := len(base)
+	for _, x := range extras {
+		total += len(x)
+	}
+	if total == 0 {
+		return nil
+	}
+	out := make([]types.Message, 0, total)
+	seen := make(map[string]struct{}, total)
+	appendList := func(list []types.Message) {
+		for _, m := range list {
+			if key := TranscriptMessageKey(m); key != "" {
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+			}
+			out = append(out, m)
+		}
+	}
+	appendList(base)
+	for _, x := range extras {
+		appendList(x)
+	}
+	return out
+}
+
+// CloneTranscriptMessages 深拷贝消息列表（含 ContentBlock / Source / Input）。
+//
+// 把父会话历史种进 worker 引擎时必须拷贝，避免父、子引擎共享底层内容块切片，
+// 后续压缩或工具结果回填互相污染。
+func CloneTranscriptMessages(msgs []types.Message) []types.Message {
+	if len(msgs) == 0 {
+		return nil
+	}
+	out := make([]types.Message, len(msgs))
+	for i := range msgs {
+		m := msgs[i]
+		if len(m.Content) > 0 {
+			blocks := make([]types.ContentBlock, len(m.Content))
+			for j := range m.Content {
+				b := m.Content[j]
+				if b.Source != nil {
+					src := *b.Source
+					b.Source = &src
+				}
+				if len(b.Input) > 0 {
+					b.Input = append([]byte(nil), b.Input...)
+				}
+				blocks[j] = b
+			}
+			m.Content = blocks
+		}
+		out[i] = m
+	}
+	return out
+}
+
 // mediaRefKey 侧表 key: "<消息下标>/<内容块下标>"。
 func mediaRefKey(msgIdx, blockIdx int) string {
 	return strconv.Itoa(msgIdx) + "/" + strconv.Itoa(blockIdx)

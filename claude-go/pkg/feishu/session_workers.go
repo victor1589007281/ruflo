@@ -14,11 +14,16 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/anthropic/claude-go/pkg/admission"
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/engine"
+	"github.com/anthropic/claude-go/pkg/engine/internal_hook"
+	sessionstore "github.com/anthropic/claude-go/pkg/session"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
 	"github.com/anthropic/claude-go/pkg/sessionworker"
 	"github.com/anthropic/claude-go/pkg/tool"
@@ -49,19 +54,170 @@ func (rt *sessionWorkerRuntime) RunStreamInput(ctx context.Context, text string,
 }
 
 func (rt *sessionWorkerRuntime) run(ctx context.Context, text string, attachments []sessionapi.Attachment, emit func(sessionapi.Event)) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	text, blocks := workerAttachmentBlocks(text, attachments)
 	sess := rt.sm.GetOrCreate(rt.chatID)
-	ctx = rt.withTurnOverrides(ctx)
-	return rt.sm.runSessionMessageStreamWithBlocks(ctx, sess, text, blocks, emit)
+	if sess == nil || sess.Engine == nil {
+		return "", fmt.Errorf("feishu: worker session %s unavailable", rt.chatID)
+	}
+	// RC → bunny 无缝续接：worker 首次开聊且自己尚无历史时，种入父会话历史。
+	rt.seedParentHistory(sess)
+
+	sp, has := rt.sm.specFor(rt.chatID)
+	turnBudget, err := resolveWorkerTurnBudget(sp, has)
+	if err != nil {
+		return "", err
+	}
+	runCtx := rt.withTurnOverrides(ctx, sp, has, turnBudget)
+	if has && sp.AutoPlan != nil && !*sp.AutoPlan {
+		runCtx = engine.WithAutoPlanDisabled(runCtx)
+	}
+
+	// 预算墙钟（与 RC native 同语义）：仅在 BUDGET_CONTRACT_V1 开启且契约
+	// 显式给出 wallTimeoutSec 时施加，termination cause 映射 turn_timeout。
+	if dur, tc := workerBudgetWallTimeout(turnBudget); dur > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeoutCause(runCtx, dur, tc)
+		defer cancel()
+	}
+
+	// run 级累计 token 预算：与 RC native 一致，按回合挂独立 RunBudgetGate，
+	// 回合结束还原，避免 worker 引擎跨回合残留预算状态。
+	runMaxTokens := 0
+	if has {
+		runMaxTokens = sp.MaxTokens
+	}
+	if budget.Enabled() && turnBudget != nil {
+		switch turnBudget.MaxTokens.Mode {
+		case budget.ModeBounded:
+			if turnBudget.MaxTokens.Value != nil {
+				runMaxTokens = *turnBudget.MaxTokens.Value
+			}
+		case budget.ModeUnlimited:
+			runMaxTokens = 0
+		}
+	}
+	restoreBudget := func() {}
+	if runMaxTokens > 0 {
+		old := sess.Engine.RunBudget
+		sess.Engine.RunBudget = internal_hook.NewRunBudgetGate(runMaxTokens)
+		restoreBudget = func() { sess.Engine.RunBudget = old }
+	}
+	defer restoreBudget()
+
+	emitAdapter := func(ev types.StreamEvent) {
+		if emit == nil {
+			return
+		}
+		if mapped := streamEventToAPI(ev); mapped.Kind != "" {
+			emit(mapped)
+		}
+	}
+	reply, _, err := rt.sm.ReserveAndRunStream(runCtx, rt.chatID, blocks, text, emitAdapter)
+	return reply, err
 }
 
-// withTurnOverrides 每轮按 worker 当前 spec 注入交互桥与权限档覆盖:
+// seedParentHistory 把父会话 transcript 历史拷贝进空历史的 worker 引擎。
+// 只在 worker 引擎尚无消息时执行；父会话快照在每轮结束时落盘，交接前已是最新。
+func (rt *sessionWorkerRuntime) seedParentHistory(sess *Session) {
+	if sess == nil || sess.Engine == nil || len(sess.Engine.Messages) > 0 || rt.sm.stateStore == nil {
+		return
+	}
+	parentID, _, ok := SessionAndWorker(rt.chatID)
+	if !ok || parentID == "" {
+		return
+	}
+	tr := sessionstore.NewStateStoreTranscript(rt.sm.stateStore, parentID)
+	msgs, err := tr.Load()
+	if err != nil {
+		log.Printf("[Workers] 读取父会话历史失败 session=%s: %v", parentID, err)
+		return
+	}
+	if len(msgs) > 0 {
+		sess.Engine.Messages = sessionstore.CloneTranscriptMessages(msgs)
+		log.Printf("[Workers] worker %s 继承父会话历史 %d 条", rt.chatID, len(msgs))
+	}
+}
+
+// resolveWorkerTurnBudget 按与 RC resolveTurnBudget 相同的字段级优先级合并
+// worker 本回合预算：spec.Budget > legacy spec.MaxTurns/MaxTokens > 平台默认。
+func resolveWorkerTurnBudget(sp sessionapi.Spec, has bool) (*budget.Contract, error) {
+	if !budget.Enabled() {
+		return nil, nil
+	}
+	sessLegacy := budget.New(budget.SourceSessionConfig)
+	if has {
+		if sp.MaxTurnsUnlimited {
+			sessLegacy.MaxTurns = budget.Unlimited()
+		} else if sp.MaxTurns > 0 {
+			sessLegacy.MaxTurns = budget.Bounded(sp.MaxTurns)
+		}
+		if sp.MaxTokens > 0 {
+			sessLegacy.MaxTokens = budget.Bounded(sp.MaxTokens)
+		}
+	}
+	plat := budget.New(budget.SourcePlatformDefault)
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("BUDGET_MAX_TURNS_UNLIMITED_DEFAULT"))); v == "true" || v == "1" {
+		plat.MaxTurns = budget.Unlimited()
+	}
+	var spBudget *budget.Contract
+	if has {
+		spBudget = sp.Budget
+	}
+	merged, err := budget.MergePriority(nil, spBudget, sessLegacy, plat)
+	if err != nil {
+		return nil, fmt.Errorf("feishu: invalid worker budget: %w", err)
+	}
+	return merged.FreezeEffective(), nil
+}
+
+func applyWorkerBudgetRunOverrides(ov *engine.RunOverrides, b *budget.Contract) {
+	if ov == nil || b == nil || !budget.Enabled() {
+		return
+	}
+	switch b.MaxTurns.Mode {
+	case budget.ModeBounded:
+		if b.MaxTurns.Value != nil {
+			v := *b.MaxTurns.Value
+			ov.MaxTurnsOverride = &v
+			ov.MaxTurns = v
+		}
+	case budget.ModeUnlimited:
+		z := 0
+		ov.MaxTurnsOverride = &z
+		ov.MaxTurns = 0
+	}
+}
+
+func workerBudgetWallTimeout(b *budget.Contract) (time.Duration, *budget.TimeoutCause) {
+	if b == nil || !budget.Enabled() {
+		return 0, nil
+	}
+	sec := int64(0)
+	if b.WallTimeoutSec.Mode == budget.ModeBounded && b.WallTimeoutSec.Value != nil {
+		sec = int64(*b.WallTimeoutSec.Value)
+	} else if b.Effective != nil && b.Effective.WallTimeoutSec != nil {
+		sec = *b.Effective.WallTimeoutSec
+	}
+	if sec <= 0 {
+		return 0, nil
+	}
+	return time.Duration(sec) * time.Second, &budget.TimeoutCause{
+		Kind:     budget.TimeoutKindTurn,
+		LimitSec: float64(sec),
+		Source:   b.Source,
+	}
+}
+
+// withTurnOverrides 每轮按 worker 当前 spec 注入交互桥、权限档与回合预算覆盖:
 //   - Interactor/Confirmation 只能经 ctx 覆盖注入, 不能写共享 engine.Config
 //     (worker 会话复用引擎, 每轮按 turn 隔离);
 //   - PermissionMode 读最新 spec, 父会话 Ensure 改档后即使旧引擎未重建也立即生效;
-//   - AllowSubagentInteractor 跟随 SubagentApproval (默认 true)。
-func (rt *sessionWorkerRuntime) withTurnOverrides(ctx context.Context) context.Context {
-	sp, has := rt.sm.specFor(rt.chatID)
+//   - AllowSubagentInteractor 跟随 SubagentApproval (默认 true);
+//   - MaxTurns 走与 RC 一致的 BudgetContract 合并 / legacy 兜底。
+func (rt *sessionWorkerRuntime) withTurnOverrides(ctx context.Context, sp sessionapi.Spec, has bool, turnBudget *budget.Contract) context.Context {
 	ov := engine.RunOverrides{Interactor: rt.interactor, Confirmation: rt.confirmation}
 	if rt.interactor != nil {
 		ov.AllowSubagentInteractor = workerSubagentApprovalOn(sp, has)
@@ -70,6 +226,17 @@ func (rt *sessionWorkerRuntime) withTurnOverrides(ctx context.Context) context.C
 		pm := types.PermissionMode(sp.PermissionMode)
 		if types.ValidPermissionMode(pm) {
 			ov.PermModeOverride = &pm
+		}
+	}
+	if has {
+		if budget.Enabled() && turnBudget != nil {
+			applyWorkerBudgetRunOverrides(&ov, turnBudget)
+		} else if sp.MaxTurnsUnlimited {
+			z := 0
+			ov.MaxTurnsOverride = &z
+			ov.MaxTurns = 0
+		} else if sp.MaxTurns > 0 {
+			ov.MaxTurns = sp.MaxTurns
 		}
 	}
 	return engine.WithRunOverrides(ctx, ov)
@@ -210,12 +377,8 @@ func (f *sessionWorkerRuntimeFactory) NewRuntime(ctx context.Context, meta sessi
 	// 白名单 / 人格), 否则未显式带 worktree/modelAlias 的 worker 会退回全局默认 cwd、
 	// 全局 default 权限档与按消息猜的 chat 工具档 (Bash 直接卡权限确认)。
 	if parent, ok := f.sm.specFor(meta.SessionID); ok {
-		sp = parent
+		sp = sessionapi.CloneSpec(parent)
 		sp.ID = chatID
-		if parent.AllowedTools != nil {
-			cp := append([]string(nil), (*parent.AllowedTools)...)
-			sp.AllowedTools = &cp
-		}
 	}
 	if meta.WorktreePath != "" {
 		sp.Cwd = meta.WorktreePath
@@ -654,6 +817,88 @@ func (sm *SessionManager) ApplySlots(body map[string]any) (any, error) {
 		return nil, err
 	}
 	return snap, nil
+}
+
+// HandoffWorkersToRC 把 bunny 会话交接给 RC 轨道（POST /api/sessions/{id}/workers/handoff）。
+//
+// 仅允许在完全空闲时执行：停掉 worker 前先把父 transcript 与各 worker transcript
+// 合并去重写入父会话，再清理 worker transcript / workerSpecs / 内存会话，并卸载父
+// 内存会话，使 RC 下一次从 transcript 重建时无缝接上全部历史。
+func (sm *SessionManager) HandoffWorkersToRC(sessionID string) (*sessionapi.WorkerHandoffResult, error) {
+	if sm == nil || strings.TrimSpace(sessionID) == "" {
+		return nil, fmt.Errorf("会话 id 不能为空")
+	}
+	if sm.isProcessing(sessionID) {
+		return nil, fmt.Errorf("会话 %s 仍有执行中的回合，不能交接", sessionID)
+	}
+	router, err := sm.workerRouterOrErr()
+	if err != nil {
+		return nil, err
+	}
+	res := &sessionapi.WorkerHandoffResult{}
+	historyMerged := false
+	workerIDs, err := router.HandoffSession(sessionID, func(ids []string) error {
+		res.WorkerIDs = append([]string(nil), ids...)
+		if sm.stateStore == nil || len(ids) == 0 {
+			return nil
+		}
+		parentTr := sessionstore.NewStateStoreTranscript(sm.stateStore, sessionID)
+		parentMsgs, err := parentTr.Load()
+		if err != nil {
+			return err
+		}
+		merged := append([]types.Message(nil), parentMsgs...)
+		hadWorkerHistory := false
+		for _, wid := range ids {
+			chatID := WorkerChatID(sessionID, wid)
+			tr := sessionstore.NewStateStoreTranscript(sm.stateStore, chatID)
+			msgs, err := tr.Load()
+			if err != nil {
+				return fmt.Errorf("读取 worker %s 历史失败: %w", wid, err)
+			}
+			if len(msgs) > 0 {
+				hadWorkerHistory = true
+			}
+			merged = sessionstore.MergeTranscriptMessages(merged, msgs)
+		}
+		res.Messages = len(merged)
+		if !hadWorkerHistory {
+			return nil
+		}
+		if err := parentTr.Snapshot(merged); err != nil {
+			return err
+		}
+		historyMerged = true
+		res.HistoryMerged = true
+		for _, wid := range ids {
+			chatID := WorkerChatID(sessionID, wid)
+			tr := sessionstore.NewStateStoreTranscript(sm.stateStore, chatID)
+			if err := tr.Delete(); err != nil {
+				return fmt.Errorf("清理 worker %s 历史失败: %w", wid, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	res.WorkerIDs = append([]string(nil), workerIDs...)
+	for _, wid := range workerIDs {
+		chatID := WorkerChatID(sessionID, wid)
+		sm.workerSpecs.Delete(chatID)
+		sm.mu.Lock()
+		delete(sm.sessions, chatID)
+		sm.mu.Unlock()
+		sm.dropAdvisorTool(chatID)
+	}
+	if historyMerged {
+		// 卸载父会话内存实例，确保 RC 下一轮按合并后的 transcript 重建引擎。
+		sm.mu.Lock()
+		delete(sm.sessions, sessionID)
+		sm.mu.Unlock()
+		sm.dropAdvisorTool(sessionID)
+	}
+	return res, nil
 }
 
 // WorktreesSnapshot GET /api/worktrees: 登记在册的全部 worktree。

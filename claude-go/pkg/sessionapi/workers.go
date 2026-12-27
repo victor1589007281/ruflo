@@ -61,6 +61,14 @@ type WorkerSubmission struct {
 	SessionSeq int    `json:"sessionSeq"`
 }
 
+// WorkerHandoffResult POST /api/sessions/{id}/workers/handoff 的回执。
+// 表示 bunny 侧已停掉全部 worker，并把 worker 历史合并进父会话 transcript。
+type WorkerHandoffResult struct {
+	WorkerIDs     []string `json:"workerIds,omitempty"`
+	Messages      int      `json:"messages"`
+	HistoryMerged bool     `json:"historyMerged"`
+}
+
 // WorkerEvent 会话级 SSE 的一条事件 (线协议; 与 sessionworker.SessionEvent 同形)。
 type WorkerEvent struct {
 	Seq         int                `json:"seq"`
@@ -192,6 +200,13 @@ type WorkersHost interface {
 	WorktreesSnapshot() any
 }
 
+// WorkerHandoffHost Host 的可选 bunny → RC 交接能力。未实现时交接端点 404。
+type WorkerHandoffHost interface {
+	// HandoffWorkersToRC 会话空闲时停掉全部 worker 并合并历史到父 transcript。
+	// 仍有活跃 turn / inbox / 未决交互时返回错误（HTTP 409）。
+	HandoffWorkersToRC(sessionID string) (*WorkerHandoffResult, error)
+}
+
 // WorkerRecoveryHost Host 的可选重启恢复能力。未实现时 /workers 不返回恢复现场。
 type WorkerRecoveryHost interface {
 	// WorkerRecovery 返回尚未被用户忽略的进程重启中断现场 (无则 nil)。
@@ -235,6 +250,30 @@ func (s *Server) workersHost() WorkersHost {
 func (s *Server) handleWorkers(w http.ResponseWriter, r *http.Request, wh WorkersHost, sessionID string, sub []string) {
 	if len(sub) == 0 {
 		writeErr(w, http.StatusNotFound, "workers 子路径不完整")
+		return
+	}
+
+	// /workers/handoff — bunny → RC 交接（仅空闲；合并历史后停 worker）。
+	if sub[0] == "handoff" {
+		if len(sub) != 1 {
+			writeErr(w, http.StatusNotFound, "未知 workers/handoff 子路径")
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
+			return
+		}
+		hh, ok := wh.(WorkerHandoffHost)
+		if !ok {
+			writeErr(w, http.StatusNotFound, "本 host 未启用 worker 交接")
+			return
+		}
+		out, err := hh.HandoffWorkersToRC(sessionID)
+		if err != nil {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
 

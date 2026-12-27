@@ -50,13 +50,13 @@ func TestWebappExecutorRolePassThroughAndReuse(t *testing.T) {
 	tools := []string{"WebSearch", "WebFetch"}
 	w := NewWebappExecutorWith(srv.URL, "tok-123", srv.Client())
 
-	// 1) claude_native -> executor:"native", executionTrack:"rc", remoteBackend:"claude-go", maxTurns/maxTokens
+	// 1) claude_native -> executor:"native", 保留显式 executionTrack:"bunny", remoteBackend:"claude-go", maxTurns/maxTokens
 	spec := Spec{
 		ID:             "11111111-2222-3333-4444-555555555555",
 		Name:           "AI 运行质量官",
 		Backend:        "webapp-claude-go-rc",
 		Template:       "desk.bot-rc",
-		ExecutionTrack: "bunny", // 故意给错默认轨道，executor 非空时必须被强制改回 rc
+		ExecutionTrack: "bunny", // native executor 允许显式 bunny 轨道
 		OwnerID:        "u1",
 		ModelAlias:     "kimi:k3.2-flash",
 		PermissionMode: "dontAsk",
@@ -76,7 +76,7 @@ func TestWebappExecutorRolePassThroughAndReuse(t *testing.T) {
 	mu.Unlock()
 	for k, want := range map[string]any{
 		"executor":       "native",
-		"executionTrack": "rc",
+		"executionTrack": "bunny",
 		"remoteBackend":  "claude-go",
 		"permMode":       "dontAsk",
 		"roleKey":        "bot_role_aiq",

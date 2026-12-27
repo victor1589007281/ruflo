@@ -192,6 +192,26 @@ func (w *Worker) Stop() {
 	w.setState(StateStopped)
 }
 
+// handoffActive 判断 worker 是否仍有在途工作（活跃 turn / 待消费 inbox /
+// 需要用户处理的交互）。已停止且队列清空的 worker 不算活跃。
+func (w *Worker) handoffActive() bool {
+	w.mu.Lock()
+	active := w.current != "" || len(w.inbox) > 0
+	state := w.state
+	w.mu.Unlock()
+	if active {
+		return true
+	}
+	switch state {
+	case StateRunning, StateQueued, StateWaitingResource, StateWaitingUser:
+		return true
+	}
+	if w.broker != nil && len(w.Pending()) > 0 {
+		return true
+	}
+	return false
+}
+
 // Stopped .
 func (w *Worker) Stopped() bool {
 	w.mu.Lock()

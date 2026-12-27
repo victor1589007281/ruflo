@@ -61,6 +61,11 @@ type sessionState struct {
 	threadMu  sync.Mutex
 	threads   map[string]string // threadId → 粘性 workerId
 
+	// lifecycleMu 串行化 Submit 与 HandoffSession/StopSession：交接时必须保证
+	// 空闲判定与停 worker 之间没有新消息插入，也不能让提交落到已删除的旧会话。
+	lifecycleMu sync.Mutex
+	closed      bool
+
 	ready chan struct{} // 恢复完成后关闭; 并发 ensureSession 等待快照就绪
 }
 
@@ -171,7 +176,18 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 		msg.At = time.Now()
 	}
 
-	s := r.ensureSession(sessionID)
+	// 与 HandoffSession/StopSession 互斥；若拿到的是刚被交接关闭的旧 state，
+	// 丢弃后重新 ensureSession，保证消息不会落进已删除的 session。
+	var s *sessionState
+	for {
+		s = r.ensureSession(sessionID)
+		s.lifecycleMu.Lock()
+		if !s.closed {
+			break
+		}
+		s.lifecycleMu.Unlock()
+	}
+	defer s.lifecycleMu.Unlock()
 	entry := &LedgerEntry{
 		MessageID: msg.ID, Text: msg.Text, From: msg.From,
 		ReplyTo: msg.ReplyTo, ThreadID: msg.ThreadID,
@@ -966,6 +982,13 @@ func (r *Router) StopSession(sessionID string) {
 		r.removePersisted(sessionID)
 		return
 	}
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closed {
+		r.removePersisted(sessionID)
+		return
+	}
+	s.closed = true
 	for _, id := range s.order {
 		if w, ok := s.workers[id]; ok {
 			w.Stop()
@@ -976,6 +999,76 @@ func (r *Router) StopSession(sessionID string) {
 	delete(r.sessions, sessionID)
 	r.mu.Unlock()
 	r.removePersisted(sessionID)
+}
+
+// ErrSessionBusy 表示会话仍有活跃 turn / 排队消息 / 未决交互，不能交接。
+var ErrSessionBusy = errors.New("sessionworker: session has active work")
+
+// HandoffSession 把会话从 bunny 轨道交接给 RC：仅允许在完全空闲时执行。
+//
+// 空闲判定覆盖 worker 当前 turn、inbox、running/waiting/queued 状态、未决交互
+// 以及账本中的在途消息；任何一项存在都拒绝 (fail-closed)，不中断/不丢消息。
+// prepare 在生命周期锁内、停止 worker 之前执行（用于合并 transcript 落盘）；
+// prepare 返回错误时 Abort，不改变 router 状态。成功时停掉全部 worker、取消
+// 会话 ctx、删除内存与磁盘快照，返回创建序 workerID 列表。
+func (r *Router) HandoffSession(sessionID string, prepare func(workerIDs []string) error) ([]string, error) {
+	if r == nil {
+		return nil, nil
+	}
+	s, ok := r.getSession(sessionID)
+	if !ok {
+		return nil, nil
+	}
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closed {
+		return nil, nil
+	}
+
+	if reason := s.handoffBusyReason(); reason != "" {
+		return nil, fmt.Errorf("%w: %s", ErrSessionBusy, reason)
+	}
+	ids := append([]string(nil), s.order...)
+	if prepare != nil {
+		if err := prepare(ids); err != nil {
+			return nil, err
+		}
+	}
+	for _, id := range ids {
+		if w, ok := s.workers[id]; ok && w != nil {
+			w.Stop()
+		}
+		if r.admit != nil {
+			r.admit.Cancel(sessionID, id)
+		}
+	}
+	s.closed = true
+	s.cancel()
+	r.mu.Lock()
+	delete(r.sessions, sessionID)
+	r.mu.Unlock()
+	r.removePersisted(sessionID)
+	return ids, nil
+}
+
+// handoffBusyReason 在调用方持有 s.lifecycleMu 时检查在途工作。
+func (s *sessionState) handoffBusyReason() string {
+	for _, id := range s.order {
+		w, ok := s.workers[id]
+		if !ok || w == nil {
+			continue
+		}
+		if w.handoffActive() {
+			return fmt.Sprintf("worker %s 仍在执行或排队", id)
+		}
+	}
+	for _, e := range s.ledger.All() {
+		switch e.State {
+		case MsgPending, MsgSteered, MsgInbox, MsgDelivered, MsgRunning:
+			return fmt.Sprintf("消息 %s 仍处于在途状态 %s", e.MessageID, e.State)
+		}
+	}
+	return ""
 }
 
 // Stop 全停 (进程退出)。先落盘当前快照再停 goroutine: 下次启动靠快照

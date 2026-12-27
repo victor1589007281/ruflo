@@ -112,12 +112,15 @@ type Spec struct {
 	ExecutionTrack string `json:"executionTrack,omitempty"`
 
 	// 以下字段为角色执行配置扩展，仅透传给外部执行器（如 WebappExecutor），不参与 SpecHash：
-	Executor      string `json:"executor,omitempty"`      // native | claude-cli（webapp remote_config.executor）
-	MaxTurns      int    `json:"maxTurns,omitempty"`      // 单轮最大模型轮数，<=0 未单独指定（claude-go 侧默认兜底 40 轮）
-	MaxTokens     int    `json:"maxTokens,omitempty"`     // run 级累计 token 预算，<=0 不限
-	AgentName     string `json:"agentName,omitempty"`     // 指定 agent / 人设名
-	RoleKey       string `json:"roleKey,omitempty"`       // 固定角色 key（通常等于 subjectKey），供复用 session 查找
-	SessionPolicy string `json:"sessionPolicy,omitempty"` // reuse_role_session | fresh_session
+	Executor          string `json:"executor,omitempty"`          // native | claude-cli（webapp remote_config.executor）
+	MaxTurns          int    `json:"maxTurns,omitempty"`          // 单轮最大模型轮数，<=0 未单独指定（claude-go 侧默认兜底 40 轮）
+	MaxTurnsUnlimited bool   `json:"maxTurnsUnlimited,omitempty"` // 显式无限轮数（与 maxTurns=0 清除 override 配套，优先级等同 Budget.MaxTurns=unlimited）
+	MaxTokens         int    `json:"maxTokens,omitempty"`         // run 级累计 token 预算，<=0 不限
+	AgentName         string `json:"agentName,omitempty"`         // 指定 agent / 人设名
+	RoleKey           string `json:"roleKey,omitempty"`           // 固定角色 key（通常等于 subjectKey），供复用 session 查找
+	SessionPolicy     string `json:"sessionPolicy,omitempty"`     // reuse_role_session | fresh_session
+	// AutoPlan 是否启用自动规划（AutoPlanMode）。nil = 沿用全局配置；false = 本会话关闭。
+	AutoPlan *bool `json:"autoPlan,omitempty"`
 	// Budget 三态预算契约（§3.2.2/G6）：仅透传给外部执行器，不参与 SpecHash（§3.2.5）。
 	// 显式给出时同步 LegacyMaxTurns/LegacyMaxTokens 投影；nil 表示沿用旧平铺字段。
 	Budget *budget.Contract `json:"budget,omitempty"`

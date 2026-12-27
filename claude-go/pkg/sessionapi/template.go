@@ -86,12 +86,23 @@ func normalizeAllowedTools(in *[]string) *[]string {
 	return &out
 }
 
+// CloneSpec 深拷贝 Spec 中的指针/切片字段，避免父子会话、worker 继承与模板之间共享可变状态。
+func CloneSpec(s Spec) Spec { return cloneSpec(s) }
+
 // cloneSpec 深拷贝 AllowedTools 指针内容, 防止模板/返回值之间共享可变切片。
 func cloneSpec(s Spec) Spec {
 	if s.AllowedTools != nil {
 		cp := make([]string, len(*s.AllowedTools))
 		copy(cp, *s.AllowedTools)
 		s.AllowedTools = &cp
+	}
+	if s.SubagentApproval != nil {
+		v := *s.SubagentApproval
+		s.SubagentApproval = &v
+	}
+	if s.AutoPlan != nil {
+		v := *s.AutoPlan
+		s.AutoPlan = &v
 	}
 	s.Budget = cloneBudgetContract(s.Budget)
 	return s

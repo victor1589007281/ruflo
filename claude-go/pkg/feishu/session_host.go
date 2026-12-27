@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"reflect"
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
@@ -81,13 +82,24 @@ func parentSpecConfigChanged(a, b sessionapi.Spec) bool {
 	if a.SystemPrompt != b.SystemPrompt || a.Cwd != b.Cwd || a.ModelAlias != b.ModelAlias ||
 		a.ToolProfile != b.ToolProfile || a.MaxRunTokens != b.MaxRunTokens ||
 		a.PermissionMode != b.PermissionMode || a.ExecutionTrack != b.ExecutionTrack ||
-		a.Executor != b.Executor || a.MaxTurns != b.MaxTurns || a.MaxTokens != b.MaxTokens {
+		a.Executor != b.Executor || a.MaxTurns != b.MaxTurns || a.MaxTokens != b.MaxTokens ||
+		a.MaxTurnsUnlimited != b.MaxTurnsUnlimited ||
+		a.AgentName != b.AgentName || a.RoleKey != b.RoleKey || a.SessionPolicy != b.SessionPolicy {
 		return true
 	}
 	if (a.SubagentApproval == nil) != (b.SubagentApproval == nil) {
 		return true
 	}
 	if a.SubagentApproval != nil && b.SubagentApproval != nil && *a.SubagentApproval != *b.SubagentApproval {
+		return true
+	}
+	if (a.AutoPlan == nil) != (b.AutoPlan == nil) {
+		return true
+	}
+	if a.AutoPlan != nil && b.AutoPlan != nil && *a.AutoPlan != *b.AutoPlan {
+		return true
+	}
+	if !reflect.DeepEqual(a.Budget, b.Budget) {
 		return true
 	}
 	return !equalStringSlicePtr(a.AllowedTools, b.AllowedTools)
@@ -129,12 +141,8 @@ func (sm *SessionManager) syncWorkerSpecsForParent(sp sessionapi.Spec, prev sess
 		if !ok {
 			return true
 		}
-		nw := sp
+		nw := sessionapi.CloneSpec(sp)
 		nw.ID = chatID
-		if sp.AllowedTools != nil {
-			cp := append([]string(nil), (*sp.AllowedTools)...)
-			nw.AllowedTools = &cp
-		}
 		// worktree: 路由里记录的 worktree 路径优先; 拿不到但旧 cwd 与旧父 cwd 不同,
 		// 说明它本来就是独立工作目录, 保留旧值。
 		wtPath := ""
@@ -172,7 +180,8 @@ func (h *sessionHost) CreateIfAbsent(sp sessionapi.Spec, expectedHash string) er
 // CreateIfAbsentWithResult 实现 sessionapi.CreateIfAbsentResultHost:
 //   - 无 spec 且无内存会话 → 落盘创建并返回 created=true;
 //   - 已有 spec → 比对 SpecHash(existing) 与 expectedHash: 一致则复用并返回 false
-//     (不卸载正在服务的会话、不改写 spec); 不一致或 expectedHash 为空 → template_mismatch;
+//     (不卸载正在服务的会话; 仅当预算/角色/AutoPlan 等不参与 SpecHash 的运行期字段
+//     变化时原地更新 spec 并同步 worker); 不一致或 expectedHash 为空 → template_mismatch;
 //   - 无 spec 但内存里已有活会话 → fail-closed 返回 template_mismatch (不覆盖)。
 //
 // 检查、落盘和 created 结论在同一把 sm.specCASMu 下产生, 并发首建只有一个 true。
@@ -192,7 +201,16 @@ func (h *sessionHost) CreateIfAbsentWithResult(sp sessionapi.Spec, expectedHash 
 		if expectedHash == "" || got != expectedHash {
 			return false, fmt.Errorf("%w: 会话 %s 的 Spec hash 为 %s, 期望 %s", sessionapi.ErrTemplateMismatch, sp.ID, got, expectedHash)
 		}
-		// 一致 → 复用: 不卸载内存中的活会话 (同一配置继续服务)。
+		// 一致 → 复用: 不卸载内存中的活会话。但预算/角色/AutoPlan 等不参与 SpecHash
+		// 的运行期字段可以随同 hash 的 ensure 更新并同步给 worker。
+		if parentSpecConfigChanged(existing, sp) || existing.Name != sp.Name {
+			if err := sm.specs.put(sp); err != nil {
+				return false, fmt.Errorf("会话声明落盘失败: %w", err)
+			}
+			if parentSpecConfigChanged(existing, sp) {
+				sm.syncWorkerSpecsForParent(sp, existing, true)
+			}
+		}
 		return false, nil
 	}
 	if sess := sm.Get(sp.ID); sess != nil {
@@ -628,6 +646,12 @@ func (h *sessionHost) ResolveWorkerPermission(sessionID, id string, allow bool, 
 
 func (h *sessionHost) ResolveWorkerQuestion(sessionID, id string, answers json.RawMessage, cancelled bool, message string) error {
 	return h.sm.ResolveWorkerQuestion(sessionID, id, answers, cancelled, message)
+}
+
+var _ sessionapi.WorkerHandoffHost = (*sessionHost)(nil)
+
+func (h *sessionHost) HandoffWorkersToRC(sessionID string) (*sessionapi.WorkerHandoffResult, error) {
+	return h.sm.HandoffWorkersToRC(sessionID)
 }
 
 var _ sessionapi.WorkerRecoveryHost = (*sessionHost)(nil)
