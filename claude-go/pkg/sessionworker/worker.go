@@ -2,6 +2,8 @@ package sessionworker
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -24,21 +26,22 @@ type Worker struct {
 	ID        string
 	SessionID string
 
-	mu       sync.Mutex
-	cond     *sync.Cond
-	state    string
-	inbox    []*LedgerEntry
-	runtime  Runtime
-	stopped  bool
-	turns    int
-	createdAt time.Time
-	lastAct  time.Time
-	current  string      // 当前 turn 的 messageID
-	worktree *WorktreeView
-	touched  map[string]bool // 触及过的文件 (小写路径, 分类器用)
-	summary  string          // 首条消息截断 (分类器用)
-	rtFactory RuntimeFactory
+	mu         sync.Mutex
+	cond       *sync.Cond
+	state      string
+	inbox      []*LedgerEntry
+	runtime    Runtime
+	stopped    bool
+	turns      int
+	createdAt  time.Time
+	lastAct    time.Time
+	current    string // 当前 turn 的 messageID
+	worktree   *WorktreeView
+	touched    map[string]bool // 触及过的文件 (小写路径, 分类器用)
+	summary    string          // 首条消息截断 (分类器用)
+	rtFactory  RuntimeFactory
 	modelAlias string
+	broker     *interactionBroker
 
 	// 取消: cancel 取消当前 turn 的 ctx; 之后 loop 退出
 	turnCancel context.CancelFunc
@@ -65,7 +68,54 @@ func newWorker(id, sessionID string, factory RuntimeFactory, onEvent func(Sessio
 		onEvent:   onEvent,
 	}
 	w.cond = sync.NewCond(&w.mu)
+	w.broker = newInteractionBroker(id, w.emit, w.onPendingCount, w.currentMessageID)
 	return w
+}
+
+// currentMessageID 当前 turn 的消息 id (交互事件归属用)。
+func (w *Worker) currentMessageID() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.current
+}
+
+// onPendingCount 未决交互数变化时维护 waiting_user ↔ running。
+// 只在有 pending 时把 running 推成 waiting_user; 清零时仅当仍在等待才恢复。
+func (w *Worker) onPendingCount(n int) {
+	w.mu.Lock()
+	if !w.stopped {
+		if n > 0 && w.state == StateRunning {
+			w.state = StateWaitingUser
+			w.lastAct = time.Now()
+		} else if n == 0 && w.state == StateWaitingUser {
+			w.state = StateRunning
+			w.lastAct = time.Now()
+		}
+	}
+	w.mu.Unlock()
+	w.cond.Broadcast()
+}
+
+// ResolvePermission / ResolveQuestion / Pending 交互决议入口。
+func (w *Worker) ResolvePermission(id string, allow bool, message string, updatedInput json.RawMessage, always bool) error {
+	if w.broker == nil {
+		return fmt.Errorf("%w: 本 worker 未启用交互桥", sessionapi.ErrWorkerInteractionNotPending)
+	}
+	return w.broker.ResolvePermission(id, allow, message, updatedInput, always)
+}
+
+func (w *Worker) ResolveQuestion(id string, answers json.RawMessage, cancelled bool, message string) error {
+	if w.broker == nil {
+		return fmt.Errorf("%w: 本 worker 未启用交互桥", sessionapi.ErrWorkerInteractionNotPending)
+	}
+	return w.broker.ResolveQuestion(id, answers, cancelled, message)
+}
+
+func (w *Worker) Pending() []sessionapi.WorkerInteraction {
+	if w.broker == nil {
+		return nil
+	}
+	return w.broker.Pending()
 }
 
 // State 当前状态。
@@ -135,6 +185,9 @@ func (w *Worker) Stop() {
 	w.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if w.broker != nil {
+		w.broker.Close()
 	}
 	w.setState(StateStopped)
 }
@@ -314,8 +367,22 @@ func (w *Worker) runTurn(ctx context.Context, admit admitFunc, entry *LedgerEntr
 		w.emit(se)
 	}
 
-	reply, runErr := rt.RunStream(turnCtx, entry.Text, emit)
+	var (
+		reply  string
+		runErr error
+	)
+	if ri, ok := rt.(RuntimeInput); ok {
+		reply, runErr = ri.RunStreamInput(turnCtx, entry.Text, entry.Attachments, emit)
+	} else {
+		reply, runErr = rt.RunStream(turnCtx, entry.Text, emit)
+	}
 	_ = reply
+
+	// turn 收口: 正常工具路径不会遗留 pending; 防御性兜底释放所有还在等的人,
+	// 避免 turn 已结束但交互卡片还挂着。
+	if w.broker != nil {
+		w.broker.CancelAll("turn 已结束, 未决交互已取消", true)
+	}
 
 	// steer 回收: 没进模型眼睛的注入按原序塞回 inbox 头。
 	left := rt.ReclaimLeftovers()
@@ -355,6 +422,10 @@ func (w *Worker) ensureRuntime(ctx context.Context) (Runtime, error) {
 	}
 	factory := w.rtFactory
 	meta := WorkerMeta{WorkerID: w.ID, SessionID: w.SessionID, ModelAlias: w.modelAlias}
+	if w.broker != nil {
+		meta.Interactor = w.broker
+		meta.Confirmation = w.broker
+	}
 	wt := w.worktree
 	w.mu.Unlock()
 	if wt != nil {
@@ -429,22 +500,27 @@ func errString(e error) string {
 // info 监控面快照。
 func (w *Worker) info() WorkerInfo {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	in := WorkerInfo{
-		WorkerID:   w.ID,
-		SessionID:  w.SessionID,
-		State:      w.state,
-		CreatedAt:  w.createdAt,
-		LastActive: w.lastAct,
-		Turns:      w.turns,
-		InboxLen:   len(w.inbox),
-		CurrentMsg: w.current,
+		WorkerID:    w.ID,
+		SessionID:   w.SessionID,
+		State:       w.state,
+		CreatedAt:   w.createdAt,
+		LastActive:  w.lastAct,
+		Turns:       w.turns,
+		InboxLen:    len(w.inbox),
+		CurrentMsg:  w.current,
 		TouchedFile: len(w.touched),
-		ModelAlias: w.modelAlias,
+		ModelAlias:  w.modelAlias,
 	}
 	if w.worktree != nil {
 		cp := *w.worktree
 		in.Worktree = &cp
+	}
+	w.mu.Unlock()
+	// 先放 w.mu 再拿 broker.mu: broker 路径里有回调会拿 w.mu, 锁序必须单向。
+	if w.broker != nil {
+		in.Pending = w.broker.Pending()
+		in.PendingCount = len(in.Pending)
 	}
 	return in
 }

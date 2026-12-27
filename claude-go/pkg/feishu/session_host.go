@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -58,6 +59,7 @@ func (h *sessionHost) Ensure(sp sessionapi.Spec) error {
 	if sm.isProcessing(sp.ID) {
 		return fmt.Errorf("会话 %s 正在处理消息, 改身份会打断它: 请等这一轮结束后再改", sp.ID)
 	}
+	prev, hadPrev := sm.specs.get(sp.ID)
 	if err := sm.specs.put(sp); err != nil {
 		return fmt.Errorf("会话声明落盘失败: %w", err)
 	}
@@ -65,8 +67,99 @@ func (h *sessionHost) Ensure(sp sessionapi.Spec) error {
 	delete(sm.sessions, sp.ID)
 	sm.mu.Unlock()
 	sm.dropAdvisorTool(sp.ID)
+	// P2 配置同步: 父会话身份变更时同步给已存在的 worker (逐 worker 保留 worktree
+	// 路径与显式模型覆盖), 并卸载旧 worker 会话使下一轮按新配置重建。
+	if !hadPrev || parentSpecConfigChanged(prev, sp) {
+		sm.syncWorkerSpecsForParent(sp, prev, hadPrev)
+	}
 	log.Printf("[Session] 已登记会话身份: %s", specString(sp))
 	return nil
+}
+
+// parentSpecConfigChanged 比较影响 worker 执行引擎/交互桥的配置字段。
+func parentSpecConfigChanged(a, b sessionapi.Spec) bool {
+	if a.SystemPrompt != b.SystemPrompt || a.Cwd != b.Cwd || a.ModelAlias != b.ModelAlias ||
+		a.ToolProfile != b.ToolProfile || a.MaxRunTokens != b.MaxRunTokens ||
+		a.PermissionMode != b.PermissionMode || a.ExecutionTrack != b.ExecutionTrack ||
+		a.Executor != b.Executor || a.MaxTurns != b.MaxTurns || a.MaxTokens != b.MaxTokens {
+		return true
+	}
+	if (a.SubagentApproval == nil) != (b.SubagentApproval == nil) {
+		return true
+	}
+	if a.SubagentApproval != nil && b.SubagentApproval != nil && *a.SubagentApproval != *b.SubagentApproval {
+		return true
+	}
+	return !equalStringSlicePtr(a.AllowedTools, b.AllowedTools)
+}
+
+func equalStringSlicePtr(a, b *[]string) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	if a == nil {
+		return true
+	}
+	if len(*a) != len(*b) {
+		return false
+	}
+	for i := range *a {
+		if (*a)[i] != (*b)[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// syncWorkerSpecsForParent 把父会话新 spec 同步到现有 workerSpecs。
+// worker 的 worktree 路径与"父模型未变时的逐 worker 模型覆盖"予以保留;
+// 其余配置 (permission/toolProfile/allowedTools/systemPrompt/subagentApproval/
+// maxTokens...) 跟随父会话。旧 worker 会话从内存卸载, 下一轮惰性重建。
+func (sm *SessionManager) syncWorkerSpecsForParent(sp sessionapi.Spec, prev sessionapi.Spec, hadPrev bool) {
+	sm.workerSpecs.Range(func(key, val any) bool {
+		chatID, ok := key.(string)
+		if !ok {
+			return true
+		}
+		sessionID, workerID, ok := SessionAndWorker(chatID)
+		if !ok || sessionID != sp.ID {
+			return true
+		}
+		old, ok := val.(sessionapi.Spec)
+		if !ok {
+			return true
+		}
+		nw := sp
+		nw.ID = chatID
+		if sp.AllowedTools != nil {
+			cp := append([]string(nil), (*sp.AllowedTools)...)
+			nw.AllowedTools = &cp
+		}
+		// worktree: 路由里记录的 worktree 路径优先; 拿不到但旧 cwd 与旧父 cwd 不同,
+		// 说明它本来就是独立工作目录, 保留旧值。
+		wtPath := ""
+		if sm.workerRouter != nil {
+			if wi, err := sm.workerRouter.GetWorker(sessionID, workerID); err == nil && wi.Worktree != nil {
+				wtPath = wi.Worktree.Path
+			}
+		}
+		if wtPath != "" {
+			nw.Cwd = wtPath
+		} else if hadPrev && old.Cwd != prev.Cwd {
+			nw.Cwd = old.Cwd
+		} else {
+			nw.Cwd = sp.Cwd
+		}
+		// 模型: 父模型没变则保留 worker 自己的覆盖; 父模型变了则全体跟随。
+		if hadPrev && sp.ModelAlias == prev.ModelAlias {
+			nw.ModelAlias = old.ModelAlias
+		}
+		sm.workerSpecs.Store(chatID, nw)
+		sm.mu.Lock()
+		delete(sm.sessions, chatID)
+		sm.mu.Unlock()
+		return true
+	})
 }
 
 // CreateIfAbsent 实现 sessionapi.Host 的 CAS 创建。保留原签名供图执行器与旧调用方
@@ -526,3 +619,27 @@ func (h *sessionHost) SlotsSnapshot() any { return h.sm.SlotsSnapshot() }
 func (h *sessionHost) ApplySlots(body map[string]any) (any, error) { return h.sm.ApplySlots(body) }
 
 func (h *sessionHost) WorktreesSnapshot() any { return h.sm.WorktreesSnapshot() }
+
+var _ sessionapi.WorkerInteractionHost = (*sessionHost)(nil)
+
+func (h *sessionHost) ResolveWorkerPermission(sessionID, id string, allow bool, message string, updatedInput json.RawMessage, always bool) error {
+	return h.sm.ResolveWorkerPermission(sessionID, id, allow, message, updatedInput, always)
+}
+
+func (h *sessionHost) ResolveWorkerQuestion(sessionID, id string, answers json.RawMessage, cancelled bool, message string) error {
+	return h.sm.ResolveWorkerQuestion(sessionID, id, answers, cancelled, message)
+}
+
+var _ sessionapi.WorkerRecoveryHost = (*sessionHost)(nil)
+
+func (h *sessionHost) WorkerRecovery(sessionID string) (*sessionapi.WorkerRecovery, error) {
+	return h.sm.WorkerRecovery(sessionID)
+}
+
+func (h *sessionHost) DismissWorkerRecovery(sessionID string) error {
+	return h.sm.DismissWorkerRecovery(sessionID)
+}
+
+func (h *sessionHost) WorkerLatestSeq(sessionID string) int {
+	return h.sm.WorkerLatestSeq(sessionID)
+}

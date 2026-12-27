@@ -2,6 +2,8 @@ package sessionworker
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/admission"
+	"github.com/anthropic/claude-go/pkg/sessionapi"
 	"github.com/anthropic/claude-go/pkg/workspace"
 )
 
@@ -27,6 +30,11 @@ type Router struct {
 
 	msgSeq  uint64
 	counter RouterCounter
+
+	// stateDir 持久化根目录 (空 = 纯内存)。每个会话一个 JSON 文件, 保存 worker
+	// 拓扑、账本、thread 粘性映射、inbox 与事件尾巴, 进程重启后恢复。
+	stateDir  string
+	persistMu sync.Mutex
 }
 
 // RouterCounter 路由计数 (监控面)。
@@ -50,6 +58,10 @@ type sessionState struct {
 	workerSeq int
 	ctx       context.Context
 	cancel    context.CancelFunc
+	threadMu  sync.Mutex
+	threads   map[string]string // threadId → 粘性 workerId
+
+	ready chan struct{} // 恢复完成后关闭; 并发 ensureSession 等待快照就绪
 }
 
 // NewRouter 构造。repoOf 可为 nil (非仓内会话 → 永不做 worktree 隔离)。
@@ -86,11 +98,15 @@ func (r *Router) config() Config {
 	return r.cfg
 }
 
-// ensureSession 取 (必要时建) 会话状态。
+// ensureSession 取 (必要时建) 会话状态。新建时会先从磁盘恢复持久化快照;
+// 恢复只做一次, 并发调用方通过 s.ready 等它完成, 不会看到半恢复状态。
 func (r *Router) ensureSession(sessionID string) *sessionState {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if s, ok := r.sessions[sessionID]; ok {
+		r.mu.Unlock()
+		if s.ready != nil {
+			<-s.ready
+		}
 		return s
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -101,17 +117,37 @@ func (r *Router) ensureSession(sessionID string) *sessionState {
 		mux:       newEventMux(),
 		ctx:       ctx,
 		cancel:    cancel,
+		threads:   map[string]string{},
+		ready:     make(chan struct{}),
 	}
 	r.sessions[sessionID] = s
+	r.mu.Unlock()
+
+	r.restoreSession(s)
+	close(s.ready)
 	return s
 }
 
-// getSession .
+// getSession 取会话状态。若内存里没有但磁盘有快照 (重启后首个读取请求),
+// 触发恢复; 磁盘也没有则返回 false, 不为任意随机 id 造空会话。
 func (r *Router) getSession(sessionID string) (*sessionState, bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	s, ok := r.sessions[sessionID]
-	return s, ok
+	hasDisk := false
+	if !ok {
+		hasDisk = r.hasPersistedLocked(sessionID)
+	}
+	r.mu.Unlock()
+	if ok {
+		if s.ready != nil {
+			<-s.ready
+		}
+		return s, true
+	}
+	if !hasDisk {
+		return nil, false
+	}
+	return r.ensureSession(sessionID), true
 }
 
 // Submit 路由一条消息。是 POST /api/sessions/{id}/workers/messages 的底座。
@@ -123,7 +159,7 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 	if !cfg.Enabled || !cfg.Route {
 		return nil, fmt.Errorf("sessionworker: 路由未启用")
 	}
-	if strings.TrimSpace(msg.Text) == "" {
+	if strings.TrimSpace(msg.Text) == "" && len(msg.Attachments) == 0 {
 		return nil, fmt.Errorf("text 不能为空")
 	}
 	r.mu.Lock()
@@ -139,7 +175,8 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 	entry := &LedgerEntry{
 		MessageID: msg.ID, Text: msg.Text, From: msg.From,
 		ReplyTo: msg.ReplyTo, ThreadID: msg.ThreadID,
-		State: MsgPending, EnqueuedAt: msg.At,
+		Attachments: msg.Attachments,
+		State:       MsgPending, EnqueuedAt: msg.At,
 	}
 	s.ledger.Put(entry)
 
@@ -149,6 +186,13 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 	}
 	entry.WorkerID = target.ID
 	mode = applyDeliveryPreference(target, mode, msg.Delivery)
+	if len(msg.Attachments) > 0 && mode == ModeSteer {
+		// steer 通道只带文本; 带附件的消息必须走独立 turn, 否则会丢多模态内容。
+		mode = ModeNextTurn
+	}
+	if tid := strings.TrimSpace(msg.ThreadID); tid != "" {
+		s.setThreadWorker(tid, target.ID)
+	}
 
 	switch mode {
 	case ModeSteer:
@@ -162,6 +206,7 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 			r.counter.SteerInjected++
 			r.mu.Unlock()
 			seq := s.mux.Append(SessionEvent{Kind: EvSteerInjected, WorkerID: target.ID, MessageID: msg.ID, Mode: ModeSteer, At: time.Now()})
+			r.persistSession(s)
 			return &SubmissionResult{MessageID: msg.ID, WorkerID: target.ID, Mode: ModeSteer, State: MsgSteered, SessionSeq: seq}, nil
 		}
 		// race: turn 恰好结束/引擎没起 —— 回落 inbox (next_turn 语义, 不丢)
@@ -174,10 +219,26 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 		target.Append(entry)
 		r.countMode(mode)
 		seq := s.mux.Append(SessionEvent{Kind: EvInboxAppended, WorkerID: target.ID, MessageID: msg.ID, Mode: mode, Text: shortOf(msg.Text, 80), At: time.Now()})
+		r.persistSession(s)
 		return &SubmissionResult{MessageID: msg.ID, WorkerID: target.ID, Mode: mode, State: MsgInbox, SessionSeq: seq}, nil
 	default:
 		return nil, fmt.Errorf("sessionworker: 未知投递模式 %q", mode)
 	}
+}
+
+func (s *sessionState) setThreadWorker(threadID, workerID string) {
+	if threadID == "" || workerID == "" {
+		return
+	}
+	s.threadMu.Lock()
+	s.threads[threadID] = workerID
+	s.threadMu.Unlock()
+}
+
+func (s *sessionState) threadWorker(threadID string) string {
+	s.threadMu.Lock()
+	defer s.threadMu.Unlock()
+	return s.threads[threadID]
 }
 
 // applyDeliveryPreference 对已命中已有 worker 的投递模式应用调用方偏好。
@@ -234,7 +295,12 @@ func (r *Router) resolveTarget(ctx context.Context, s *sessionState, msg Incomin
 		}
 	}
 	if id := strings.TrimSpace(msg.ThreadID); id != "" {
-		// 线程亲和: 该线程最近一条消息的 worker
+		// 线程亲和: 先查粘性映射 (持久化恢复后仍然成立), 再回落到账本最近记录。
+		if wid := s.threadWorker(id); wid != "" {
+			if w, ok := s.workers[wid]; ok && !w.Stopped() {
+				return w, deliveryFor(w), nil
+			}
+		}
 		for _, e := range s.ledger.Recent(100) {
 			if e.ThreadID == id && e.WorkerID != "" {
 				if w, ok := s.workers[e.WorkerID]; ok && !w.Stopped() {
@@ -377,13 +443,9 @@ func (r *Router) spawnWorker(s *sessionState, msg IncomingMessage) (*Worker, err
 	cfg := r.config()
 	s.workerSeq++
 	id := fmt.Sprintf("w%d", s.workerSeq)
-	w := newWorker(id, s.sessionID, r.factory, func(ev SessionEvent) {
-		s.mux.Append(ev)
-	})
+	w := newWorker(id, s.sessionID, r.factory, nil)
 	w.modelAlias = msg.ModelAlias
-	w.onState = func(messageID, state string) {
-		s.ledger.UpdateState(messageID, state, "")
-	}
+	r.bindWorker(s, w)
 
 	// worktree 隔离: 会话解析出 repo 且 (显式要求 或 已有活跃 worker 同仓并行)。
 	if cfg.Worktree && r.ws != nil && r.repoOf != nil {
@@ -420,9 +482,26 @@ func (r *Router) spawnWorker(s *sessionState, msg IncomingMessage) (*Worker, err
 	r.counter.WorkersSpawned++
 	r.mu.Unlock()
 
-	// steer 回收钩子: 把 engine 没消费的注入按原序塞回 inbox 头。
-	// worker 已停 → 没有"下轮"可言, 直接标 cancelled (steer 不随 worker 死亡而丢,
-	// 也不借尸还魂)。
+	r.startWorker(s, w)
+	s.mux.Append(SessionEvent{Kind: EvWorkerSpawned, WorkerID: id,
+		Text: "worker " + id + " 已创建", At: time.Now()})
+	return w, nil
+}
+
+// bindWorker 绑定 worker 回调: 事件写 mux、状态迁移写账本、steer 残余回收。
+// spawn 与持久化恢复共用同一套回调, 两条路径行为不分叉。
+func (r *Router) bindWorker(s *sessionState, w *Worker) {
+	w.onEvent = func(ev SessionEvent) {
+		s.mux.Append(ev)
+		r.persistAfterEvent(s, ev.Kind)
+	}
+	w.onState = func(messageID, state string) {
+		if messageID == "" {
+			return
+		}
+		s.ledger.UpdateState(messageID, state, "")
+		r.persistSession(s)
+	}
 	w.onReclaim = func(ww *Worker, left []InjectedLeftover) {
 		if len(left) == 0 {
 			return
@@ -436,6 +515,7 @@ func (r *Router) spawnWorker(s *sessionState, msg IncomingMessage) (*Worker, err
 			r.mu.Unlock()
 			s.mux.Append(SessionEvent{Kind: EvSteerReclaimed, WorkerID: ww.ID,
 				Text: fmt.Sprintf("worker 已停止, %d 条未消费 steer 已取消", len(left)), At: time.Now()})
+			r.persistSession(s)
 			return
 		}
 		entries := make([]*LedgerEntry, 0, len(left))
@@ -454,11 +534,17 @@ func (r *Router) spawnWorker(s *sessionState, msg IncomingMessage) (*Worker, err
 			r.mu.Unlock()
 			s.mux.Append(SessionEvent{Kind: EvSteerReclaimed, WorkerID: ww.ID,
 				Text: fmt.Sprintf("%d 条 steer 未消费, 已塞回 inbox 头", len(entries)), At: time.Now()})
+			r.persistSession(s)
 		}
 	}
+}
 
-	// loop 的槽位申请抽象: 占槽回调 admission; 排队状态写进 state。
+// startWorker 起 worker 的 loop goroutine; 槽位经 admission 申请。
+func (r *Router) startWorker(s *sessionState, w *Worker) {
 	admit := func(ctx context.Context, workerID string) (func(), func(), error) {
+		if r.admit == nil {
+			return func() {}, func() {}, nil
+		}
 		lease, err := r.admit.Request(ctx, admission.Request{
 			SessionID: s.sessionID, WorkerID: workerID, Kind: "turn",
 		})
@@ -468,10 +554,50 @@ func (r *Router) spawnWorker(s *sessionState, msg IncomingMessage) (*Worker, err
 		return lease.Release, nil, nil
 	}
 	go w.runLoop(s.ctx, admit)
+}
 
-	s.mux.Append(SessionEvent{Kind: EvWorkerSpawned, WorkerID: id,
-		Text: "worker " + id + " 已创建", At: time.Now()})
-	return w, nil
+// ResolveWorkerPermission 找持有该 pending id 的 worker 并批准/拒绝。
+func (r *Router) ResolveWorkerPermission(sessionID, id string, allow bool, message string, updatedInput json.RawMessage, always bool) error {
+	s, ok := r.getSession(sessionID)
+	if !ok {
+		return fmt.Errorf("%w: 会话 %s 没有 worker 状态", sessionapi.ErrWorkerInteractionNotPending, sessionID)
+	}
+	for _, wid := range s.order {
+		w, ok := s.workers[wid]
+		if !ok || w.Stopped() {
+			continue
+		}
+		err := w.ResolvePermission(id, allow, message, updatedInput, always)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, sessionapi.ErrWorkerInteractionInvalidInput) {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: %s", sessionapi.ErrWorkerInteractionNotPending, id)
+}
+
+// ResolveWorkerQuestion 找持有该 pending id 的 worker 并回答/取消提问。
+func (r *Router) ResolveWorkerQuestion(sessionID, id string, answers json.RawMessage, cancelled bool, message string) error {
+	s, ok := r.getSession(sessionID)
+	if !ok {
+		return fmt.Errorf("%w: 会话 %s 没有 worker 状态", sessionapi.ErrWorkerInteractionNotPending, sessionID)
+	}
+	for _, wid := range s.order {
+		w, ok := s.workers[wid]
+		if !ok || w.Stopped() {
+			continue
+		}
+		err := w.ResolveQuestion(id, answers, cancelled, message)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, sessionapi.ErrWorkerInteractionInvalidInput) {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: %s", sessionapi.ErrWorkerInteractionNotPending, id)
 }
 
 // CancelWorker 停一名 worker: 取消当前 turn + 停 loop + 槽位释放。
@@ -500,6 +626,7 @@ func (r *Router) CancelWorker(sessionID, workerID string) error {
 		s.ledger.UpdateState(e.MessageID, MsgCancelled, "")
 	}
 	s.mux.Append(SessionEvent{Kind: EvWorkerStopped, WorkerID: workerID, At: time.Now()})
+	r.persistSession(s)
 	return nil
 }
 
@@ -518,17 +645,20 @@ func (r *Router) CancelMessage(sessionID, messageID string) error {
 	case MsgInbox:
 		if w, ok := s.workers[e.WorkerID]; ok && w.RemoveFromInbox(messageID) {
 			s.ledger.UpdateState(messageID, MsgCancelled, "")
+			r.persistSession(s)
 			return nil
 		}
 		return fmt.Errorf("消息 %s 已不在 inbox (race)", messageID)
 	case MsgSteered:
 		if w, ok := s.workers[e.WorkerID]; ok && w.RemoveSteered(messageID) {
 			s.ledger.UpdateState(messageID, MsgCancelled, "")
+			r.persistSession(s)
 			return nil
 		}
 		return fmt.Errorf("消息 %s 已被 turn 消费, 无法取消", messageID)
 	case MsgPending:
 		s.ledger.UpdateState(messageID, MsgCancelled, "")
+		r.persistSession(s)
 		return nil
 	default:
 		return fmt.Errorf("消息 %s 状态 %s, 不能取消 (要停停整轮请用 worker cancel)", messageID, e.State)
@@ -562,6 +692,7 @@ func (r *Router) ReassignMessage(sessionID, messageID, targetWorkerID string) er
 	tw.Append(e)
 	s.mux.Append(SessionEvent{Kind: EvRouteDecided, WorkerID: targetWorkerID, MessageID: messageID,
 		Mode: "reassign", At: time.Now()})
+	r.persistSession(s)
 	return nil
 }
 
@@ -639,6 +770,7 @@ func (r *Router) IntegrateWorker(sessionID, workerID string, confirm bool) (map[
 	})
 	s.mux.Append(SessionEvent{Kind: EvIntegration, WorkerID: workerID,
 		Status: res.State, Text: fmt.Sprintf("集成状态: %s", res.State), At: time.Now()})
+	r.persistSession(s)
 	return map[string]any{
 		"state":         res.State,
 		"conflictFiles": res.ConflictFiles,
@@ -674,6 +806,72 @@ func (r *Router) StreamSnapshot(sessionID string, after int) ([]SessionEvent, in
 func (r *Router) StreamExists(sessionID string) bool {
 	_, ok := r.getSession(sessionID)
 	return ok
+}
+
+// WorkerRecovery 返回尚未被用户忽略的进程重启中断现场 (fail-closed)。
+// 数据源是账本里 state=interrupted 的条目: 它们在 restoreSession 时由
+// 在途消息迁移而来, 用户点「忽略」后转 interrupted_acked 不再出现。
+func (r *Router) WorkerRecovery(sessionID string) (*sessionapi.WorkerRecovery, error) {
+	s, ok := r.getSession(sessionID)
+	if !ok {
+		return nil, nil
+	}
+	entries := s.ledger.All()
+	rec := &sessionapi.WorkerRecovery{Interrupted: false, Reason: recoveryInterruptMsg}
+	for _, e := range entries {
+		if e.State != MsgInterrupted {
+			continue
+		}
+		rec.Interrupted = true
+		rec.Turns = append(rec.Turns, sessionapi.WorkerRecoveredTurn{
+			MessageID: e.MessageID,
+			WorkerID:  e.WorkerID,
+			Text:      e.Text,
+			Error:     recoveryInterruptMsg,
+			At:        e.UpdatedAt,
+		})
+		if e.MessageID != "" {
+			rec.Inflight = append(rec.Inflight, e.MessageID)
+		}
+		if !e.UpdatedAt.IsZero() && e.UpdatedAt.After(rec.At) {
+			rec.At = e.UpdatedAt
+		}
+		if strings.TrimSpace(e.Text) != "" {
+			rec.LastUserText = e.Text
+		}
+	}
+	if !rec.Interrupted {
+		return nil, nil
+	}
+	return rec, nil
+}
+
+// DismissWorkerRecovery 用户显式忽略重启中断现场: 账本条目转 acked 并落盘。
+func (r *Router) DismissWorkerRecovery(sessionID string) error {
+	s, ok := r.getSession(sessionID)
+	if !ok {
+		return nil
+	}
+	changed := false
+	for _, e := range s.ledger.All() {
+		if e.State == MsgInterrupted {
+			s.ledger.UpdateState(e.MessageID, MsgInterruptedAcked, "")
+			changed = true
+		}
+	}
+	if changed {
+		r.persistSession(s)
+	}
+	return nil
+}
+
+// WorkerLatestSeq 会话事件流最新 seq (首连/重同步锚点)。
+func (r *Router) WorkerLatestSeq(sessionID string) int {
+	s, ok := r.getSession(sessionID)
+	if !ok {
+		return 0
+	}
+	return s.mux.LatestSeq()
 }
 
 // RecentMessages 会话最近消息 (监控/调试)。
@@ -761,10 +959,11 @@ func (r *Router) WorkersSnapshot() Snapshot {
 	return out
 }
 
-// StopSession 停掉会话的全部 worker (会话删除/清理时)。
+// StopSession 停掉会话的全部 worker 并删除持久化状态 (显式会话删除/清理时)。
 func (r *Router) StopSession(sessionID string) {
 	s, ok := r.getSession(sessionID)
 	if !ok {
+		r.removePersisted(sessionID)
 		return
 	}
 	for _, id := range s.order {
@@ -776,9 +975,11 @@ func (r *Router) StopSession(sessionID string) {
 	r.mu.Lock()
 	delete(r.sessions, sessionID)
 	r.mu.Unlock()
+	r.removePersisted(sessionID)
 }
 
-// Stop 全停 (进程退出)。
+// Stop 全停 (进程退出)。先落盘当前快照再停 goroutine: 下次启动靠快照
+// 恢复 worker/账本/thread 粘性映射, 未决交互与在跑 turn 显式标 interrupted。
 func (r *Router) Stop() {
 	r.mu.Lock()
 	ids := make([]string, 0, len(r.sessions))
@@ -787,8 +988,21 @@ func (r *Router) Stop() {
 	}
 	r.mu.Unlock()
 	for _, id := range ids {
-		r.StopSession(id)
+		s, ok := r.getSession(id)
+		if !ok {
+			continue
+		}
+		r.persistSession(s)
+		for _, wid := range s.order {
+			if w, ok := s.workers[wid]; ok {
+				w.Stop()
+			}
+		}
+		s.cancel()
 	}
+	r.mu.Lock()
+	r.sessions = map[string]*sessionState{}
+	r.mu.Unlock()
 }
 
 func shortOf(s string, n int) string {

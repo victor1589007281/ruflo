@@ -44,6 +44,9 @@ type specHashInput struct {
 	AppRef       string    `json:"appRef"`
 	// ★ 必须 omitempty: 空值不进入 JSON, 保证未声明 permissionMode 的旧 Spec hash 不变。
 	PermissionMode string `json:"permissionMode,omitempty"`
+	// SubagentApproval 影响子代理交互桥行为 (是否冒泡审批/提问), 必须参与漂移检测,
+	// 否则 config PATCH 改它时 create_only 会误判同 hash 而跳过父 spec/worker 同步。
+	SubagentApproval *bool `json:"subagentApproval,omitempty"`
 }
 
 // SpecHash 返回规范化 Spec 的 sha256 (小写 hex)。
@@ -52,15 +55,16 @@ type specHashInput struct {
 // 三态白名单保真: nil (不限) 与 &[] (全拒) 的 hash 不同。
 func SpecHash(spec Spec) string {
 	in := specHashInput{
-		SystemPrompt:   spec.SystemPrompt,
-		Cwd:            spec.Cwd,
-		ModelAlias:     spec.ModelAlias,
-		ToolProfile:    spec.ToolProfile,
-		AllowedTools:   normalizeAllowedTools(spec.AllowedTools),
-		MaxRunTokens:   spec.MaxRunTokens,
-		App:            spec.App,
-		AppRef:         spec.AppRef,
-		PermissionMode: spec.PermissionMode,
+		SystemPrompt:     spec.SystemPrompt,
+		Cwd:              spec.Cwd,
+		ModelAlias:       spec.ModelAlias,
+		ToolProfile:      spec.ToolProfile,
+		AllowedTools:     normalizeAllowedTools(spec.AllowedTools),
+		MaxRunTokens:     spec.MaxRunTokens,
+		App:              spec.App,
+		AppRef:           spec.AppRef,
+		PermissionMode:   spec.PermissionMode,
+		SubagentApproval: spec.SubagentApproval,
 	}
 	raw, err := json.Marshal(in)
 	if err != nil {

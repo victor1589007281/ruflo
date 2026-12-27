@@ -2480,6 +2480,13 @@ func (sm *SessionManager) ProcessMessageStream(ctx context.Context, chatID, user
 //	设计权衡：事件映射 (streamEventToAPI) 刻意留在这里而不是下沉到 sessionapi ——
 //	      让 sessionapi 反向 import types 会把"协议类型"与"引擎内部表示"焊死。
 func (sm *SessionManager) runSessionMessageStream(ctx context.Context, session *Session, userText string, emit func(sessionapi.Event)) (string, error) {
+	return sm.runSessionMessageStreamWithBlocks(ctx, session, userText, nil, emit)
+}
+
+// runSessionMessageStreamWithBlocks 同 runSessionMessageStream, 但允许在正文前附加
+// 结构化内容块 (图片/多模态附件)。extraBlocks 为空时走原来的 SubmitStream, 旧路径
+// 字节级不变。
+func (sm *SessionManager) runSessionMessageStreamWithBlocks(ctx context.Context, session *Session, userText string, extraBlocks []types.ContentBlock, emit func(sessionapi.Event)) (string, error) {
 	if session.IsProcessing() {
 		return "上一条消息还在处理中，请稍候...", fmt.Errorf("session_busy: 上一条消息还在处理中，请稍候")
 	}
@@ -2507,7 +2514,12 @@ func (sm *SessionManager) runSessionMessageStream(ctx context.Context, session *
 		sm.configureSessionTools(session, resolveSessionToolProfile(userText))
 	}
 
-	streamCh := session.Engine.SubmitStream(ctx, userText)
+	var streamCh <-chan types.StreamEvent
+	if len(extraBlocks) > 0 {
+		streamCh = session.Engine.SubmitStreamBlocks(ctx, userText, extraBlocks)
+	} else {
+		streamCh = session.Engine.SubmitStream(ctx, userText)
+	}
 	var response strings.Builder
 	var streamErr error
 	for ev := range streamCh {

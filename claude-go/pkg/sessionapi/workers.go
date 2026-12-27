@@ -2,12 +2,29 @@ package sessionapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// 多 worker 交互桥的错误哨兵: 由 sessionworker 返回, HTTP 层据此映射状态码。
+var (
+	ErrWorkerInteractionNotPending   = errors.New("worker interaction not pending")
+	ErrWorkerInteractionInvalidInput = errors.New("invalid worker interaction input")
+)
+
+// Attachment 消息附件 (与 webapp remotecontrol 的 Attachment 线协议同形)。
+type Attachment struct {
+	Type     string `json:"type,omitempty"`
+	Name     string `json:"name,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	URL      string `json:"url,omitempty"`
+	Path     string `json:"path,omitempty"`
+	Text     string `json:"text,omitempty"`
+}
 
 // ── 会话级多 worker (slots / bunny) 的 HTTP 面 ─────────────────────────────
 //
@@ -28,8 +45,11 @@ type WorkerIncoming struct {
 	ModelAlias      string `json:"modelAlias,omitempty"`
 	// Delivery 目标为已有 worker 时的投递偏好:
 	// "" (默认: 在跑 steer / 空闲 new_turn) | "queue" (粘住该 worker 但排进 inbox 独立跑下一轮) | "steer"。
-	Delivery string    `json:"delivery,omitempty"`
-	At       time.Time `json:"at,omitempty"`
+	Delivery string `json:"delivery,omitempty"`
+	// Attachments 结构化附件 (图片/文本/引用)。有附件时不会走 steer 注入,
+	// 而是作为独立 turn 排队, 保留多模态内容块。
+	Attachments []Attachment `json:"attachments,omitempty"`
+	At          time.Time    `json:"at,omitempty"`
 }
 
 // WorkerSubmission 投递回执 (202)。
@@ -43,33 +63,62 @@ type WorkerSubmission struct {
 
 // WorkerEvent 会话级 SSE 的一条事件 (线协议; 与 sessionworker.SessionEvent 同形)。
 type WorkerEvent struct {
-	Seq       int       `json:"seq"`
-	Kind      string    `json:"kind"`
-	SessionID string    `json:"sessionId,omitempty"`
-	WorkerID  string    `json:"workerId,omitempty"`
-	MessageID string    `json:"messageId,omitempty"`
-	Mode      string    `json:"mode,omitempty"`
-	Text      string    `json:"text,omitempty"`
-	Tool      string    `json:"tool,omitempty"`
-	Input     string    `json:"input,omitempty"`
-	Result    string    `json:"result,omitempty"`
-	Status    string    `json:"status,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	At        time.Time `json:"at"`
+	Seq         int                `json:"seq"`
+	Kind        string             `json:"kind"`
+	SessionID   string             `json:"sessionId,omitempty"`
+	WorkerID    string             `json:"workerId,omitempty"`
+	MessageID   string             `json:"messageId,omitempty"`
+	Mode        string             `json:"mode,omitempty"`
+	Text        string             `json:"text,omitempty"`
+	Tool        string             `json:"tool,omitempty"`
+	Input       string             `json:"input,omitempty"`
+	Result      string             `json:"result,omitempty"`
+	Status      string             `json:"status,omitempty"`
+	Error       string             `json:"error,omitempty"`
+	Interaction *WorkerInteraction `json:"interaction,omitempty"`
+	At          time.Time          `json:"at"`
+}
+
+// WorkerInteraction 权限审批 / AskUserQuestion 的请求或决议负载。
+// Kind 为 permission/question; resolved 帧同时带决议字段 (allow/message/...).
+type WorkerInteraction struct {
+	ID              string          `json:"id"`
+	Kind            string          `json:"kind,omitempty"`
+	CreatedAt       time.Time       `json:"createdAt,omitempty"`
+	ExpiresAt       time.Time       `json:"expiresAt,omitempty"`
+	ToolName        string          `json:"toolName,omitempty"`
+	Input           json.RawMessage `json:"input,omitempty"`
+	Questions       json.RawMessage `json:"questions,omitempty"`
+	TurnID          string          `json:"turnId,omitempty"`
+	ToolUseID       string          `json:"toolUseId,omitempty"`
+	Reason          string          `json:"reason,omitempty"`
+	Subagent        string          `json:"subagent,omitempty"`
+	ParentToolUseID string          `json:"parentToolUseId,omitempty"`
+	Allow           *bool           `json:"allow,omitempty"`
+	Message         string          `json:"message,omitempty"`
+	UpdatedInput    json.RawMessage `json:"updatedInput,omitempty"`
+	Always          *bool           `json:"always,omitempty"`
+	Answers         json.RawMessage `json:"answers,omitempty"`
+	Cancelled       *bool           `json:"cancelled,omitempty"`
+	Timeout         bool            `json:"timeout,omitempty"`
+	Interrupted     bool            `json:"interrupted,omitempty"`
 }
 
 // WorkerInfo 监控面的一名 worker。
 type WorkerInfo struct {
-	WorkerID         string        `json:"workerId"`
-	SessionID        string        `json:"sessionId"`
-	State            string        `json:"state"`
-	CreatedAt        time.Time     `json:"createdAt"`
-	LastActive       time.Time     `json:"lastActive"`
-	Turns            int           `json:"turns"`
-	InboxLen         int           `json:"inboxLen"`
-	CurrentMessageID string        `json:"currentMessageId,omitempty"`
-	ModelAlias       string        `json:"modelAlias,omitempty"`
-	Worktree         *WorktreeView `json:"worktree,omitempty"`
+	WorkerID         string              `json:"workerId"`
+	SessionID        string              `json:"sessionId"`
+	State            string              `json:"state"`
+	CreatedAt        time.Time           `json:"createdAt"`
+	LastActive       time.Time           `json:"lastActive"`
+	Turns            int                 `json:"turns"`
+	InboxLen         int                 `json:"inboxLen"`
+	CurrentMessageID string              `json:"currentMessageId,omitempty"`
+	ModelAlias       string              `json:"modelAlias,omitempty"`
+	Worktree         *WorktreeView       `json:"worktree,omitempty"`
+	TouchedFiles     int                 `json:"touchedFiles,omitempty"`
+	Pending          []WorkerInteraction `json:"pending,omitempty"`
+	PendingCount     int                 `json:"pendingCount,omitempty"`
 }
 
 // WorktreeView worker 的 worktree 视图。
@@ -81,15 +130,36 @@ type WorktreeView struct {
 	Checkpoint string `json:"checkpoint,omitempty"`
 }
 
+// WorkerRecoveredTurn 进程重启时被中断的 turn 记录 (fail-closed)。
+type WorkerRecoveredTurn struct {
+	MessageID string    `json:"messageId"`
+	WorkerID  string    `json:"workerId,omitempty"`
+	Text      string    `json:"text,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	At        time.Time `json:"at,omitempty"`
+}
+
+// WorkerRecovery 会话级恢复现场: 进程重启前正在执行但无法恢复的 turn 列表。
+// 与 RC 的 interrupted 同语义: 需用户显式处理 (忽略或重新发消息), 绝不自动重放。
+type WorkerRecovery struct {
+	Interrupted  bool                  `json:"interrupted"`
+	Reason       string                `json:"reason,omitempty"`
+	At           time.Time             `json:"at,omitempty"`
+	LastUserText string                `json:"lastUserText,omitempty"`
+	Inflight     []string              `json:"inflight,omitempty"`
+	Turns        []WorkerRecoveredTurn `json:"turns,omitempty"`
+}
+
 // WorkerStreamFrame 会话 SSE 的线协议帧。正常帧 Event 非空; Reset 帧在
 // 客户端落后 (after 越过缓冲) 时由服务端发, 客户端应丢弃全部状态按 Workers
-// 快照重建。
+// 快照重建 (附带 recovery 时同时恢复中断现场)。
 type WorkerStreamFrame struct {
-	Seq       int          `json:"seq,omitempty"`
-	Reset     bool         `json:"reset,omitempty"`
-	LatestSeq int          `json:"latestSeq,omitempty"`
-	Event     *WorkerEvent `json:"event,omitempty"`
-	Workers   []WorkerInfo `json:"workers,omitempty"`
+	Seq       int             `json:"seq,omitempty"`
+	Reset     bool            `json:"reset,omitempty"`
+	LatestSeq int             `json:"latestSeq,omitempty"`
+	Event     *WorkerEvent    `json:"event,omitempty"`
+	Workers   []WorkerInfo    `json:"workers,omitempty"`
+	Recovery  *WorkerRecovery `json:"recovery,omitempty"`
 }
 
 // WorkersHost Host 的可选多 worker 能力。feishu.Bot 装配 Router 后实现它;
@@ -120,6 +190,24 @@ type WorkersHost interface {
 	ApplySlots(body map[string]any) (any, error)
 	// WorktreesSnapshot 各仓 worktree 总览 (GET /api/worktrees)。
 	WorktreesSnapshot() any
+}
+
+// WorkerRecoveryHost Host 的可选重启恢复能力。未实现时 /workers 不返回恢复现场。
+type WorkerRecoveryHost interface {
+	// WorkerRecovery 返回尚未被用户忽略的进程重启中断现场 (无则 nil)。
+	WorkerRecovery(sessionID string) (*WorkerRecovery, error)
+	// DismissWorkerRecovery 清掉当前中断现场 (用户点「忽略」)。
+	DismissWorkerRecovery(sessionID string) error
+	// WorkerLatestSeq 会话事件流最新 seq (首连/重同步锚点)。
+	WorkerLatestSeq(sessionID string) int
+}
+
+// WorkerInteractionHost Host 的可选交互决议能力。未实现时交互端点返回 404,
+// 旧的 WorkersHost 实现无需跟着升级。
+type WorkerInteractionHost interface {
+	// ResolveWorkerPermission / ResolveWorkerQuestion 决议 worker 的待审批/待回答交互。
+	ResolveWorkerPermission(sessionID string, id string, allow bool, message string, updatedInput json.RawMessage, always bool) error
+	ResolveWorkerQuestion(sessionID string, id string, answers json.RawMessage, cancelled bool, message string) error
 }
 
 // workersHost 断言; 未实现返回 nil。
@@ -195,6 +283,43 @@ func (s *Server) handleWorkers(w http.ResponseWriter, r *http.Request, wh Worker
 		return
 	}
 
+	// /workers/interactions/permission|question — 决议该会话下任一 worker 的待决交互。
+	if sub[0] == "interactions" {
+		if len(sub) != 2 || (sub[1] != "permission" && sub[1] != "question") {
+			writeErr(w, http.StatusNotFound, "未知 interactions 子路径")
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
+			return
+		}
+		s.postWorkerInteraction(w, r, wh, sessionID, sub[1])
+		return
+	}
+
+	// /workers/recovery/dismiss — 用户显式忽略重启中断现场。
+	if sub[0] == "recovery" {
+		if len(sub) == 2 && sub[1] == "dismiss" {
+			if r.Method != http.MethodPost {
+				writeErr(w, http.StatusMethodNotAllowed, "只支持 POST")
+				return
+			}
+			rh, ok := wh.(WorkerRecoveryHost)
+			if !ok {
+				writeErr(w, http.StatusNotFound, "本 host 未启用 worker 恢复现场")
+				return
+			}
+			if err := rh.DismissWorkerRecovery(sessionID); err != nil {
+				writeErr(w, http.StatusConflict, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
+		writeErr(w, http.StatusNotFound, "未知 workers/recovery 子路径")
+		return
+	}
+
 	// /workers/{wid}[...]
 	workerID := sub[0]
 	if len(sub) == 1 {
@@ -262,7 +387,7 @@ func (s *Server) postWorkerMessage(w http.ResponseWriter, r *http.Request, wh Wo
 		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
 		return
 	}
-	if strings.TrimSpace(msg.Text) == "" {
+	if strings.TrimSpace(msg.Text) == "" && len(msg.Attachments) == 0 {
 		writeErr(w, http.StatusBadRequest, "text 不能为空")
 		return
 	}
@@ -272,6 +397,72 @@ func (s *Server) postWorkerMessage(w http.ResponseWriter, r *http.Request, wh Wo
 		return
 	}
 	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *Server) postWorkerInteraction(w http.ResponseWriter, r *http.Request, wh WorkersHost, sessionID, kind string) {
+	ih, ok := wh.(WorkerInteractionHost)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "本 host 未启用 worker 交互决议")
+		return
+	}
+	if kind == "permission" {
+		var body struct {
+			ID                string          `json:"id"`
+			Allow             bool            `json:"allow"`
+			Message           string          `json:"message"`
+			UpdatedInput      json.RawMessage `json:"updatedInput"`
+			UpdatedInputSnake json.RawMessage `json:"updated_input"`
+			Always            bool            `json:"always"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
+			return
+		}
+		if strings.TrimSpace(body.ID) == "" {
+			writeErr(w, http.StatusBadRequest, "id 不能为空")
+			return
+		}
+		ui := body.UpdatedInput
+		if len(ui) == 0 {
+			ui = body.UpdatedInputSnake
+		}
+		if err := ih.ResolveWorkerPermission(sessionID, body.ID, body.Allow, body.Message, ui, body.Always); err != nil {
+			writeWorkerInteractionErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	var body struct {
+		ID        string          `json:"id"`
+		Answers   json.RawMessage `json:"answers"`
+		Cancelled bool            `json:"cancelled"`
+		Message   string          `json:"message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(body.ID) == "" {
+		writeErr(w, http.StatusBadRequest, "id 不能为空")
+		return
+	}
+	if err := ih.ResolveWorkerQuestion(sessionID, body.ID, body.Answers, body.Cancelled, body.Message); err != nil {
+		writeWorkerInteractionErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func writeWorkerInteractionErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrWorkerInteractionNotPending):
+		writeErr(w, http.StatusConflict, err.Error())
+	case errors.Is(err, ErrWorkerInteractionInvalidInput):
+		writeErr(w, http.StatusBadRequest, err.Error())
+	default:
+		writeErr(w, http.StatusConflict, err.Error())
+	}
 }
 
 // handleWorkerStream GET /api/sessions/{id}/stream?after=N —— 会话级 SSE。
@@ -317,7 +508,13 @@ func (s *Server) handleWorkerStream(w http.ResponseWriter, r *http.Request, wh W
 	for {
 		events, latest, notify, gap, workers := wh.WorkerStreamSnapshot(sessionID, after)
 		if gap {
-			if !send(WorkerStreamFrame{Reset: true, LatestSeq: latest, Workers: workers}, after+1) {
+			reset := WorkerStreamFrame{Reset: true, LatestSeq: latest, Workers: workers}
+			if rh, ok := wh.(WorkerRecoveryHost); ok {
+				if rec, err := rh.WorkerRecovery(sessionID); err == nil {
+					reset.Recovery = rec
+				}
+			}
+			if !send(reset, after+1) {
 				return
 			}
 			after = latest

@@ -14,11 +14,14 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"github.com/anthropic/claude-go/pkg/admission"
+	"github.com/anthropic/claude-go/pkg/engine"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
 	"github.com/anthropic/claude-go/pkg/sessionworker"
+	"github.com/anthropic/claude-go/pkg/tool"
 	"github.com/anthropic/claude-go/pkg/types"
 	"github.com/anthropic/claude-go/pkg/workspace"
 )
@@ -29,14 +32,105 @@ import (
 // 与"每 chat_id 一个引擎"的旧模型同构 —— worker 会话就是一个普通会话, 只是
 // chatID 带 `:w:` 后缀、身份 (cwd=worktree/模型) 由 workerSpecs 注入。
 type sessionWorkerRuntime struct {
-	sm       *SessionManager
-	chatID   string
-	workerID string
+	sm           *SessionManager
+	chatID       string
+	workerID     string
+	interactor   tool.Interactor
+	confirmation tool.ConfirmationChecker
 }
 
 func (rt *sessionWorkerRuntime) RunStream(ctx context.Context, text string, emit func(sessionapi.Event)) (string, error) {
+	return rt.run(ctx, text, nil, emit)
+}
+
+// RunStreamInput 带结构化附件 (图片/文本/引用) 的 turn 入口 (RuntimeInput 接口)。
+func (rt *sessionWorkerRuntime) RunStreamInput(ctx context.Context, text string, attachments []sessionapi.Attachment, emit func(sessionapi.Event)) (string, error) {
+	return rt.run(ctx, text, attachments, emit)
+}
+
+func (rt *sessionWorkerRuntime) run(ctx context.Context, text string, attachments []sessionapi.Attachment, emit func(sessionapi.Event)) (string, error) {
+	text, blocks := workerAttachmentBlocks(text, attachments)
 	sess := rt.sm.GetOrCreate(rt.chatID)
-	return rt.sm.runSessionMessageStream(ctx, sess, text, emit)
+	ctx = rt.withTurnOverrides(ctx)
+	return rt.sm.runSessionMessageStreamWithBlocks(ctx, sess, text, blocks, emit)
+}
+
+// withTurnOverrides 每轮按 worker 当前 spec 注入交互桥与权限档覆盖:
+//   - Interactor/Confirmation 只能经 ctx 覆盖注入, 不能写共享 engine.Config
+//     (worker 会话复用引擎, 每轮按 turn 隔离);
+//   - PermissionMode 读最新 spec, 父会话 Ensure 改档后即使旧引擎未重建也立即生效;
+//   - AllowSubagentInteractor 跟随 SubagentApproval (默认 true)。
+func (rt *sessionWorkerRuntime) withTurnOverrides(ctx context.Context) context.Context {
+	sp, has := rt.sm.specFor(rt.chatID)
+	ov := engine.RunOverrides{Interactor: rt.interactor, Confirmation: rt.confirmation}
+	if rt.interactor != nil {
+		ov.AllowSubagentInteractor = workerSubagentApprovalOn(sp, has)
+	}
+	if has && sp.PermissionMode != "" {
+		pm := types.PermissionMode(sp.PermissionMode)
+		if types.ValidPermissionMode(pm) {
+			ov.PermModeOverride = &pm
+		}
+	}
+	return engine.WithRunOverrides(ctx, ov)
+}
+
+func workerSubagentApprovalOn(sp sessionapi.Spec, has bool) bool {
+	if !has || sp.SubagentApproval == nil {
+		return true
+	}
+	return *sp.SubagentApproval
+}
+
+// workerAttachmentBlocks 把附件转成多模态内容块与附加正文, 语义与 RC 的
+// nativeBuildPromptBlocks 对齐 (URL 图片→image 块; 文本→正文附段; 其余→引用标注)。
+func workerAttachmentBlocks(text string, attachments []sessionapi.Attachment) (string, []types.ContentBlock) {
+	var blocks []types.ContentBlock
+	for _, att := range attachments {
+		switch {
+		case strings.HasPrefix(strings.ToLower(att.MimeType), "image/") || att.Type == "image":
+			if att.URL != "" {
+				mt := att.MimeType
+				if mt == "" {
+					mt = "image/png"
+				}
+				blocks = append(blocks, types.ContentBlock{
+					Type:   types.ContentBlockImage,
+					Source: &types.MediaSource{Type: "url", MediaType: mt, URL: att.URL},
+				})
+			} else if att.Path != "" || att.Name != "" {
+				label := att.Name
+				if label == "" {
+					label = att.Path
+				} else if att.Path != "" && att.Path != att.Name {
+					label = fmt.Sprintf("%s (%s)", att.Name, att.Path)
+				}
+				text += fmt.Sprintf("\n\n[图片附件: %s]", label)
+			}
+		case att.Type == "text" || att.Text != "":
+			if strings.TrimSpace(att.Text) != "" {
+				label := att.Name
+				if label == "" {
+					label = "attachment"
+				}
+				text += fmt.Sprintf("\n\n[附件 %s]\n%s", label, att.Text)
+			}
+		default:
+			label := att.Name
+			if label == "" {
+				label = att.Path
+			} else if att.Path != "" && att.Path != att.Name {
+				label = fmt.Sprintf("%s (%s)", att.Name, att.Path)
+			}
+			if label == "" {
+				label = att.URL
+			}
+			if label != "" {
+				text += fmt.Sprintf("\n\n[附件引用: %s]", label)
+			}
+		}
+	}
+	return text, blocks
 }
 
 // Inject steer: 带 messageID 收执, turn 结束可回收未消费部分。
@@ -130,7 +224,13 @@ func (f *sessionWorkerRuntimeFactory) NewRuntime(ctx context.Context, meta sessi
 		sp.ModelAlias = meta.ModelAlias
 	}
 	f.sm.workerSpecs.Store(chatID, sp)
-	return &sessionWorkerRuntime{sm: f.sm, chatID: chatID, workerID: meta.WorkerID}, nil
+	return &sessionWorkerRuntime{
+		sm:           f.sm,
+		chatID:       chatID,
+		workerID:     meta.WorkerID,
+		interactor:   meta.Interactor,
+		confirmation: meta.Confirmation,
+	}, nil
 }
 
 // WorkerChatID worker 会话 id。`:` 在 ValidSessionID 字母表之外 —— worker 会话
@@ -268,10 +368,20 @@ func AssembleWorkerRouter(sm *SessionManager, slots *SlotsSection, sec *SSEWorke
 	}
 	rt := sessionworker.NewRouter(cfg, admit, NewSessionWorkerRuntimeFactory(sm), ws,
 		NewWorkerLLMClassifier(sm.apiClient, cfg), repoOf)
+	// 会话状态持久化: <StateDir>/worker-router/<base64(sessionId)>.json。
+	// 重启后恢复 worker 拓扑/账本/thread 粘性映射/安全 inbox, 在跑 turn 与未决
+	// 交互 fail-closed 标 interrupted (进程内工具调用无法恢复)。
+	stateRoot := strings.TrimSpace(sm.config.StateDir)
+	if stateRoot == "" && strings.TrimSpace(sm.config.Cwd) != "" {
+		stateRoot = filepath.Join(sm.config.Cwd, ".claude-go")
+	}
+	if stateRoot != "" {
+		rt.SetStateDir(filepath.Join(stateRoot, "worker-router"))
+	}
 	sm.SetWorkerRouter(admit, ws, rt)
-	log.Printf("[Workers] 多 worker 已装配: enabled=%v route=%v inbox=%v worktree=%v sse=%v slots(active=%d queued=%d)",
+	log.Printf("[Workers] 多 worker 已装配: enabled=%v route=%v inbox=%v worktree=%v sse=%v slots(active=%d queued=%d) stateDir=%s",
 		cfg.Enabled, cfg.Route, cfg.Inbox, cfg.Worktree, cfg.SSE,
-		admit.Config().MaxActive, admit.Config().MaxQueued)
+		admit.Config().MaxActive, admit.Config().MaxQueued, rt.StateDir())
 	return rt
 }
 
@@ -296,7 +406,8 @@ func (sm *SessionManager) SubmitWorkerMessage(r *http.Request, sessionID string,
 	res, err := router.Submit(r.Context(), sessionID, sessionworker.IncomingMessage{
 		ID: msg.ID, Text: msg.Text, WorkerID: msg.WorkerID,
 		ReplyTo: msg.ReplyTo, ThreadID: msg.ThreadID, From: msg.From,
-		RequireWorktree: msg.RequireWorktree, ModelAlias: msg.ModelAlias, Delivery: msg.Delivery, At: msg.At,
+		RequireWorktree: msg.RequireWorktree, ModelAlias: msg.ModelAlias, Delivery: msg.Delivery,
+		Attachments: msg.Attachments, At: msg.At,
 	})
 	if err != nil {
 		return nil, err
@@ -346,6 +457,9 @@ func workerInfoToAPI(wi sessionworker.WorkerInfo) sessionapi.WorkerInfo {
 		InboxLen:         wi.InboxLen,
 		CurrentMessageID: wi.CurrentMsg,
 		ModelAlias:       wi.ModelAlias,
+		TouchedFiles:     wi.TouchedFile,
+		Pending:          wi.Pending,
+		PendingCount:     wi.PendingCount,
 	}
 	if wi.Worktree != nil {
 		out.Worktree = &sessionapi.WorktreeView{
@@ -418,6 +532,48 @@ func (sm *SessionManager) ReassignWorkerMessage(sessionID, messageID, targetWork
 	return router.ReassignMessage(sessionID, messageID, targetWorkerID)
 }
 
+// ResolveWorkerPermission / ResolveWorkerQuestion 决议任一名 worker 的未决交互。
+func (sm *SessionManager) ResolveWorkerPermission(sessionID, id string, allow bool, message string, updatedInput json.RawMessage, always bool) error {
+	router, err := sm.workerRouterOrErr()
+	if err != nil {
+		return err
+	}
+	return router.ResolveWorkerPermission(sessionID, id, allow, message, updatedInput, always)
+}
+
+func (sm *SessionManager) ResolveWorkerQuestion(sessionID, id string, answers json.RawMessage, cancelled bool, message string) error {
+	router, err := sm.workerRouterOrErr()
+	if err != nil {
+		return err
+	}
+	return router.ResolveWorkerQuestion(sessionID, id, answers, cancelled, message)
+}
+
+// WorkerRecovery / DismissWorkerRecovery / WorkerLatestSeq 重启恢复现场。
+func (sm *SessionManager) WorkerRecovery(sessionID string) (*sessionapi.WorkerRecovery, error) {
+	router, err := sm.workerRouterOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return router.WorkerRecovery(sessionID)
+}
+
+func (sm *SessionManager) DismissWorkerRecovery(sessionID string) error {
+	router, err := sm.workerRouterOrErr()
+	if err != nil {
+		return err
+	}
+	return router.DismissWorkerRecovery(sessionID)
+}
+
+func (sm *SessionManager) WorkerLatestSeq(sessionID string) int {
+	router, err := sm.workerRouterOrErr()
+	if err != nil {
+		return 0
+	}
+	return router.WorkerLatestSeq(sessionID)
+}
+
 // WorkerStreamSnapshot 会话 SSE 快照 (gap → Reset 帧)。
 func (sm *SessionManager) WorkerStreamSnapshot(sessionID string, after int) ([]sessionapi.WorkerEvent, int, chan struct{}, bool, []sessionapi.WorkerInfo) {
 	router, err := sm.workerRouterOrErr()
@@ -431,7 +587,7 @@ func (sm *SessionManager) WorkerStreamSnapshot(sessionID string, after int) ([]s
 			Seq: ev.Seq, Kind: ev.Kind, SessionID: ev.SessionID,
 			WorkerID: ev.WorkerID, MessageID: ev.MessageID, Mode: ev.Mode,
 			Text: ev.Text, Tool: ev.Tool, Input: ev.Input, Result: ev.Result,
-			Status: ev.Status, Error: ev.Error, At: ev.At,
+			Status: ev.Status, Error: ev.Error, Interaction: ev.Interaction, At: ev.At,
 		})
 	}
 	var winfos []sessionapi.WorkerInfo

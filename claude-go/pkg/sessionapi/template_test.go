@@ -53,14 +53,15 @@ func TestSpecHashCoversDriftFieldsAndThreeStateTools(t *testing.T) {
 
 	// 每个漂移字段单独变化都必须改变 hash。
 	cases := map[string]func(*Spec){
-		"SystemPrompt": func(s *Spec) { s.SystemPrompt = "p2" },
-		"Cwd":          func(s *Spec) { s.Cwd = "/other" },
-		"ModelAlias":   func(s *Spec) { s.ModelAlias = "m2" },
-		"ToolProfile":  func(s *Spec) { s.ToolProfile = "coding" },
-		"AllowedTools": func(s *Spec) { s.AllowedTools = ToolsAllow("Read") },
-		"MaxRunTokens": func(s *Spec) { s.MaxRunTokens = 101 },
-		"App":          func(s *Spec) { s.App = "claimed:x" },
-		"AppRef":       func(s *Spec) { s.AppRef = "ref-2" },
+		"SystemPrompt":     func(s *Spec) { s.SystemPrompt = "p2" },
+		"Cwd":              func(s *Spec) { s.Cwd = "/other" },
+		"ModelAlias":       func(s *Spec) { s.ModelAlias = "m2" },
+		"ToolProfile":      func(s *Spec) { s.ToolProfile = "coding" },
+		"AllowedTools":     func(s *Spec) { s.AllowedTools = ToolsAllow("Read") },
+		"MaxRunTokens":     func(s *Spec) { s.MaxRunTokens = 101 },
+		"App":              func(s *Spec) { s.App = "claimed:x" },
+		"AppRef":           func(s *Spec) { s.AppRef = "ref-2" },
+		"SubagentApproval": func(s *Spec) { v := false; s.SubagentApproval = &v },
 	}
 	for name, mutate := range cases {
 		changed := base

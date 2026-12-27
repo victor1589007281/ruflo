@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/sessionapi"
+	"github.com/anthropic/claude-go/pkg/tool"
 )
 
 // Worker 状态常量。
@@ -74,6 +75,9 @@ type IncomingMessage struct {
 	RequireWorktree bool
 	// ModelAlias 新 worker 的模型覆盖 (可选)。
 	ModelAlias string
+	// Attachments 结构化附件 (图片/文本/引用)。带附件时 Router 不把它注入
+	// steer 通道, 而是独立排进 inbox 保留多模态块。
+	Attachments []sessionapi.Attachment
 	// Delivery 已命中已有 worker 时的投递偏好 (可选):
 	// "" = 默认 (在跑 steer, 空闲 new_turn); "queue" = 粘住该 worker 但排进 inbox
 	// 作为独立下一轮执行 (有独立的 turn_started / turn_ended / messageId, 不与在跑回合混流);
@@ -94,65 +98,73 @@ type SubmissionResult struct {
 
 // SessionEvent 会话级 SSE 的一条事件 (多 worker 复用一条流)。
 type SessionEvent struct {
-	Seq       int       `json:"seq"`
-	Kind      string    `json:"kind"`
-	SessionID string    `json:"sessionId,omitempty"`
-	WorkerID  string    `json:"workerId,omitempty"`
-	MessageID string    `json:"messageId,omitempty"`
-	Mode      string    `json:"mode,omitempty"`
-	Text      string    `json:"text,omitempty"`
-	Tool      string    `json:"tool,omitempty"`
-	Input     string    `json:"input,omitempty"`
-	Result    string    `json:"result,omitempty"`
-	Status    string    `json:"status,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	At        time.Time `json:"at"`
+	Seq         int                           `json:"seq"`
+	Kind        string                        `json:"kind"`
+	SessionID   string                        `json:"sessionId,omitempty"`
+	WorkerID    string                        `json:"workerId,omitempty"`
+	MessageID   string                        `json:"messageId,omitempty"`
+	Mode        string                        `json:"mode,omitempty"`
+	Text        string                        `json:"text,omitempty"`
+	Tool        string                        `json:"tool,omitempty"`
+	Input       string                        `json:"input,omitempty"`
+	Result      string                        `json:"result,omitempty"`
+	Status      string                        `json:"status,omitempty"`
+	Error       string                        `json:"error,omitempty"`
+	Interaction *sessionapi.WorkerInteraction `json:"interaction,omitempty"`
+	At          time.Time                     `json:"at"`
 }
 
 // 事件 kind 常量。
 const (
-	EvWorkerSpawned  = "worker_spawned"
-	EvRouteDecided   = "route_decided"
-	EvInboxAppended  = "inbox_appended"
-	EvSteerInjected  = "steer_injected"
-	EvSteerConsumed  = "steer_consumed"
-	EvSteerReclaimed = "steer_reclaimed"
-	EvTurnStarted    = "turn_started"
-	EvDelta          = "delta"
-	EvThinking       = "thinking"
-	EvToolStart      = "tool_start"
-	EvToolDone       = "tool_done"
-	EvTurnEnded      = "turn_ended"
-	EvWorkerStopped  = "worker_stopped"
-	EvIntegration    = "integration"
-	EvStreamReset    = "stream_reset"
-	EvError          = "error"
+	EvWorkerSpawned      = "worker_spawned"
+	EvRouteDecided       = "route_decided"
+	EvInboxAppended      = "inbox_appended"
+	EvSteerInjected      = "steer_injected"
+	EvSteerConsumed      = "steer_consumed"
+	EvSteerReclaimed     = "steer_reclaimed"
+	EvTurnStarted        = "turn_started"
+	EvDelta              = "delta"
+	EvThinking           = "thinking"
+	EvToolStart          = "tool_start"
+	EvToolDone           = "tool_done"
+	EvTurnEnded          = "turn_ended"
+	EvPermissionRequest  = "permission_request"
+	EvPermissionResolved = "permission_resolved"
+	EvQuestionRequest    = "question_request"
+	EvQuestionResolved   = "question_resolved"
+	EvWorkerStopped      = "worker_stopped"
+	EvIntegration        = "integration"
+	EvStreamReset        = "stream_reset"
+	EvError              = "error"
 )
 
 // LedgerEntry 一条消息在账本里的记录 (持久状态机)。
 type LedgerEntry struct {
-	MessageID  string    `json:"messageId"`
-	Text       string    `json:"text,omitempty"`
-	From       string    `json:"from,omitempty"`
-	WorkerID   string    `json:"workerId"`
-	State      string    `json:"state"` // pending | steered | inbox | delivered | running | done | failed | cancelled
-	Mode       string    `json:"mode,omitempty"`
-	EnqueuedAt time.Time `json:"enqueuedAt"`
-	UpdatedAt  time.Time `json:"updatedAt"`
-	ReplyTo    string    `json:"replyTo,omitempty"`
-	ThreadID   string    `json:"threadId,omitempty"`
+	MessageID   string                  `json:"messageId"`
+	Text        string                  `json:"text,omitempty"`
+	From        string                  `json:"from,omitempty"`
+	WorkerID    string                  `json:"workerId"`
+	State       string                  `json:"state"` // pending | steered | inbox | delivered | running | done | failed | cancelled
+	Mode        string                  `json:"mode,omitempty"`
+	EnqueuedAt  time.Time               `json:"enqueuedAt"`
+	UpdatedAt   time.Time               `json:"updatedAt"`
+	ReplyTo     string                  `json:"replyTo,omitempty"`
+	ThreadID    string                  `json:"threadId,omitempty"`
+	Attachments []sessionapi.Attachment `json:"attachments,omitempty"`
 }
 
 // 消息状态常量。
 const (
-	MsgPending   = "pending"
-	MsgSteered   = "steered"   // 已注入 InjectQueue, 等轮次边界
-	MsgInbox     = "inbox"     // 在持久 FIFO 里
-	MsgDelivered = "delivered" // turn 已开跑
-	MsgRunning   = "running"
-	MsgDone      = "done"
-	MsgFailed    = "failed"
-	MsgCancelled = "cancelled"
+	MsgPending          = "pending"
+	MsgSteered          = "steered"   // 已注入 InjectQueue, 等轮次边界
+	MsgInbox            = "inbox"     // 在持久 FIFO 里
+	MsgDelivered        = "delivered" // turn 已开跑
+	MsgRunning          = "running"
+	MsgDone             = "done"
+	MsgFailed           = "failed"
+	MsgInterrupted      = "interrupted"       // 进程重启/中断: 正在执行的 turn 无法恢复, fail-closed
+	MsgInterruptedAcked = "interrupted_acked" // 用户已忽略中断现场 (不再出现在 recovery)
+	MsgCancelled        = "cancelled"
 )
 
 // WorktreeView worker 的 worktree 视图 (嵌入 WorkerInfo)。
@@ -166,17 +178,19 @@ type WorktreeView struct {
 
 // WorkerInfo 监控面的一名 worker。
 type WorkerInfo struct {
-	WorkerID    string        `json:"workerId"`
-	SessionID   string        `json:"sessionId"`
-	State       string        `json:"state"`
-	CreatedAt   time.Time     `json:"createdAt"`
-	LastActive  time.Time     `json:"lastActive"`
-	Turns       int           `json:"turns"`
-	InboxLen    int           `json:"inboxLen"`
-	CurrentMsg  string        `json:"currentMessageId,omitempty"`
-	Worktree    *WorktreeView `json:"worktree,omitempty"`
-	TouchedFile int           `json:"touchedFiles"`
-	ModelAlias  string        `json:"modelAlias,omitempty"`
+	WorkerID     string                         `json:"workerId"`
+	SessionID    string                         `json:"sessionId"`
+	State        string                         `json:"state"`
+	CreatedAt    time.Time                      `json:"createdAt"`
+	LastActive   time.Time                      `json:"lastActive"`
+	Turns        int                            `json:"turns"`
+	InboxLen     int                            `json:"inboxLen"`
+	CurrentMsg   string                         `json:"currentMessageId,omitempty"`
+	Worktree     *WorktreeView                  `json:"worktree,omitempty"`
+	TouchedFile  int                            `json:"touchedFiles"`
+	ModelAlias   string                         `json:"modelAlias,omitempty"`
+	Pending      []sessionapi.WorkerInteraction `json:"pending,omitempty"`
+	PendingCount int                            `json:"pendingCount,omitempty"`
 }
 
 // Candidate 分类器候选 worker。
@@ -200,6 +214,10 @@ type WorkerMeta struct {
 	SessionID    string
 	WorktreePath string // "" = 主仓
 	ModelAlias   string
+	// Interactor / Confirmation: 本 worker 的权限审批与 AskUserQuestion 交互桥。
+	// nil = 不启用桥 (例如没有装配到宿主交互通道的场景)。
+	Interactor   tool.Interactor
+	Confirmation tool.ConfirmationChecker
 }
 
 // Runtime 一个 worker 的执行体。由 pkg/feishu 实现 (每 worker 一个独立 Session)。
@@ -220,6 +238,12 @@ type Runtime interface {
 	Summary() string
 	// Close 释放底层会话资源 (不删 worktree)。
 	Close()
+}
+
+// RuntimeInput 可选执行体能力: 支持结构化附件 (多模态块) 的 turn 入口。
+// 实现它时 Router 优先调用 RunStreamInput; 未实现时回落到 Runtime.RunStream。
+type RuntimeInput interface {
+	RunStreamInput(ctx context.Context, text string, attachments []sessionapi.Attachment, emit func(sessionapi.Event)) (string, error)
 }
 
 // InjectedLeftover ReclaimLeftovers 的条目 (与 engine.InjectedMessage 同形,

@@ -101,6 +101,11 @@ type Spec struct {
 	// 调用方需要显式声明 bypass 等档位, 否则 Bash/写入工具会停在权限确认。
 	PermissionMode string `json:"permissionMode,omitempty"`
 
+	// SubagentApproval 是否允许子代理的权限审批 / AskUserQuestion 冒泡到会话交互桥
+	// (默认 true; 显式 false = 子代理不弹卡片, 按非交互拒绝)。与 RC SessionConfig
+	// 同名同义; 只影响交互桥, 不改变工具权限模式。
+	SubagentApproval *bool `json:"subagentApproval,omitempty"`
+
 	// ExecutionTrack 指定 webapp 侧 claude-go 执行轨道: "bunny" (多 worker 粘性并发)
 	// 或 "rc" (Remote Control 单会话串行)。空 = 由 webapp 默认策略决定。
 	// 与 Backend/Template 一样属于外部执行器寻址信息, 不参与 SpecHash。
@@ -623,6 +628,16 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "id 不能为空")
 			return
 		}
+		// P4 fail-closed: bunny (多 worker 进程内执行体) 目前只支持 native 执行器。
+		// claude-cli 外部执行器是 RC 单会话 runner 契约 (pkg/remotecontrol)，
+		// 不能套到每 worker 独立会话的 bunny 上；显式拒绝而不是静默忽略。
+		if strings.EqualFold(strings.TrimSpace(sp.ExecutionTrack), "bunny") {
+			executor := strings.ToLower(strings.TrimSpace(sp.Executor))
+			if executor != "" && executor != "native" {
+				writeErr(w, http.StatusBadRequest, "bunny 执行轨道目前只支持 native 执行器，不支持 executor="+strings.TrimSpace(sp.Executor)+"（claude-cli 仅 RC 轨道可用）")
+				return
+			}
+		}
 		if mode == "create_only" {
 			expectedHash := SpecHash(sp)
 			var created bool
@@ -747,7 +762,14 @@ func (s *Server) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusNotFound, err.Error())
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"workers": infos})
+			out := map[string]any{"workers": infos}
+			if rh, ok := wh.(WorkerRecoveryHost); ok {
+				out["latestSeq"] = rh.WorkerLatestSeq(id)
+				if rec, rerr := rh.WorkerRecovery(id); rerr == nil && rec != nil {
+					out["recovery"] = rec
+				}
+			}
+			writeJSON(w, http.StatusOK, out)
 			return
 		}
 		s.handleWorkers(w, r, wh, id, sub[1:])

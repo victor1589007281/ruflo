@@ -149,3 +149,71 @@ func (l *MessageLedger) Recent(n int) []LedgerEntry {
 	}
 	return out
 }
+
+// newEventMuxFrom 用持久化的事件尾巴与 seq 恢复 mux。
+// seq 是会话级单调编号, 恢复后新事件必须从旧 seq 继续递增, 否则客户端按
+// after=seq 重连会把旧帧重复处理或永久漏帧。
+func newEventMuxFrom(events []SessionEvent, seq int) *EventMux {
+	m := newEventMux()
+	if len(events) > maxEventsPerSession {
+		events = events[len(events)-maxEventsPerSession:]
+	}
+	m.events = append(m.events, events...)
+	m.seq = seq
+	if n := len(m.events); n > 0 && m.events[n-1].Seq > m.seq {
+		m.seq = m.events[n-1].Seq
+	}
+	return m
+}
+
+// Tail 最近 n 条事件 (持久化用; 不改变内存缓冲)。
+func (m *EventMux) Tail(n int) []SessionEvent {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n <= 0 || len(m.events) == 0 {
+		return nil
+	}
+	start := len(m.events) - n
+	if start < 0 {
+		start = 0
+	}
+	out := make([]SessionEvent, len(m.events)-start)
+	copy(out, m.events[start:])
+	return out
+}
+
+// All 账本全部条目 (按登记顺序拷贝; 持久化用)。
+func (l *MessageLedger) All() []LedgerEntry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]LedgerEntry, 0, len(l.order))
+	for _, id := range l.order {
+		if e, ok := l.entries[id]; ok {
+			out = append(out, *e)
+		}
+	}
+	return out
+}
+
+// restoreMessageLedger 用持久化条目重建账本。
+func restoreMessageLedger(entries []LedgerEntry) *MessageLedger {
+	l := newMessageLedger()
+	for i := range entries {
+		e := entries[i]
+		if e.MessageID == "" {
+			continue
+		}
+		if _, exists := l.entries[e.MessageID]; !exists {
+			l.order = append(l.order, e.MessageID)
+		}
+		cp := e
+		l.entries[e.MessageID] = &cp
+	}
+	if len(l.order) > 500 {
+		for _, id := range l.order[:len(l.order)-500] {
+			delete(l.entries, id)
+		}
+		l.order = l.order[len(l.order)-500:]
+	}
+	return l
+}
