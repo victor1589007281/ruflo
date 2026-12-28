@@ -801,6 +801,16 @@ func (p *detachedProxy) SetBudgetContract(b *budget.Contract) {
 	p.mu.Unlock()
 }
 
+// SetToolConfig 热更新下发给 supervisor 的工具档位/白名单/角色名。
+// 后续 turn 命令会携带 currentConfig，由 supervisor 侧 ensureSpec 同步到会话 Spec。
+func (p *detachedProxy) SetToolConfig(toolProfile string, allowedTools *[]string, agentName string) {
+	p.mu.Lock()
+	p.cfg.ToolProfile = strings.TrimSpace(toolProfile)
+	p.cfg.AllowedTools = cloneRCAllowedTools(allowedTools)
+	p.cfg.AgentName = strings.TrimSpace(agentName)
+	p.mu.Unlock()
+}
+
 func (p *detachedProxy) Inject(messageID, text string) bool {
 	err := p.writeCommandLine(map[string]any{
 		"cmd":       "inject",

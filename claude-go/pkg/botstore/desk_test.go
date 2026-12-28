@@ -862,6 +862,9 @@ func TestBootstrapSnapshotAndEmptySlices(t *testing.T) {
 	if len(data.Messages) != 50 {
 		t.Fatalf("Bootstrap messages len=%d, want 50", len(data.Messages))
 	}
+	if !data.MessagesHasMore {
+		t.Fatal("Bootstrap with 55 chat rows should report messagesHasMore=true")
+	}
 	for i := 1; i < len(data.Messages); i++ {
 		if data.Messages[i].Seq <= data.Messages[i-1].Seq {
 			t.Fatal("Bootstrap messages not ascending by seq")
@@ -959,5 +962,50 @@ func TestConcurrentMixedReadWriteNoDeadlock(t *testing.T) {
 		if err != nil {
 			t.Fatalf("concurrent mixed IO error: %v (ctx=%v)", err, ctx.Err())
 		}
+	}
+}
+
+func TestBootstrapWithLimitPaginationMetadata(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	uid := "u_boot_limit"
+	for i := 0; i < 12; i++ {
+		if _, err := s.AppendChat(ctx, uid, &botcontract.ChatMessage{
+			Role: "user", Kind: "text", Text: fmt.Sprintf("m%d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	page5, _, err := s.BootstrapWithLimit(ctx, uid, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page5.Messages) != 5 || !page5.MessagesHasMore {
+		t.Fatalf("limit=5: len=%d hasMore=%v", len(page5.Messages), page5.MessagesHasMore)
+	}
+	if page5.Messages[0].Text != "m7" || page5.Messages[4].Text != "m11" {
+		t.Fatalf("limit=5: expected latest page m7..m11, got %q..%q", page5.Messages[0].Text, page5.Messages[4].Text)
+	}
+	for i := 1; i < len(page5.Messages); i++ {
+		if page5.Messages[i].Seq <= page5.Messages[i-1].Seq {
+			t.Fatal("limit=5 messages not ascending by seq")
+		}
+	}
+
+	exact, _, err := s.BootstrapWithLimit(ctx, uid, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(exact.Messages) != 12 || exact.MessagesHasMore {
+		t.Fatalf("limit=12 exact: len=%d hasMore=%v", len(exact.Messages), exact.MessagesHasMore)
+	}
+
+	def, _, err := s.Bootstrap(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(def.Messages) != 12 || def.MessagesHasMore {
+		t.Fatalf("default Bootstrap: len=%d hasMore=%v", len(def.Messages), def.MessagesHasMore)
 	}
 }

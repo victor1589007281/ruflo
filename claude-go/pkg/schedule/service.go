@@ -1142,7 +1142,7 @@ func hasNonEmptyTarget(t Target) bool {
 }
 
 func hasNonEmptyPolicy(p Policy) bool {
-	return p.ExecutorType != "" || p.AgentName != "" || p.ModelAlias != "" || p.MaxTurns != 0 || p.MaxTokens != 0 || p.TimeoutSec != 0 || p.SessionPolicy != "" || p.OneShot || p.Budget != nil
+	return p.ExecutorType != "" || p.AgentName != "" || p.ModelAlias != "" || p.MaxTurns != 0 || p.MaxTokens != 0 || p.TimeoutSec != 0 || p.SessionPolicy != "" || p.OneShot || p.ToolProfile != "" || len(p.AllowedTools) > 0 || p.Budget != nil
 }
 
 // runCancelFields 计算 task_runs.cancel_reason / cancel_source。

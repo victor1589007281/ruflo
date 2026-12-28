@@ -105,16 +105,7 @@ func newNativeRunnerWithStreamer(deps RunnerDeps, cfg SessionConfig, st nativeSt
 }
 
 func nativeNormalizeConfig(cfg SessionConfig) SessionConfig {
-	if cfg.RunnerMode == "" {
-		cfg.RunnerMode = RunnerModeInProcess
-	}
-	if cfg.Executor == "" {
-		cfg.Executor = ExecutorNative
-	}
-	if cfg.PermMode == "" {
-		cfg.PermMode = "default"
-	}
-	return cfg
+	return turnNormalizeConfig(cfg)
 }
 
 // Start 标记执行器已启动（进程内模式无需拉子进程，也绝不调 Host.Ensure 卸载活会话）。
@@ -496,6 +487,15 @@ func (r *NativeRunner) SetBudgetLimits(maxTurns, maxTokens int) {
 	}
 	r.cfg.MaxTurns = maxTurns
 	r.cfg.MaxTokens = maxTokens
+}
+
+// SetToolConfig 热更新执行器的工具档位/白名单/角色名（下一次建会话时读取）。
+func (r *NativeRunner) SetToolConfig(toolProfile string, allowedTools *[]string, agentName string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cfg.ToolProfile = strings.TrimSpace(toolProfile)
+	r.cfg.AllowedTools = cloneRCAllowedTools(allowedTools)
+	r.cfg.AgentName = strings.TrimSpace(agentName)
 }
 
 // Health 报告执行器健康信息。

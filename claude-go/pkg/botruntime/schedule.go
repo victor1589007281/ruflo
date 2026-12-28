@@ -40,6 +40,8 @@ type ScheduledTaskInput struct {
 	MaxTokens     int              `json:"maxTokens"`
 	TimeoutSec    int              `json:"timeoutSec"`
 	SessionPolicy string           `json:"sessionPolicy"`
+	ToolProfile   string           `json:"toolProfile,omitempty"`
+	AllowedTools  []string         `json:"allowedTools,omitempty"`
 	ReportMode    string           `json:"reportMode"`
 	ExternalID    string           `json:"externalId"`
 	RunKey        string           `json:"runKey"`
@@ -319,6 +321,8 @@ func (r *Runtime) execScheduledBotDispatch(ctx context.Context, userID string, i
 		TimeoutSec:    dispatchTimeoutSec,
 		Budget:        cloneBudgetContract(in.Budget),
 		SessionPolicy: in.SessionPolicy,
+		ToolProfile:   in.ToolProfile,
+		AllowedTools:  append([]string(nil), in.AllowedTools...),
 		PermMode:      permMode,
 		OneShot:       botcontract.OneShotConfig{Enabled: in.OneShot},
 	}

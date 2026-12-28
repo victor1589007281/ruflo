@@ -50,6 +50,8 @@ func (e *scheduleBotExecutor) Execute(ctx context.Context, task schedule.Task, r
 		TimeoutSec:    task.Policy.TimeoutSec,
 		Budget:        task.Policy.Budget,
 		SessionPolicy: task.Policy.SessionPolicy,
+		ToolProfile:   task.Policy.ToolProfile,
+		AllowedTools:  task.Policy.AllowedTools,
 		ReportMode:    task.Target.ReportMode,
 		ExternalID:    firstNonEmpty(task.ExternalID, task.ID),
 		RunKey:        run.RunKey,

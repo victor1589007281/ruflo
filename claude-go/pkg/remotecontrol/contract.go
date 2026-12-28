@@ -106,18 +106,18 @@ const (
 )
 
 var (
-	ErrNotPending        = errors.New("rc: pending item not found or already resolved")
-	ErrNotFound          = errors.New("rc: session or resource not found")
-	ErrForbidden         = errors.New("rc: forbidden")
-	ErrInvalidInput      = errors.New("rc: invalid input")
-	ErrConflict          = errors.New("rc: conflict")
-	ErrHandoffInProgress = errors.New("rc: handoff_in_progress")
-	ErrWorkersActive     = errors.New("rc: workers_active")
-	ErrRunnerActive      = errors.New("rc: runner busy")
-	ErrTooManyConns      = errors.New("rc: too many sse connections")
-	ErrRateLimited       = errors.New("rc: rate limited")
-	ErrRCDisabled        = errors.New("rc: disabled")
-	ErrTurnMismatch      = errors.New("rc: turn_mismatch")
+	ErrNotPending          = errors.New("rc: pending item not found or already resolved")
+	ErrNotFound            = errors.New("rc: session or resource not found")
+	ErrForbidden           = errors.New("rc: forbidden")
+	ErrInvalidInput        = errors.New("rc: invalid input")
+	ErrConflict            = errors.New("rc: conflict")
+	ErrHandoffInProgress   = errors.New("rc: handoff_in_progress")
+	ErrWorkersActive       = errors.New("rc: workers_active")
+	ErrRunnerActive        = errors.New("rc: runner busy")
+	ErrTooManyConns        = errors.New("rc: too many sse connections")
+	ErrRateLimited         = errors.New("rc: rate limited")
+	ErrRCDisabled          = errors.New("rc: disabled")
+	ErrTurnMismatch        = errors.New("rc: turn_mismatch")
 	ErrInvalidCancelReason = errors.New("invalid_cancel_reason")
 )
 
@@ -168,13 +168,16 @@ type Frame struct {
 // ---------------------------------------------------------------------------
 
 type SessionConfig struct {
-	Model            string `json:"model,omitempty"`
-	PermMode         string `json:"permMode,omitempty"`
-	Cwd              string `json:"cwd,omitempty"`
-	RunnerMode       string `json:"runnerMode"`                 // "inprocess"|"detached"（默认 inprocess）
-	Executor         string `json:"executor"`                   // "native"|"claude-cli"（默认 native）
-	SubagentApproval *bool  `json:"subagentApproval,omitempty"` // 默认 true
-	AgentInterop     bool   `json:"agentInterop"`
+	Model            string           `json:"model,omitempty"`
+	PermMode         string           `json:"permMode,omitempty"`
+	Cwd              string           `json:"cwd,omitempty"`
+	RunnerMode       string           `json:"runnerMode"`                 // "inprocess"|"detached"（默认 inprocess）
+	Executor         string           `json:"executor"`                   // "native"|"claude-cli"（默认 native）
+	SubagentApproval *bool            `json:"subagentApproval,omitempty"` // 默认 true
+	AgentInterop     bool             `json:"agentInterop"`
+	ToolProfile      string           `json:"toolProfile,omitempty"`
+	AllowedTools     *[]string        `json:"allowedTools,omitempty"` // nil=不覆盖，&[]=禁用全部工具白名单
+	AgentName        string           `json:"agentName,omitempty"`
 	MaxTurns         int              `json:"maxTurns,omitempty"`  // 单轮最大模型轮数，<=0 不限
 	MaxTokens        int              `json:"maxTokens,omitempty"` // run 级累计 token 预算，<=0 不限（兼容 maxRunTokens 输入别名）
 	AutoPlan         *bool            `json:"autoPlan,omitempty"`  // 显式 false 时禁止复杂度自判断自动进入只读规划；nil 保持上游默认
@@ -226,14 +229,14 @@ type Attachment struct {
 }
 
 type OutboxItem struct {
-	ItemID      string       `json:"itemId"`
-	TurnID      string       `json:"turnId"`
-	Text        string       `json:"text"`
-	TurnKey     string       `json:"turnKey,omitempty"`
-	MessageID   string       `json:"messageId,omitempty"` // steer 回收幂等键
-	Attachments []Attachment `json:"attachments,omitempty"`
+	ItemID      string           `json:"itemId"`
+	TurnID      string           `json:"turnId"`
+	Text        string           `json:"text"`
+	TurnKey     string           `json:"turnKey,omitempty"`
+	MessageID   string           `json:"messageId,omitempty"` // steer 回收幂等键
+	Attachments []Attachment     `json:"attachments,omitempty"`
 	EnqueuedAt  time.Time        `json:"enqueuedAt"`
-	Status      string           `json:"status"` // queued|running|done|cancelled
+	Status      string           `json:"status"`           // queued|running|done|cancelled
 	Budget      *budget.Contract `json:"budget,omitempty"` // 本回合显式预算覆盖（随 detached 命令透传）
 }
 
@@ -374,14 +377,14 @@ func DefaultPersistedState(sessionID string) *PersistedState {
 		Version:           StateVersion,
 		RCContractVersion: RCContractVersion,
 		SessionID:         sessionID,
-		Phase:            PhaseIdle,
-		Pending:          []PendingItem{},
-		PendingQuestions: []PendingItem{},
-		Outbox:           []OutboxItem{},
-		AllowRules:       []AllowRule{},
-		TurnKeys:         map[string]TurnKeyRecord{},
-		OwnerTrack:       TrackClaudeGo,
-		Activity:         ActivityState{Tasks: []TaskActivity{}},
+		Phase:             PhaseIdle,
+		Pending:           []PendingItem{},
+		PendingQuestions:  []PendingItem{},
+		Outbox:            []OutboxItem{},
+		AllowRules:        []AllowRule{},
+		TurnKeys:          map[string]TurnKeyRecord{},
+		OwnerTrack:        TrackClaudeGo,
+		Activity:          ActivityState{Tasks: []TaskActivity{}},
 		Config: SessionConfig{
 			RunnerMode: RunnerModeInProcess,
 			Executor:   ExecutorNative,
@@ -403,14 +406,17 @@ type PostMessageResult struct {
 }
 
 type ConfigPatch struct {
-	Model            *string `json:"model,omitempty"`
-	PermMode         *string `json:"permMode,omitempty"`
-	Cwd              *string `json:"cwd,omitempty"`
-	RunnerMode       *string `json:"runnerMode,omitempty"`
-	Executor         *string `json:"executor,omitempty"`
-	SubagentApproval *bool   `json:"subagentApproval,omitempty"`
-	AgentInterop     *bool   `json:"agentInterop,omitempty"`
-	ClearAllowRules  bool    `json:"clearAllowRules,omitempty"`
+	Model            *string          `json:"model,omitempty"`
+	PermMode         *string          `json:"permMode,omitempty"`
+	Cwd              *string          `json:"cwd,omitempty"`
+	RunnerMode       *string          `json:"runnerMode,omitempty"`
+	Executor         *string          `json:"executor,omitempty"`
+	SubagentApproval *bool            `json:"subagentApproval,omitempty"`
+	AgentInterop     *bool            `json:"agentInterop,omitempty"`
+	ToolProfile      *string          `json:"toolProfile,omitempty"`
+	AllowedTools     *[]string        `json:"allowedTools,omitempty"`
+	AgentName        *string          `json:"agentName,omitempty"`
+	ClearAllowRules  bool             `json:"clearAllowRules,omitempty"`
 	MaxTurns         *int             `json:"maxTurns,omitempty"`  // 0 表示清除覆盖恢复 inherit
 	MaxTokens        *int             `json:"maxTokens,omitempty"` // run 级累计 token 预算；<=0 恢复不限（兼容 maxRunTokens 输入别名）
 	AutoPlan         *bool            `json:"autoPlan,omitempty"`  // 显式 false 禁止自动进入只读规划，true 恢复
@@ -484,10 +490,10 @@ type InterruptRequest struct {
 
 // InterruptResult 是 /rc/interrupt 的结构化结果。
 type InterruptResult struct {
-	Acked      bool   `json:"acked"`
-	AlreadyIdle bool  `json:"alreadyIdle"`
-	TurnID     string `json:"turnId,omitempty"`
-	Reason     string `json:"reason,omitempty"`
+	Acked       bool   `json:"acked"`
+	AlreadyIdle bool   `json:"alreadyIdle"`
+	TurnID      string `json:"turnId,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 // 内部桥 DTO（独立 loopback listener 上使用）。

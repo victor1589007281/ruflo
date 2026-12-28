@@ -51,7 +51,16 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	// bootstrap 前先投影最新观测（带 recover 保护），保证首次桌面加载即见最新状态。
 	s.project(ctx, uid)
 
-	data, seq, err := s.store.Bootstrap(ctx, uid)
+	limit := 50
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	data, seq, err := s.store.BootstrapWithLimit(ctx, uid, limit)
 	if err != nil {
 		writeJSONStatus(w, http.StatusInternalServerError, botcontract.ErrorResponse{Error: err.Error()})
 		return

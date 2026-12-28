@@ -361,6 +361,8 @@ type BootstrapData struct {
 	Focus         FocusState    `json:"focus"`
 	Wakeups       []Wakeup      `json:"wakeups"`
 	Messages      []ChatMessage `json:"messages"`
+	// MessagesHasMore 为 true 表示 messages 之前还有更早的聊天记录（前端按 limit 懒加载时用）。
+	MessagesHasMore bool `json:"messagesHasMore"`
 }
 
 // ── HTTP 请求/响应 DTO（botapi 与 webapp BFF / 前端共用） ──────────────────────

@@ -1252,10 +1252,11 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 
 	now := t.nowFn()
 	var (
-		appliedCfg          *SessionConfig
-		rebuildAfterPending bool
-		requeued            []OutboxItem
-		skipUpdate          bool
+		appliedCfg           *SessionConfig
+		rebuildAfterPending  bool
+		syncSpecAfterPending bool
+		requeued             []OutboxItem
+		skipUpdate           bool
 	)
 
 	_, uerr := t.deps.Store.Update(func(s *PersistedState) {
@@ -1368,6 +1369,9 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 			if next.Model != prev.Model || next.Executor != prev.Executor || next.RunnerMode != prev.RunnerMode || next.Cwd != prev.Cwd {
 				rebuildAfterPending = true
 			}
+			if next.Model != prev.Model || next.Cwd != prev.Cwd || rcToolConfigChanged(prev, next) {
+				syncSpecAfterPending = true
+			}
 			cp := next
 			appliedCfg = &cp
 		}
@@ -1384,12 +1388,18 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 	// 持久化已全部完成：下面才发布 canonical 帧。
 	if appliedCfg != nil {
 		t.applyRuntimeConfig(context.Background(), *appliedCfg, rebuildAfterPending)
+		if syncSpecAfterPending {
+			t.syncSpecConfig(*appliedCfg)
+		}
 		t.publish(MsgConfigApplied, map[string]any{
-			"config":     *appliedCfg,
-			"permMode":   appliedCfg.PermMode,
-			"model":      appliedCfg.Model,
-			"runnerMode": appliedCfg.RunnerMode,
-			"executor":   appliedCfg.Executor,
+			"config":       *appliedCfg,
+			"permMode":     appliedCfg.PermMode,
+			"model":        appliedCfg.Model,
+			"runnerMode":   appliedCfg.RunnerMode,
+			"executor":     appliedCfg.Executor,
+			"toolProfile":  appliedCfg.ToolProfile,
+			"allowedTools": appliedCfg.AllowedTools,
+			"agentName":    appliedCfg.AgentName,
 		})
 	}
 

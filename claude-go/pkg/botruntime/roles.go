@@ -1114,6 +1114,7 @@ func buildNativeMigrationSpec(sessID string, sub botcontract.Subject, m roleMeta
 		ToolProfile:   m.ToolProfile,
 		AllowedTools:  append([]string(nil), m.AllowedTools...),
 	}
+	req.ToolProfile = resolveEffectiveRoleToolProfile("", nil, req.AgentName, req.ToolProfile, req.AllowedTools)
 	base := buildRoleWorkerSpec(sessID, req, sub.Key, m.ModelAlias, cwd, false, false)
 	base.PermissionMode = permMode
 	base.RoleKey = sub.Key

@@ -170,6 +170,10 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 	}
 
 	// 合并角色固定执行配置（bot_role_meta）：req 显式给出的字段优先，未给出的取角色持久配置。
+	// 先快照本次请求显式声明的工具档位/白名单，合并后再做最终解析，避免角色历史默认 coding
+	// 盖住 agent 资产（如 research-scout → research）或本次显式 research 声明。
+	requestedToolProfile := normalizeValidRoleToolProfile(req.ToolProfile)
+	requestedAllowedTools := append([]string(nil), req.AllowedTools...)
 	roleMeta, _ := r.loadRoleMeta(ctx, userID, subjectKey)
 	if roleMeta != nil {
 		if strings.TrimSpace(req.ExecutorType) == "" {
@@ -209,6 +213,8 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 			req.Cwd = cwd
 		}
 	}
+
+	req.ToolProfile = resolveEffectiveRoleToolProfile(requestedToolProfile, requestedAllowedTools, req.AgentName, req.ToolProfile, req.AllowedTools)
 
 	execType := strings.ToLower(strings.TrimSpace(req.ExecutorType))
 	isOneShot := req.IsOneShot() || execType == "oneshot_agent"
@@ -379,9 +385,6 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 		spec = buildRoleWorkerSpec(sessionID, req, subjectKey, r.explicitDispatchModel(req), cwd, freshSession, isWebappClaudeRole)
 		spec.PermissionMode = resolveRolePermMode(req.PermMode, isWebappClaudeRole, r.cfg.PermissionMode)
 		spec.AllowedTools = mergeRoleAllowedTools(req.AllowedTools)
-		if spec.ToolProfile == "" {
-			spec.ToolProfile = resolveRoleToolProfile(spec.AllowedTools)
-		}
 		if spec.Executor == "native" {
 			r.markNativeSession(sessionID)
 		} else {

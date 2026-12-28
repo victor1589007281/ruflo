@@ -369,7 +369,14 @@ func (h *detachedNativeHost) ensureSpec(cfg SessionConfig, ownerApp, ownerKey st
 	if host == nil {
 		return
 	}
-	if _, err := host.Get(h.sessionID); err == nil {
+	existing, err := host.Get(h.sessionID)
+	if err == nil {
+		next := existing
+		if applyRCToolConfigToSpec(&next, cfg) {
+			if eerr := host.Ensure(next); eerr != nil {
+				h.logf("remotecontrol: native detached sync tool Spec failed: %s", cliSanitizeLogLine(eerr.Error()))
+			}
+		}
 		return
 	} else if !errors.Is(err, sessionapi.ErrNotFound) {
 		return
@@ -388,8 +395,8 @@ func (h *detachedNativeHost) ensureSpec(cfg SessionConfig, ownerApp, ownerKey st
 		OwnerID:     ownerKey,
 		App:         ownerApp,
 	}
+	applyRCToolConfigToSpec(&sp, cfg)
 	expectedHash := sessionapi.SpecHash(sp)
-	var err error
 	if ch, ok := host.(sessionapi.CreateIfAbsentResultHost); ok {
 		_, err = ch.CreateIfAbsentWithResult(sp, expectedHash)
 	} else {

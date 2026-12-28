@@ -2,8 +2,10 @@ package schedule
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/anthropic/claude-go/pkg/budget"
+	"github.com/anthropic/claude-go/pkg/tool/builtin"
 )
 
 // cloneBudget 深拷贝 Budget 契约，避免共享 Value / Effective 指针。
@@ -129,6 +131,11 @@ func normalizePolicyChecked(p Policy, kind string) (Policy, error) {
 	if err := validateFlatPolicyNonNegative(p); err != nil {
 		return p, err
 	}
+	p.ToolProfile = strings.TrimSpace(p.ToolProfile)
+	if p.ToolProfile != "" && !builtin.ValidToolProfile(builtin.ToolProfile(p.ToolProfile)) {
+		return p, badRequestf("invalid toolProfile %q", p.ToolProfile)
+	}
+	p.AllowedTools = normalizePolicyAllowedTools(p.AllowedTools)
 	if p.ExecutorType == "" {
 		p.ExecutorType = "claude_native"
 	}
@@ -162,6 +169,27 @@ func normalizePolicyChecked(p Policy, kind string) (Policy, error) {
 		p.TimeoutSec = defaultTimeoutForKind(kind)
 	}
 	return p, nil
+}
+
+// normalizePolicyAllowedTools 去空白、去重并保持声明顺序；空集合归一为 nil，避免 JSON 里落 [] 噪声。
+func normalizePolicyAllowedTools(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // buildRunBudgetAndProjection 计算单次运行的冻结预算（MergePriority：override > policy > platform_default）

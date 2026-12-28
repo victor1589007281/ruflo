@@ -91,15 +91,19 @@ type Target struct {
 
 // Policy is the JSON "policy" object of TaskDTO (contract §2.3).
 type Policy struct {
-	ExecutorType  string           `json:"executorType"`
-	AgentName     string           `json:"agentName"`
-	ModelAlias    string           `json:"modelAlias"`
-	MaxTurns      int              `json:"maxTurns"`
-	MaxTokens     int              `json:"maxTokens"`
-	TimeoutSec    int              `json:"timeoutSec"`
-	SessionPolicy string           `json:"sessionPolicy"`
-	OneShot       bool             `json:"oneShot"`
-	Budget        *budget.Contract `json:"budget,omitempty"`
+	ExecutorType  string `json:"executorType"`
+	AgentName     string `json:"agentName"`
+	ModelAlias    string `json:"modelAlias"`
+	MaxTurns      int    `json:"maxTurns"`
+	MaxTokens     int    `json:"maxTokens"`
+	TimeoutSec    int    `json:"timeoutSec"`
+	SessionPolicy string `json:"sessionPolicy"`
+	OneShot       bool   `json:"oneShot"`
+	// ToolProfile/AllowedTools 透传到 DispatchRequest，用于钉住角色的工具档位与白名单
+	// （例如行研官 research 档内置 WebSearch/WebFetch）。空表示沿用角色持久配置。
+	ToolProfile  string           `json:"toolProfile,omitempty"`
+	AllowedTools []string         `json:"allowedTools,omitempty"`
+	Budget       *budget.Contract `json:"budget,omitempty"`
 }
 
 // Task is both the domain model passed to Executor and the TaskDTO JSON payload.

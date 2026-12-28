@@ -13,12 +13,51 @@ import (
 	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
 	"github.com/anthropic/claude-go/pkg/termreason"
+	"github.com/anthropic/claude-go/pkg/tool/builtin"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
 // turn_config.go — TurnController 的配置热更、Owner 绑定、Handoff 与 Spec 写入辅助。
 // 不变量：凡修改持久化状态一律先 deps.Store.Update 成功，再 deps.Bus.Publish；
 // Store.Update 闭包内只改 s（纯内存），绝不调用 Store/Bus/Broker/Host 等外部接口。
+
+func normalizeRCAllowedTools(in []string) []string {
+	// 保持非 nil：显式空数组表示「清空白名单（回落 profile 全量工具）」，与 nil「不覆盖」区分。
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, raw := range in {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+func cloneRCAllowedTools(in *[]string) *[]string {
+	if in == nil {
+		return nil
+	}
+	cp := normalizeRCAllowedTools(*in)
+	return &cp
+}
+
+func rcAllowedToolsEqual(a, b *[]string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if len(*a) != len(*b) {
+		return false
+	}
+	for i := range *a {
+		if (*a)[i] != (*b)[i] {
+			return false
+		}
+	}
+	return true
+}
 
 func turnNormalizeConfig(cfg SessionConfig) SessionConfig {
 	if cfg.RunnerMode == "" {
@@ -30,7 +69,51 @@ func turnNormalizeConfig(cfg SessionConfig) SessionConfig {
 	if cfg.PermMode == "" {
 		cfg.PermMode = "default"
 	}
+	cfg.ToolProfile = strings.TrimSpace(cfg.ToolProfile)
+	cfg.AgentName = strings.TrimSpace(cfg.AgentName)
+	if cfg.AllowedTools != nil {
+		cfg.AllowedTools = cloneRCAllowedTools(cfg.AllowedTools)
+	}
 	return cfg
+}
+
+// applyRCToolConfigToSpec 把会话配置里的工具字段镜像到持久化 Spec。
+// cfg 的零值/缺省字段不覆盖 Spec 已有值，避免仅改 model 时抹掉独立迁移的
+// toolProfile/允许工具。显式非 nil 空切片表示清空白名单（Spec.AllowedTools=nil，
+// 回落 ToolProfile 的全量工具），绝不把 sessionapi 的 &[]=禁用全部工具语义暴露给
+// RC 配置，避免 webapp 传空数组清白名单时把会话工具全部禁掉。
+func applyRCToolConfigToSpec(sp *sessionapi.Spec, cfg SessionConfig) bool {
+	changed := false
+	if tp := strings.TrimSpace(cfg.ToolProfile); tp != "" && builtin.ValidToolProfile(builtin.ToolProfile(tp)) {
+		if sp.ToolProfile != tp {
+			sp.ToolProfile = tp
+			changed = true
+		}
+	}
+	if cfg.AllowedTools != nil {
+		norm := normalizeRCAllowedTools(*cfg.AllowedTools)
+		var target *[]string
+		if len(norm) > 0 {
+			target = &norm
+		}
+		if !rcAllowedToolsEqual(sp.AllowedTools, target) {
+			sp.AllowedTools = target
+			changed = true
+		}
+	}
+	if an := strings.TrimSpace(cfg.AgentName); an != "" {
+		if sp.AgentName != an {
+			sp.AgentName = an
+			changed = true
+		}
+	}
+	return changed
+}
+
+func rcToolConfigChanged(prev, next SessionConfig) bool {
+	return strings.TrimSpace(prev.ToolProfile) != strings.TrimSpace(next.ToolProfile) ||
+		!rcAllowedToolsEqual(cloneRCAllowedTools(prev.AllowedTools), cloneRCAllowedTools(next.AllowedTools)) ||
+		strings.TrimSpace(prev.AgentName) != strings.TrimSpace(next.AgentName)
 }
 
 func turnValidateConfig(cfg SessionConfig) error {
@@ -42,6 +125,9 @@ func turnValidateConfig(cfg SessionConfig) error {
 	}
 	if !types.ValidPermissionMode(types.PermissionMode(cfg.PermMode)) {
 		return fmt.Errorf("%w: invalid permMode %q", ErrInvalidInput, cfg.PermMode)
+	}
+	if tp := strings.TrimSpace(cfg.ToolProfile); tp != "" && !builtin.ValidToolProfile(builtin.ToolProfile(tp)) {
+		return fmt.Errorf("%w: invalid toolProfile %q", ErrInvalidInput, cfg.ToolProfile)
 	}
 	if cfg.MaxTurns < 0 {
 		return fmt.Errorf("%w: maxTurns must be >= 0", ErrInvalidInput)
@@ -105,6 +191,27 @@ func turnApplyPatch(base SessionConfig, patch ConfigPatch) (SessionConfig, bool)
 	if patch.AgentInterop != nil && *patch.AgentInterop != out.AgentInterop {
 		out.AgentInterop = *patch.AgentInterop
 		changed = true
+	}
+	if patch.ToolProfile != nil {
+		tp := strings.TrimSpace(*patch.ToolProfile)
+		if tp != out.ToolProfile {
+			out.ToolProfile = tp
+			changed = true
+		}
+	}
+	if patch.AllowedTools != nil {
+		norm := normalizeRCAllowedTools(*patch.AllowedTools)
+		if !rcAllowedToolsEqual(out.AllowedTools, &norm) {
+			out.AllowedTools = &norm
+			changed = true
+		}
+	}
+	if patch.AgentName != nil {
+		an := strings.TrimSpace(*patch.AgentName)
+		if an != out.AgentName {
+			out.AgentName = an
+			changed = true
+		}
 	}
 	if patch.MaxTurns != nil {
 		v := *patch.MaxTurns
@@ -235,6 +342,15 @@ func turnValidatePatch(patch ConfigPatch) error {
 			return fmt.Errorf("%w: invalid permMode %q", ErrInvalidInput, pm)
 		}
 	}
+	if patch.ToolProfile != nil {
+		tp := strings.TrimSpace(*patch.ToolProfile)
+		if tp != "" && !builtin.ValidToolProfile(builtin.ToolProfile(tp)) {
+			return fmt.Errorf("%w: invalid toolProfile %q", ErrInvalidInput, *patch.ToolProfile)
+		}
+	}
+	if patch.AgentName != nil && len(strings.TrimSpace(*patch.AgentName)) > 128 {
+		return fmt.Errorf("%w: agentName too long", ErrInvalidInput)
+	}
 	if patch.Cwd != nil {
 		cwd := *patch.Cwd
 		if cwd == "" || len(cwd) > 4096 || strings.TrimSpace(cwd) != cwd || !filepath.IsAbs(cwd) {
@@ -295,6 +411,9 @@ func (t *TurnController) UpdateConfig(ctx context.Context, patch ConfigPatch) (*
 	// 仅改 model 时也必须重建 runner：cliSession 的 --model 与 settings 环境变量在进程启动参数里固定，
 	// 只更新 t.Config 不会改到在跑的 claude 进程（忙时由回合边界 PendingConfig 路径负责重建）。
 	modelChange := patch.Model != nil && *patch.Model != curCfg.Model
+	toolChange := (patch.ToolProfile != nil && strings.TrimSpace(*patch.ToolProfile) != curCfg.ToolProfile) ||
+		(patch.AgentName != nil && strings.TrimSpace(*patch.AgentName) != curCfg.AgentName) ||
+		(patch.AllowedTools != nil && !rcAllowedToolsEqual(curCfg.AllowedTools, cloneRCAllowedTools(patch.AllowedTools)))
 
 	if busyNow && modeOrExecChange {
 		return nil, fmt.Errorf("%w: runnerMode/executor can only be changed while idle", ErrConflict)
@@ -355,16 +474,19 @@ func (t *TurnController) UpdateConfig(ctx context.Context, patch ConfigPatch) (*
 	}
 
 	t.applyRuntimeConfig(ctx, persisted.Config, modeOrExecChange || modelChange)
-	if modelChange || modeOrExecChange {
+	if modelChange || modeOrExecChange || toolChange {
 		t.syncSpecConfig(persisted.Config)
 	}
 	if changed || patch.ClearAllowRules {
 		t.publish(MsgConfigApplied, map[string]any{
-			"config":     persisted.Config,
-			"permMode":   persisted.Config.PermMode,
-			"model":      persisted.Config.Model,
-			"runnerMode": persisted.Config.RunnerMode,
-			"executor":   persisted.Config.Executor,
+			"config":       persisted.Config,
+			"permMode":     persisted.Config.PermMode,
+			"model":        persisted.Config.Model,
+			"runnerMode":   persisted.Config.RunnerMode,
+			"executor":     persisted.Config.Executor,
+			"toolProfile":  persisted.Config.ToolProfile,
+			"allowedTools": persisted.Config.AllowedTools,
+			"agentName":    persisted.Config.AgentName,
 		})
 	}
 	return &ConfigResult{Applied: true, Pending: false, Config: persisted.Config}, nil
@@ -401,6 +523,11 @@ func (t *TurnController) applyRuntimeConfig(ctx context.Context, cfg SessionConf
 		}
 		if a, ok := r.(interface{ SetAutoPlan(*bool) }); ok {
 			a.SetAutoPlan(cfg.AutoPlan)
+		}
+		if tc, ok := r.(interface {
+			SetToolConfig(string, *[]string, string)
+		}); ok {
+			tc.SetToolConfig(cfg.ToolProfile, cfg.AllowedTools, cfg.AgentName)
 		}
 	}
 	t.syncAllowRules()
@@ -568,11 +695,9 @@ func (t *TurnController) syncSpecConfig(cfg SessionConfig) {
 		return
 	}
 	sp := sessionapi.Spec{}
-	if err == nil {
+	existingFound := err == nil
+	if existingFound {
 		sp = existing
-		if sp.ModelAlias == cfg.Model && sp.Cwd == cfg.Cwd {
-			return
-		}
 	} else {
 		sp.ID = t.sessionID
 		sp.Name = t.sessionID
@@ -583,11 +708,25 @@ func (t *TurnController) syncSpecConfig(cfg SessionConfig) {
 	if sp.Name == "" {
 		sp.Name = t.sessionID
 	}
+	changed := false
+	if sp.ModelAlias != cfg.Model {
+		sp.ModelAlias = cfg.Model
+		changed = true
+	}
+	if sp.Cwd != cfg.Cwd {
+		sp.Cwd = cfg.Cwd
+		changed = true
+	}
 	if sp.ToolProfile == "" {
 		sp.ToolProfile = "coding"
+		changed = true
 	}
-	sp.ModelAlias = cfg.Model
-	sp.Cwd = cfg.Cwd
+	if applyRCToolConfigToSpec(&sp, cfg) {
+		changed = true
+	}
+	if existingFound && !changed {
+		return
+	}
 	if err := host.Ensure(sp); err != nil {
 		t.logf("remotecontrol: sync Spec for %s failed: %v", t.sessionID, err)
 	}
@@ -664,6 +803,7 @@ func turnBuildSpec(sid string, cfg SessionConfig, ownerApp, ownerKey string) ses
 		OwnerID:     ownerKey,
 		App:         ownerApp,
 	}
+	applyRCToolConfigToSpec(&sp, cfg)
 	if cfg.MaxTokens > 0 {
 		// 仅非零时写入：零值不改变既有 SpecHash，避免未配置预算的会话发生无意义漂移。
 		sp.MaxRunTokens = cfg.MaxTokens

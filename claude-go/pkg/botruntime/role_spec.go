@@ -7,9 +7,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/agent"
 	"github.com/anthropic/claude-go/pkg/botcontract"
 	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
+	"github.com/anthropic/claude-go/pkg/tool/builtin"
 )
 
 func newUUIDString() string {
@@ -77,6 +79,53 @@ func resolveRoleToolProfile(allowedPtr *[]string) string {
 	return "coding"
 }
 
+// normalizeValidRoleToolProfile 把外部/持久化的档位字符串按白名单过滤。
+// 非法值返回空串，由调用方按资产声明/职责/默认值重新解析；绝不把拼错的档位交给
+// NormalizeToolProfile（那会静默落成没有 Read 工具的 chat 档）。
+func normalizeValidRoleToolProfile(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" || !builtin.ValidToolProfile(builtin.ToolProfile(p)) {
+		return ""
+	}
+	return p
+}
+
+// assetToolProfileForAgent 读取 active agent 资产声明的 tool-profile。
+// 只在资产 active 且档位合法时返回；资产索引未装入或名称不匹配时返回空串。
+func assetToolProfileForAgent(agentName string) string {
+	name := strings.TrimSpace(agentName)
+	if name == "" {
+		return ""
+	}
+	a := agent.LookupAgentAsset(name)
+	if a == nil || !a.IsActive() {
+		return ""
+	}
+	return normalizeValidRoleToolProfile(a.Meta("tool-profile"))
+}
+
+// resolveEffectiveRoleToolProfile 决定固定角色最终生效的工具档位。
+// 优先级：本次显式档位 > 本次显式联网白名单 > agent 资产声明（覆盖历史默认 coding）>
+// 角色持久档位 > 持久白名单推断 > coding。
+// 这样行研官资产声明的 research 能自愈历史 bot_role_meta 里的 coding，而显式派发
+// 仍可覆盖；未绑定 agent 资产的进化官等其他角色不受影响。
+func resolveEffectiveRoleToolProfile(explicitProfile string, explicitAllowed []string, agentName, inheritedProfile string, inheritedAllowed []string) string {
+	if p := normalizeValidRoleToolProfile(explicitProfile); p != "" {
+		return p
+	}
+	if len(explicitAllowed) > 0 {
+		return resolveRoleToolProfile(mergeRoleAllowedTools(explicitAllowed))
+	}
+	inherited := normalizeValidRoleToolProfile(inheritedProfile)
+	if ap := assetToolProfileForAgent(agentName); ap != "" && (inherited == "" || inherited == "coding") {
+		return ap
+	}
+	if inherited != "" {
+		return inherited
+	}
+	return resolveRoleToolProfile(mergeRoleAllowedTools(inheritedAllowed))
+}
+
 func buildRoleWorkerSpec(sessionID string, req botcontract.DispatchRequest, subjectKey, modelAlias, cwd string, freshSession, webappClaude bool) sessionapi.Spec {
 	role := strings.TrimSpace(req.Role)
 	if role == "" {
@@ -104,7 +153,12 @@ func buildRoleWorkerSpec(sessionID string, req botcontract.DispatchRequest, subj
 		sessionPolicy = "fresh_session"
 		roleKey = ""
 	}
-	toolProfile := strings.TrimSpace(req.ToolProfile)
+	toolProfile := normalizeValidRoleToolProfile(req.ToolProfile)
+	if toolProfile == "" {
+		// 兜底：调用方未预先解析时，按 agent 资产声明/白名单/默认 coding 解析，
+		// 避免拼错或空档位经 NormalizeToolProfile 静默落成 chat（无 Read/Web 工具）。
+		toolProfile = resolveEffectiveRoleToolProfile("", req.AllowedTools, req.AgentName, "", nil)
+	}
 	allowedPtr := mergeRoleAllowedTools(req.AllowedTools)
 
 	var prompt string
@@ -197,12 +251,10 @@ func (r *Runtime) buildFixedRoleSpecFromMeta(sessionID string, sub botcontract.S
 		}
 		modelAlias = strings.TrimSpace(meta.ModelAlias)
 	}
+	req.ToolProfile = resolveEffectiveRoleToolProfile("", nil, req.AgentName, req.ToolProfile, req.AllowedTools)
 	spec := buildRoleWorkerSpec(sessionID, req, subjectKey, modelAlias, cwd, false, webappClaude)
 	spec.PermissionMode = resolveRolePermMode(req.PermMode, webappClaude, r.cfg.PermissionMode)
 	spec.AllowedTools = mergeRoleAllowedTools(req.AllowedTools)
-	if spec.ToolProfile == "" {
-		spec.ToolProfile = resolveRoleToolProfile(spec.AllowedTools)
-	}
 	return spec
 }
 

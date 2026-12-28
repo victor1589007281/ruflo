@@ -51,7 +51,21 @@ func (s *Store) MinSeq(ctx context.Context) (int64, error) {
 
 // Bootstrap reads a consistent snapshot inside one read transaction (serialized
 // against writers via s.mu) and returns it with lastSeq = global max(event_log.seq).
+// It is the fixed default (50 messages) contract entry point.
 func (s *Store) Bootstrap(ctx context.Context, userID string) (*botcontract.BootstrapData, int64, error) {
+	return s.BootstrapWithLimit(ctx, userID, 50)
+}
+
+// BootstrapWithLimit is Bootstrap with a caller-chosen latest-message page size.
+// limit<=0 defaults to 50 and is clamped to <=200. MessagesHasMore reports whether
+// older chat rows exist before the returned page.
+func (s *Store) BootstrapWithLimit(ctx context.Context, userID string, limit int) (*botcontract.BootstrapData, int64, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -181,15 +195,21 @@ func (s *Store) Bootstrap(ctx context.Context, userID string) (*botcontract.Boot
 	}
 	data.Wakeups = wakeups
 
-	chatMsgs, err := listChatTx(ctx, conn, userID, 50, 0)
+	chatMsgs, err := listChatTx(ctx, conn, userID, limit+1, 0)
 	if err != nil {
 		return nil, 0, err
+	}
+	hasMore := len(chatMsgs) > limit
+	if hasMore {
+		// listChatTx returns ascending seq: drop the oldest probe row.
+		chatMsgs = chatMsgs[len(chatMsgs)-limit:]
 	}
 	msgs := make([]botcontract.ChatMessage, len(chatMsgs))
 	for i, m := range chatMsgs {
 		msgs[i] = *m
 	}
 	data.Messages = msgs
+	data.MessagesHasMore = hasMore
 
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return nil, 0, err
