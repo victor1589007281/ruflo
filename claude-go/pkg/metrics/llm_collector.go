@@ -6,7 +6,9 @@
 // 统一展示:
 //   - llm_call_count / llm_success_count / llm_error_count
 //   - llm_duration_sec (单次耗时), llm_*tokens, llm_retry_count
-//   - 按错误原因细分的计数: llm_rate_limit_count / llm_overload_count / ...
+//   - 按错误原因细分的计数: llm_rate_limit_count / llm_overload_count / ... / llm_quota_exhausted_count
+//   - 思考观测: llm_thinking_chars / llm_text_chars / llm_thinking_tokens_est /
+//     llm_thinking_ratio / llm_thinking_duration_ms / llm_pure_thinking_truncation_count
 package metrics
 
 import (
@@ -216,6 +218,26 @@ func recordLLMCall(c *Collector, rec api.LLMCallRecord) {
 	switch rec.Status {
 	case "success", "retry_success":
 		rt(MLLMSuccessCount, 1)
+		// 思考字符数在成功调用里**显式记 0**: 0 表示"本次响应确实没有思考内容"
+		// (未开启 thinking / 非思考模型), 与失败未产出导致的缺失区分开。若跳过 0,
+		// llm_thinking_chars 的样本数会少于成功调用数, 均值被系统性抬高 (与上方 input_tokens 同理)。
+		// llm_text_chars / llm_thinking_tokens_est 同样无守卫记录, 让三者样本数与成功调用数对齐。
+		rt(MLLMThinkingChars, float64(rec.ThinkingChars))
+		rt(MLLMTextChars, float64(rec.TextChars))
+		eff := rec.ThinkingTokensEst
+		if rec.ThinkingTokens > 0 {
+			// 上游精确报告的 thinking token 优先于字符/usage 推算值。
+			eff = float64(rec.ThinkingTokens)
+		}
+		rt(MLLMThinkingTokensEst, eff)
+		// 占比在 OutputTokens > 0 时记录 (含显式 0, 无思考成功调用占比就是 0);
+		// 思考耗时只在真正发生思考时记录, 避免非思考调用把耗时分布刷出一堆 0ms 样本。
+		if rec.OutputTokens > 0 {
+			rt(MLLMThinkingRatio, rec.ThinkingRatio)
+		}
+		if rec.ThinkingChars > 0 && rec.ThinkingDurationMs > 0 {
+			rt(MLLMThinkingDurationMs, rec.ThinkingDurationMs)
+		}
 	case "error":
 		rt(MLLMErrorCount, 1)
 	}
@@ -231,6 +253,14 @@ func recordLLMCall(c *Collector, rec api.LLMCallRecord) {
 		rt(MLLMRefusalCount, 1)
 	case "prompt_too_long":
 		rt(MLLMPromptTooLong, 1)
+	case "quota_exhausted":
+		// 配额耗尽单独计数: 不受 status 限制 (error 或重试后 retry_success 只要命中过
+		// quota_exhausted 且保留了该 ErrorKind 都计一次), 与普通 rate_limit (429) 分开。
+		rt(MLLMQuotaExhaustedCount, 1)
+	}
+	if rec.PureThinkingTruncation {
+		// stop_reason=max_tokens 且只有 thinking 无正文无工具 —— 思考预算吃满输出上限的直接证据。
+		rt(MLLMPureThinkingTrunc, 1)
 	}
 
 	// 限流 / 熔断器事件

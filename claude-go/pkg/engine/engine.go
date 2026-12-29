@@ -2462,6 +2462,11 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		if e.Config.MetricsRole != "" {
 			metricsRole = e.Config.MetricsRole
 		}
+		// 未指定 --agent 但显式传了 --edg-role 时，把它作为指标 role 标签（如
+		// overthinking-analyst 自分析排除），不回落到默认 "cli" 以免改变既有分布。
+		if metricsRole == "" && strings.TrimSpace(e.Config.EDGRole) != "" {
+			metricsRole = strings.TrimSpace(e.Config.EDGRole)
+		}
 		apiCtx := api.WithLLMMetrics(ctx, api.LLMMetricsContext{
 			Source:           e.Config.MetricsSource,
 			Purpose:          e.Config.MetricsPurpose,

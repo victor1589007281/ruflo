@@ -33,6 +33,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/degeneration"
 	"github.com/anthropic/claude-go/pkg/logging"
 	"github.com/anthropic/claude-go/pkg/textutil"
+	"github.com/anthropic/claude-go/pkg/thinkingpolicy"
 	"github.com/anthropic/claude-go/pkg/trace"
 	"github.com/anthropic/claude-go/pkg/types"
 )
@@ -161,6 +162,24 @@ type LLMCallRecord struct {
 	NodeID string // 图节点 / workflow stage 级
 	TurnID string // QueryEngine 单轮
 	CallID string // 单次 LLM HTTP 调用 (api.Client 生成, 恒非空)
+
+	// 雷霆大思考观测字段（JSONL/指标里区分「内生思考多」与「链长/上游慢」）。
+	// 字符数统一按 Unicode rune 计（与 UTF-8 中文思考口径一致）。
+	ThinkingChars          int     // 本次 thinking 块字符数（无思考块为 0）
+	TextChars              int     // 本次正文 text 字符数
+	ToolChars              int     // 本次工具名+入参字符数
+	ToolCalls              int     // 本次工具调用块数
+	ThinkingTokens         int     // 上游 usage 精确报告的思考 token（0 = 上游未提供）
+	ThinkingTokensEst      float64 // 按 out_tok - text/r_text - tool/r_tool 推算的思考 token 估计
+	ThinkingRatio          float64 // 有效思考 token / output_tokens（无输出 token 为 0）
+	ThinkingDurationMs     float64 // 首个思考增量到最后一个思考增量的墙钟跨度（非流式为 0）
+	PureThinkingTruncation bool    // stop_reason=max_tokens 且只有 thinking（无正文无工具调用）
+
+	// 思考策略审计：请求方原始 effort、策略后 effort、有效 thinking type 与本次命中的原子能力。
+	RequestedEffort         string
+	EffectiveEffort         string
+	EffectiveThinkingType   string
+	AppliedThinkingPolicies []string
 }
 
 // estimateInputTokens 按 prompt 组件字符总数估算 input token (chars/4)。
@@ -353,6 +372,10 @@ type Client struct {
 	// 相反, DeepSeek 会直接拒, 所以这里不做自动嗅探也不提供全局开关 —— 由配置逐台决定。
 	ReasoningPlayback string
 
+	// ThinkingPolicy 按模型配置的思考控制原子能力（档位收敛/天花板、disabledMode、
+	// 默认注入、budgetEffort、OpenAI thinking 透传）。nil = 未配置，出站行为与改造前一致。
+	ThinkingPolicy *thinkingpolicy.Config
+
 	// PromptDebugEnabled 开启后将每次发给 LLM 的请求和响应落盘。
 	// 注意: 文件包含完整 prompt / tool schema / user content, 仅建议排查 token 问题时短期开启。
 	PromptDebugEnabled    bool
@@ -395,6 +418,7 @@ func (c *Client) WithModel(model string) *Client {
 		Model:                 model,
 		Protocol:              c.Protocol,
 		ReasoningPlayback:     c.ReasoningPlayback,
+		ThinkingPolicy:        c.ThinkingPolicy.Clone(),
 		Proxy:                 c.Proxy,
 		Client:                c.Client,
 		Guard:                 c.Guard,
@@ -452,6 +476,7 @@ func (c *Client) ConfiguredCloneFull(baseURL, apiKey, model string, fallbackMode
 		Model:                 model,
 		Protocol:              c.Protocol,
 		ReasoningPlayback:     c.ReasoningPlayback,
+		ThinkingPolicy:        c.ThinkingPolicy.Clone(),
 		Proxy:                 c.Proxy,
 		Client:                c.Client,
 		Guard:                 c.Guard,
@@ -1253,6 +1278,11 @@ func cloneHeader(h http.Header) http.Header {
 
 func (c *Client) applyExtraHeaders(httpReq *http.Request) {
 	c.applyOpencodeSessionHeader(httpReq)
+	// 指标 role 透传给本网关的入站标签（gatewayRequestTrace 读 X-Agent-Role），
+	// 让 --edg-role 归因也能出现在网关侧事件里；调用方 ExtraHeaders 显式指定时优先。
+	if meta := llmMetricsFromContext(httpReq.Context()); meta.Role != "" && httpReq.Header.Get("X-Agent-Role") == "" {
+		httpReq.Header.Set("X-Agent-Role", meta.Role)
+	}
 	if len(c.ExtraHeaders) == 0 {
 		return
 	}
@@ -1483,7 +1513,13 @@ func classifyErrorKind(status int, errStr string) string {
 	low := strings.ToLower(errStr)
 	switch {
 	case status == 429:
+		// 套餐用量配额/计费耗尽与普通瞬时限流分开统计（前者不可重试，需原地快速失败）。
+		if IsQuotaExhaustedBody(status, errStr) || IsNonRetryable429(status, errStr) {
+			return "quota_exhausted"
+		}
 		return "rate_limit"
+	case IsQuotaExhaustedBody(status, errStr):
+		return "quota_exhausted"
 	case status == 503 || status == 529 || strings.Contains(low, "overloaded"):
 		return "overloaded"
 	case strings.Contains(low, "prompt is too long") || strings.Contains(low, "prompt_too_long"):
@@ -1675,7 +1711,11 @@ func (c *Client) StreamMessage(
 		// DegenerateOutputError。放在 StreamMessage 而不是各调用方, 是因为
 		// 所有流式上游 (Anthropic / OpenAI / Responses) 最终都汇到这里。
 		guard := degeneration.New()
+		// 思考观测器：覆盖 Anthropic SSE / OpenAI / Responses 翻译增量与 WS emit 回调。
+		thinkTracker := thinkingpolicy.NewTracker()
 		defer func() {
+			// 即便流在错误/截断分支早退，已流出的部分思考字符也如实入账。
+			fillThinkingObservation(&streamRec, thinkTracker.Finalize(streamRec.OutputTokens, streamRec.StopReason))
 			streamRec.DurationSec = time.Since(startTS).Seconds()
 			// token 双边记账修复 (design/02 §1.4): Kimi 类兼容网关的 SSE 常不在
 			// message_start 回 input_tokens → InputTokens 恒 0, 下游 >0 守卫跳过 →
@@ -1774,6 +1814,8 @@ func (c *Client) StreamMessage(
 		for _, o := range opts {
 			o.ApplyTo(&req)
 		}
+		// 在三种协议 body 序列化与 WS 分支之前统一应用模型思考策略（幂等）。
+		c.applyThinkingPolicy(&req, &streamRec)
 		if len(tools) > 0 {
 			req.Tools = tools
 			if c.ForceToolChoiceAny {
@@ -1816,7 +1858,7 @@ func (c *Client) StreamMessage(
 		// 重试循环; 熔断/准入/缓存计划等前置逻辑与 SSE 完全相同, 仍然复用。
 		if c.isOpenAIResponsesWS() {
 			debug = c.newPromptDebugCapture("stream_messages_ws", true)
-			c.streamResponsesWS(ctx, req, eventCh, errCh, guard, &streamRec, &streamErrMsg, &streamRetries)
+			c.streamResponsesWS(ctx, req, eventCh, errCh, guard, &streamRec, &streamErrMsg, &streamRetries, thinkTracker)
 			return
 		}
 
@@ -2113,7 +2155,12 @@ func (c *Client) StreamMessage(
 			if resp.StatusCode == 429 {
 				kind := Classify429(resp.StatusCode, string(respBody))
 				if !kind.ShouldRetry() {
-					errCh <- fmt.Errorf("API 429 (%s): %s", kind, string(respBody))
+					// 不可重试配额耗尽原地快速失败：补齐 streamRec 错误字段，避免记成假 success。
+					err := fmt.Errorf("API 429 (%s): %s", kind, string(respBody))
+					streamErrMsg = err.Error()
+					streamRec.HTTPStatus = resp.StatusCode
+					streamRec.ErrorKind = classifyErrorKind(resp.StatusCode, string(respBody))
+					errCh <- err
 					return
 				}
 				if c.Guard != nil {
@@ -2329,6 +2376,7 @@ func (c *Client) StreamMessage(
 			}
 
 			for _, delta := range deltas {
+				thinkTracker.ObserveDelta(delta, time.Now())
 				// 退化守卫必须在把 delta 交给引擎之前: 触发帧本身不再下发,
 				// 引擎读到的是 errCh 里的 DegenerateOutputError, 而不是一段
 				// 已经被截断却看起来正常的助手文本。
@@ -2422,6 +2470,7 @@ func (c *Client) StreamMessage(
 		// 在此补发, 保证引擎总能收到 stop_reason 收尾。
 		if oaiTranslator != nil {
 			for _, delta := range oaiTranslator.Flush() {
+				thinkTracker.ObserveDelta(delta, time.Now())
 				// 翻译器补发的正文同样是模型输出, 不能绕过守卫。
 				if text := streamDeltaText(delta); text != "" && guard.Feed(text) {
 					degenErr := newDegenerateOutputError(guard)
@@ -2549,7 +2598,10 @@ func (c *Client) sendMessageDirect(
 	var debug *promptDebugCapture
 	var debugRec LLMCallRecord
 	var debugErr string
+	// non-stream 请求级策略摘要：所有非流式分支（含 WS 直连回退）都经过下方 emit 出口。
+	var policyMeta LLMCallRecord
 	emit := func(rec LLMCallRecord) {
+		mergeThinkingPolicyFields(&rec, policyMeta)
 		applyLLMMetricsContext(&rec, callMeta)
 		stampTraceIDs(&rec, traceIDs)
 		// owner 与 trace/engine 同源：都从 ctx 读（R-H6）。放在 emit 里而不是
@@ -2630,6 +2682,8 @@ func (c *Client) sendMessageDirect(
 	for _, o := range opts {
 		o.ApplyTo(&req)
 	}
+	// 在协议翻译/WS 分支之前统一应用模型思考策略（幂等）。
+	c.applyThinkingPolicy(&req, &policyMeta)
 	if len(tools) > 0 {
 		req.Tools = tools
 	}
@@ -2837,6 +2891,7 @@ func (c *Client) sendMessageDirect(
 					rec.TotalTokens = rec.InputTokens + rec.OutputTokens + rec.CacheReadTokens + rec.CacheCreationTokens
 				}
 				debugErr = rec.ErrorMessage
+				fillThinkingObservation(&rec, thinkingpolicy.FromResponse(&result))
 				emit(rec)
 				return nil, degenErr
 			}
@@ -2863,6 +2918,7 @@ func (c *Client) sendMessageDirect(
 				rec.CacheCreationTokens = result.Usage.CacheCreationInputTokens
 				rec.TotalTokens = rec.InputTokens + rec.OutputTokens + rec.CacheReadTokens + rec.CacheCreationTokens
 			}
+			fillThinkingObservation(&rec, thinkingpolicy.FromResponse(&result))
 			emit(rec)
 			return &result, nil
 		}
@@ -2931,6 +2987,19 @@ func (c *Client) sendMessageDirect(
 		if resp.StatusCode == 429 {
 			kind := Classify429(resp.StatusCode, string(respBody))
 			if !kind.ShouldRetry() {
+				// 不可重试配额耗尽原地快速失败（在 on429OrFallback 之前 return，绝不切模型），并补发 error 指标。
+				rec := LLMCallRecord{
+					Status:       "error",
+					Request:      "messages",
+					DurationSec:  time.Since(startTS).Seconds(),
+					HTTPStatus:   resp.StatusCode,
+					Retries:      retries,
+					ErrorKind:    classifyErrorKind(resp.StatusCode, string(respBody)),
+					ErrorMessage: truncateErr(string(respBody), 256),
+					GuardWaitSec: guardWaitSec,
+				}
+				debugErr = rec.ErrorMessage
+				emit(rec)
 				return nil, fmt.Errorf("API 429 (%s): %s", kind, string(respBody))
 			}
 			if c.Guard != nil {
@@ -3092,6 +3161,7 @@ func (c *Client) sendMessageDirect(
 					rec.CacheCreationTokens = result.Usage.CacheCreationInputTokens
 					rec.TotalTokens = rec.InputTokens + rec.OutputTokens + rec.CacheReadTokens + rec.CacheCreationTokens
 				}
+				fillThinkingObservation(&rec, thinkingpolicy.FromResponse(&result))
 				emit(rec)
 				log.Printf("[api] 备用模型 %s 成功", fbModel)
 				return &result, nil

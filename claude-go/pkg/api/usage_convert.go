@@ -8,7 +8,7 @@ import "github.com/anthropic/claude-go/pkg/types"
 // 的 input_tokens 只算未命中缓存的输入 (客户端会把它和 cache_read_input_tokens
 // 相加得到上下文大小)。直接透传会让客户端把缓存 token 记两遍：上下文估算翻倍，
 // 自动压缩阈值被提前触发 (频繁压缩)，且真实超限时错误统计失真。
-func anthropicUsageFromOpenAI(inputTokens, outputTokens, cachedTokens int) *types.Usage {
+func anthropicUsageFromOpenAI(inputTokens, outputTokens, cachedTokens int, reasoningTokens ...int) *types.Usage {
 	if inputTokens < 0 {
 		inputTokens = 0
 	}
@@ -19,9 +19,13 @@ func anthropicUsageFromOpenAI(inputTokens, outputTokens, cachedTokens int) *type
 		cachedTokens = inputTokens
 	}
 	uncached := inputTokens - cachedTokens
-	return &types.Usage{
+	u := &types.Usage{
 		InputTokens:          uncached,
 		OutputTokens:         outputTokens,
 		CacheReadInputTokens: cachedTokens,
 	}
+	if len(reasoningTokens) > 0 && reasoningTokens[0] > 0 {
+		u.ThinkingTokens = reasoningTokens[0]
+	}
+	return u
 }

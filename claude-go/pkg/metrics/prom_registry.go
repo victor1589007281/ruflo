@@ -44,6 +44,13 @@ var (
 	llmPromptComponentChars  *prometheus.HistogramVec
 	llmPromptComponentTokens *prometheus.HistogramVec
 	llmPromptSurfaceTokens   *prometheus.HistogramVec
+	llmThinkingChars         *prometheus.HistogramVec
+	llmTextChars             *prometheus.HistogramVec
+	llmThinkingTokensEst     *prometheus.HistogramVec
+	llmThinkingRatio         *prometheus.HistogramVec
+	llmThinkingDurationMs    *prometheus.HistogramVec
+	llmPureThinkingTrunc     *prometheus.CounterVec
+	llmQuotaExhaustedCount   *prometheus.CounterVec
 
 	// LLM Guard / Circuit
 	llmGuardInFlight     *prometheus.GaugeVec
@@ -267,6 +274,27 @@ func initPrometheusMetrics() {
 	llmPromptSurfaceTokens = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: "claude_go", Name: "llm_prompt_surface_tokens", Help: "Prompt 组件 usage 锚定 token 分布 (真实 InputTokens 按占比再分配)", Buckets: defaultLLMBuckets(),
 	}, llmComponentLabels)
+	llmThinkingChars = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "claude_go", Name: "llm_thinking_chars", Help: "单次响应 thinking 字符数分布 (成功调用显式记 0)", Buckets: []float64{500, 2000, 8000, 20000, 50000, 100000},
+	}, llmLabels)
+	llmTextChars = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "claude_go", Name: "llm_text_chars", Help: "单次响应正文 text 字符数分布", Buckets: []float64{500, 2000, 8000, 20000, 50000, 100000},
+	}, llmLabels)
+	llmThinkingTokensEst = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "claude_go", Name: "llm_thinking_tokens_est", Help: "有效思考 token 数分布 (上游报告优先, 否则估算)", Buckets: []float64{128, 512, 2048, 4096, 8192, 16384, 32768, 65536},
+	}, llmLabels)
+	llmThinkingRatio = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "claude_go", Name: "llm_thinking_ratio", Help: "思考 token 占 output_tokens 比例分布", Buckets: []float64{0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 0.9, 0.95, 1},
+	}, llmLabels)
+	llmThinkingDurationMs = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "claude_go", Name: "llm_thinking_duration_ms", Help: "思考增量首末时间差分布 (毫秒)", Buckets: []float64{500, 2000, 5000, 15000, 30000, 60000, 120000, 300000},
+	}, llmLabels)
+	llmPureThinkingTrunc = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "claude_go", Name: "llm_pure_thinking_truncation_count", Help: "纯思考截断 (stop_reason=max_tokens 且只有 thinking 无正文无工具) 次数",
+	}, llmLabels)
+	llmQuotaExhaustedCount = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "claude_go", Name: "llm_quota_exhausted_count", Help: "配额耗尽 (quota_exhausted) 次数 (区别于普通 429 rate_limit)",
+	}, llmLabels)
 
 	llmGuardInFlight = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: "claude_go", Name: "llm_guard_in_flight", Help: "在途请求数",
@@ -631,6 +659,8 @@ func initPrometheusMetrics() {
 		llmRateLimitCount, llmOverloadCount, llmTimeoutCount, llmRefusalCount, llmPromptTooLong,
 		llmInputTokens, llmOutputTokens, llmCacheReadTokens, llmCacheCreateTokens, llmTotalTokens,
 		llmPromptComponentChars, llmPromptComponentTokens, llmPromptSurfaceTokens,
+		llmThinkingChars, llmTextChars, llmThinkingTokensEst, llmThinkingRatio, llmThinkingDurationMs,
+		llmPureThinkingTrunc, llmQuotaExhaustedCount,
 		llmGuardInFlight, llmGuardMaxParallel, llmGuardRPMTokens, llmGuardPauseSec, llmGuardWaitSec,
 		llmCircuitTrips, llmCircuitOpenGauge, llmCircuitFailStreak,
 		teamRunCount, teamSuccessCount, teamFailCount, teamStageCount,
@@ -761,6 +791,20 @@ func recordPromMetric(module, name string, value float64, labels map[string]stri
 		llmPromptComponentTokens.With(fillLabels(llmComponentNeed, labels)).Observe(value)
 	case MLLMPromptSurfaceTokens:
 		llmPromptSurfaceTokens.With(fillLabels(llmComponentNeed, labels)).Observe(value)
+	case MLLMThinkingChars:
+		llmThinkingChars.With(fillLabels(llmNeed, labels)).Observe(value)
+	case MLLMTextChars:
+		llmTextChars.With(fillLabels(llmNeed, labels)).Observe(value)
+	case MLLMThinkingTokensEst:
+		llmThinkingTokensEst.With(fillLabels(llmNeed, labels)).Observe(value)
+	case MLLMThinkingRatio:
+		llmThinkingRatio.With(fillLabels(llmNeed, labels)).Observe(value)
+	case MLLMThinkingDurationMs:
+		llmThinkingDurationMs.With(fillLabels(llmNeed, labels)).Observe(value)
+	case MLLMPureThinkingTrunc:
+		llmPureThinkingTrunc.With(fillLabels(llmNeed, labels)).Add(value)
+	case MLLMQuotaExhaustedCount:
+		llmQuotaExhaustedCount.With(fillLabels(llmNeed, labels)).Add(value)
 	case MLLMGuardWaitSec:
 		llmGuardWaitSec.With(fillLabels(llmNeed, labels)).Observe(value)
 

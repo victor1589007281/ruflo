@@ -603,9 +603,9 @@ const (
 	MSandboxSlotRecyclableMs         = "sandbox_slot_recyclable_ms"               // 槽位真正可回收耗时 (容器终止+日志归档+卷清理)
 	MSandboxExecOverheadMs           = "sandbox_exec_overhead_ms"                 // 执行通道控制开销 (不含用户进程本身耗时, 仅后端实测上报)
 	MSandboxPoolShells               = "sandbox_pool_shells"                      // 壳池各状态壳数 gauge (labels: runtime, pool, state)
-	MSandboxMicroVMRestoreMs       = "sandbox_microvm_restore_ms"        // microVM 快照恢复耗时 (labels: runtime, mode=restore_local, purpose)
-	MSandboxMicroVMPoolAcquireMs   = "sandbox_microvm_pool_acquire_ms"    // microVM 池领取耗时 (labels: runtime, result=hit|pool_acquire_empty, purpose)
-	MSandboxMicroVMColdBootMs      = "sandbox_microvm_cold_boot_ms"       // microVM 非快照冷启动到 supervisor 就绪耗时 (labels: runtime, purpose)
+	MSandboxMicroVMRestoreMs         = "sandbox_microvm_restore_ms"               // microVM 快照恢复耗时 (labels: runtime, mode=restore_local, purpose)
+	MSandboxMicroVMPoolAcquireMs     = "sandbox_microvm_pool_acquire_ms"          // microVM 池领取耗时 (labels: runtime, result=hit|pool_acquire_empty, purpose)
+	MSandboxMicroVMColdBootMs        = "sandbox_microvm_cold_boot_ms"             // microVM 非快照冷启动到 supervisor 就绪耗时 (labels: runtime, purpose)
 	MSandboxRemovedUnarchivedEvicted = "sandbox_removed_evicted_unarchived_count" // removed 状态未归档先被淘汰 (必须恒为 0)
 	MSandboxAtomicSwapCount          = "sandbox_atomic_swap_count"                // 原子替换次数 (热路径应为 0)
 	MSandboxDegradedCount            = "sandbox_degraded_count"                   // 跨驱动降级计数 (labels: runtime, fallback_from, reason)
@@ -694,6 +694,14 @@ const (
 	MLLMPromptComponentChars  = "llm_prompt_component_chars"  // prompt 组件字符数
 	MLLMPromptComponentTokens = "llm_prompt_component_tokens" // prompt 组件估算 token 数
 	MLLMPromptSurfaceTokens   = "llm_prompt_surface_tokens"   // prompt 组件 usage 锚定 token (F10 表面定价)
+	// 思考观测与配额耗尽指标 (thinkingpolicy 原子能力配套观测)。
+	MLLMThinkingChars       = "llm_thinking_chars"                 // 单次响应 thinking 字符数 (histogram, 成功调用显式记 0)
+	MLLMTextChars           = "llm_text_chars"                     // 单次响应正文 text 字符数 (histogram)
+	MLLMThinkingTokensEst   = "llm_thinking_tokens_est"            // 有效思考 token 数 (上游报告优先, 否则字符/usage 估算) (histogram)
+	MLLMThinkingRatio       = "llm_thinking_ratio"                 // 思考 token 占 output_tokens 比例 (histogram)
+	MLLMThinkingDurationMs  = "llm_thinking_duration_ms"           // 思考增量首末时间差 (毫秒) (histogram)
+	MLLMPureThinkingTrunc   = "llm_pure_thinking_truncation_count" // max_tokens 且只有 thinking 无正文无工具的截断次数 (counter)
+	MLLMQuotaExhaustedCount = "llm_quota_exhausted_count"          // 配额耗尽 (error_kind=quota_exhausted, 区别于普通 429 rate_limit) 次数 (counter)
 )
 
 // LLM 限流/熔断 指标 (与 RateLimitGuard / Client 熔断器状态绑定, 周期性采样)
@@ -719,17 +727,19 @@ const KindPromHistogram = "histogram"
 // MetricType 定义每个指标的 Prometheus 类型 (仅列出常量中定义的指标)。
 var MetricType = map[string]MetricKind{
 	// LLM 计数器 (单调递增)
-	MLLMCallCount:      "counter",
-	MLLMSuccessCount:   "counter",
-	MLLMErrorCount:     "counter",
-	MLLMRetryCount:     "counter",
-	MLLMRateLimitCount: "counter",
-	MLLMOverloadCount:  "counter",
-	MLLMTimeoutCount:   "counter",
-	MLLMRefusalCount:   "counter",
-	MLLMPromptTooLong:  "counter",
-	MLLMGuardAIMDCut:   "counter",
-	MLLMCircuitTrips:   "counter",
+	MLLMCallCount:           "counter",
+	MLLMSuccessCount:        "counter",
+	MLLMErrorCount:          "counter",
+	MLLMRetryCount:          "counter",
+	MLLMRateLimitCount:      "counter",
+	MLLMOverloadCount:       "counter",
+	MLLMTimeoutCount:        "counter",
+	MLLMRefusalCount:        "counter",
+	MLLMPromptTooLong:       "counter",
+	MLLMGuardAIMDCut:        "counter",
+	MLLMCircuitTrips:        "counter",
+	MLLMPureThinkingTrunc:   "counter",
+	MLLMQuotaExhaustedCount: "counter",
 
 	// LLM 状态 (gauge)
 	MLLMGuardInFlight:     "gauge",
@@ -751,6 +761,11 @@ var MetricType = map[string]MetricKind{
 	MLLMPromptComponentChars:  "histogram",
 	MLLMPromptComponentTokens: "histogram",
 	MLLMPromptSurfaceTokens:   "histogram",
+	MLLMThinkingChars:         "histogram",
+	MLLMTextChars:             "histogram",
+	MLLMThinkingTokensEst:     "histogram",
+	MLLMThinkingRatio:         "histogram",
+	MLLMThinkingDurationMs:    "histogram",
 
 	// Team 计数器
 	MTeamRunCount:          "counter",

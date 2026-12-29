@@ -30,6 +30,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/anthropic/claude-go/pkg/thinkingpolicy"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -247,7 +248,7 @@ func responsesReasoningItem(text, encrypted string) responsesInputItem {
 
 // buildOpenAIResponsesRequest 把 Anthropic 请求翻译为 Responses API body。
 func (c *Client) buildOpenAIResponsesRequest(req types.APIRequest, stream bool) (*responsesRequest, []byte, error) {
-	rreq, err := anthropicToResponses(req, stream)
+	rreq, err := anthropicToResponses(req, stream, c.ThinkingPolicy)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -393,7 +394,7 @@ func responsesMetadata(raw json.RawMessage) map[string]string {
 }
 
 // anthropicToResponses 把 engine 装配好的 Anthropic 请求翻译为 Responses API input。
-func anthropicToResponses(req types.APIRequest, stream bool) (*responsesRequest, error) {
+func anthropicToResponses(req types.APIRequest, stream bool, policies ...*thinkingpolicy.Config) (*responsesRequest, error) {
 	storeFalse := false
 	rreq := &responsesRequest{
 		Model:           req.Model,
@@ -405,6 +406,7 @@ func anthropicToResponses(req types.APIRequest, stream bool) (*responsesRequest,
 		Include:         []string{"reasoning.encrypted_content"},
 	}
 	applyResponsesRequestOptions(rreq, req)
+	applyResponsesPolicyReasoning(rreq, req, policies)
 	// 系统提示词作为 input 首条 developer 消息 (与 opencode 一致), 不再放
 	// 顶层 instructions —— 后者在 GPT-6.2 等模型上不参与提示缓存。
 	if system := systemToOpenAIString(req.System); system != "" {
@@ -602,6 +604,9 @@ type openAIResponsesResponse struct {
 		InputTokensDetails struct {
 			CachedTokens int `json:"cached_tokens"`
 		} `json:"input_tokens_details"`
+		OutputTokensDetails struct {
+			ReasoningTokens int `json:"reasoning_tokens"`
+		} `json:"output_tokens_details"`
 	} `json:"usage"`
 	Error *struct {
 		Code    string `json:"code"`
@@ -678,6 +683,7 @@ func parseOpenAIResponsesResponse(model string, raw []byte) (types.APIResponse, 
 		r.Usage.InputTokens,
 		r.Usage.OutputTokens,
 		r.Usage.InputTokensDetails.CachedTokens,
+		r.Usage.OutputTokensDetails.ReasoningTokens,
 	)
 	if resp.Content == nil {
 		resp.Content = []types.ContentBlock{}
@@ -873,6 +879,9 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 				InputTokensDetails struct {
 					CachedTokens int `json:"cached_tokens"`
 				} `json:"input_tokens_details"`
+				OutputTokensDetails struct {
+					ReasoningTokens int `json:"reasoning_tokens"`
+				} `json:"output_tokens_details"`
 			} `json:"usage"`
 			Error *struct {
 				Code    string `json:"code"`
@@ -1110,6 +1119,7 @@ func (t *openAIResponsesStreamTranslator) translate(data []byte) ([]types.Stream
 					ev.Response.Usage.InputTokens,
 					ev.Response.Usage.OutputTokens,
 					ev.Response.Usage.InputTokensDetails.CachedTokens,
+					ev.Response.Usage.OutputTokensDetails.ReasoningTokens,
 				)
 			}
 			// 有些上游只在 response.completed 的 output 里给出完整 reasoning

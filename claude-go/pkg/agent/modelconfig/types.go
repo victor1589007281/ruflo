@@ -17,6 +17,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/anthropic/claude-go/pkg/thinkingpolicy"
 )
 
 // ProviderConfig 单个厂商的 API 连接参数。
@@ -125,6 +127,11 @@ type ModelConfig struct {
 	// AutoFallbackEnabled 是否允许失败后自动切换到备用模型 (P1-5)。
 	// 默认 false: 即便配置了 fallbackAliases 也不自动切模型。
 	AutoFallbackEnabled bool `json:"autoFallbackEnabled,omitempty"`
+	// ThinkingPolicy 按模型组合开启的思考控制原子能力 (思考档位归一/天花板、
+	// 默认 thinking/effort 注入、budget 映射、OpenAI thinking 透传形态、分析阈值等)。
+	// 仅影响本模型的思考参数, 绝不触发 autoFallbackEnabled 或跨模型切换。
+	// 子模型 aliasOf 继承时按非零字段叠加覆盖 (见 thinkingpolicy.Merge)。
+	ThinkingPolicy *thinkingpolicy.Config `json:"thinkingPolicy,omitempty"`
 }
 
 // GlobalConfig 全局默认配置。
@@ -132,8 +139,8 @@ type GlobalConfig struct {
 	DefaultModelAlias      string   `json:"defaultModelAlias"`
 	DefaultFallbackAliases []string `json:"defaultFallbackAliases"`
 	// AutoFallbackEnabled 全局是否允许失败自动切换模型 (默认 false, P1-5 拍板: 模型不改)。
-	AutoFallbackEnabled    bool     `json:"autoFallbackEnabled,omitempty"`
-	DefaultPromptCacheMode string   `json:"defaultPromptCacheMode"`
+	AutoFallbackEnabled    bool   `json:"autoFallbackEnabled,omitempty"`
+	DefaultPromptCacheMode string `json:"defaultPromptCacheMode"`
 	// DefaultMaxTurns / DefaultMaxTokens 全局兜底上限 (0=不限)。
 	// 当模型/plan/role 未显式指定时生效; 需要更多回合/输出的场景可在 model 级单独调大覆盖。
 	DefaultMaxTurns  int `json:"defaultMaxTurns,omitempty"`
@@ -254,13 +261,16 @@ type ResolvedConfig struct {
 
 	// 网关层重试与退避 (模型级可配置; 语义见 ModelConfig.RetryCount 等字段)。
 	// RetryCount: 0=网关默认, -1=显式禁用, >0=额外重试次数。
-	RetryCount    int
-	RetryBaseSec  int
-	RetryMaxSec   int
-	RetryStatuses []int
+	RetryCount     int
+	RetryBaseSec   int
+	RetryMaxSec    int
+	RetryStatuses  []int
 	RetryBudgetSec int
 	// AutoFallbackEnabled 显式开启后才允许 api.Client 使用 FallbackModels 自动切换模型 (默认 false)。
 	AutoFallbackEnabled bool
+	// ThinkingPolicy 模型级思考控制原子能力配置 (已含 aliasOf 合并结果); 指向 api.Client.ThinkingPolicy。
+	// 仅修改本模型思考参数, 绝不切模型。见 ModelConfig.ThinkingPolicy。
+	ThinkingPolicy *thinkingpolicy.Config `json:"thinkingPolicy,omitempty"`
 
 	// ViaGateway 表示 BaseURL 已被 ApplyGatewayOverride 改指 LLM 网关
 	// (即进程设了 CLAUDE_GO_LLM_GATEWAY)。它决定 OutboundModelName 发别名还是裸名。
@@ -365,12 +375,15 @@ func (r *ProviderRegistry) rebuildLocked() {
 	pending := make(map[string]rawModelEntry)
 	for alias, raw := range r.rawModels {
 		if strings.TrimSpace(raw.params.AliasOf) == "" {
+			params := raw.params
+			// ThinkingPolicy 是指针字段, 克隆一份避免有效索引与 rawModels/调用方配置共享底层指针。
+			params.ThinkingPolicy = raw.params.ThinkingPolicy.Clone()
 			r.models[alias] = &ModelEntry{
 				Alias:        alias,
 				ProviderName: raw.declaredName,
 				DeclaredName: raw.declaredName,
 				Provider:     raw.provider,
-				Params:       raw.params,
+				Params:       params,
 			}
 			continue
 		}
@@ -509,6 +522,8 @@ func mergeModelConfig(base, override ModelConfig) ModelConfig {
 	if override.AutoFallbackEnabled {
 		out.AutoFallbackEnabled = true
 	}
+	// ThinkingPolicy 深拷贝合并: 只有一方非 nil 时 Merge 也会返回独立 Clone, 不共享指针。
+	out.ThinkingPolicy = thinkingpolicy.Merge(base.ThinkingPolicy, override.ThinkingPolicy)
 	return out
 }
 

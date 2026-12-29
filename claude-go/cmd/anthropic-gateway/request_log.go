@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/api"
+	"github.com/anthropic/claude-go/pkg/thinkingpolicy"
 )
 
 // gatewayRequestTrace 是一次入站 /messages 请求的关联状态。模型和上游指标由
@@ -23,6 +24,7 @@ type gatewayRequestTrace struct {
 	requestedModel string
 	model          string
 	resolved       string
+	bareModel      string // 出站裸模型名 (rc.ProviderName)
 	alias          string
 	aliasOf        string
 	provider       string
@@ -31,9 +33,35 @@ type gatewayRequestTrace struct {
 	dispatch       string
 	app            string
 	sessionID      string
+	userAgent      string
+	role           string
 	stream         bool
 	attempts       int
 	upstreamStatus int
+	cancelled      bool
+	upstreamFailed bool
+	errorKind      string
+	quotaExhausted bool
+
+	// 思考意图与观测 (overthinking 遥测专用)。
+	// thinkTracker 非并发安全, 所有访问都必须在持有 t.mu 时进行。
+	thinkTracker    *thinkingpolicy.Tracker
+	thinkObs        thinkingpolicy.Observation
+	hasThinkObs     bool
+	trackerUsed     bool
+	startedAt       time.Time
+	inTokens        int
+	outTokens       int
+	cacheReadTokens int
+	ttftMs          float64
+	stopReason      string
+
+	thinkIn         string
+	budgetTokensIn  int
+	effortIn        string
+	thinkTypeOut    string
+	effortOut       string
+	appliedPolicies []string
 
 	apiSeen       bool
 	apiRec        api.LLMCallRecord
@@ -49,7 +77,20 @@ func newGatewayRequestTrace(r *http.Request) (*http.Request, *gatewayRequestTrac
 	if !validGatewayRequestID(id) {
 		id = "gwreq-" + newSessionID()
 	}
-	tr := &gatewayRequestTrace{id: id}
+	role := ""
+	ua := ""
+	if r != nil {
+		role = firstNonEmpty(strings.TrimSpace(r.Header.Get("X-Agent-Role")), strings.TrimSpace(r.Header.Get("X-Role")))
+		ua = truncateRunes(r.UserAgent(), 120)
+	}
+	tr := &gatewayRequestTrace{
+		id:              id,
+		userAgent:       ua,
+		role:            role,
+		thinkTracker:    thinkingpolicy.NewTracker(),
+		appliedPolicies: []string{},
+		startedAt:       time.Now(),
+	}
 	return r.WithContext(context.WithValue(r.Context(), gatewayRequestTraceKey{}, tr)), tr
 }
 
@@ -96,6 +137,18 @@ func (t *gatewayRequestTrace) observeAPI(rec api.LLMCallRecord) {
 	t.upstreamStatus = rec.HTTPStatus
 	t.apiSeen = true
 	t.apiRec = rec
+	if rec.StopReason != "" {
+		t.stopReason = rec.StopReason
+	}
+	if rec.ErrorKind != "" {
+		t.errorKind = rec.ErrorKind
+		if rec.ErrorKind == "quota_exhausted" {
+			t.quotaExhausted = true
+		}
+	}
+	if rec.Status == "error" {
+		t.upstreamFailed = true
+	}
 	t.mu.Unlock()
 }
 
@@ -168,8 +221,12 @@ func (g *gateway) handleMessages(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Request-ID", tr.id)
 	sw := &gatewayStatusWriter{ResponseWriter: w}
 	defer func() {
+		if r.Context().Err() != nil {
+			tr.markCancelled()
+		}
 		tr.log(sw.status, started)
 		g.recordFeatureEvent(tr, sw.status, started)
+		g.recordOverthinkingEvent(tr, sw.status, started)
 	}()
 	g.handleMessagesRequest(sw, r)
 }

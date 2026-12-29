@@ -523,6 +523,7 @@ func (sm *SessionManager) clientForAlias(alias string) *api.Client {
 	cli := api.NewClient(rc.BaseURL, rc.APIKey, rc.OutboundModelName())
 	cli.Protocol = rc.Protocol
 	cli.ReasoningPlayback = rc.ReasoningPlayback
+	cli.ThinkingPolicy = rc.ThinkingPolicy
 	cli.SetProxy(rc.Proxy)
 	if rc.CallTimeoutSec > 0 {
 		cli.CallTimeout = time.Duration(rc.CallTimeoutSec) * time.Second

@@ -57,6 +57,7 @@ import (
 
 	"github.com/anthropic/claude-go/pkg/degeneration"
 	"github.com/anthropic/claude-go/pkg/textutil"
+	"github.com/anthropic/claude-go/pkg/thinkingpolicy"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -335,6 +336,7 @@ func StreamResponsesWS(
 	cfg ResponsesWSConfig,
 	req types.APIRequest,
 	emit func(types.StreamDelta) error,
+	policy ...*thinkingpolicy.Config,
 ) (ResponsesWSTurnResult, error) {
 	if pool == nil {
 		pool = DefaultResponsesWSPool()
@@ -342,7 +344,10 @@ func StreamResponsesWS(
 	if emit == nil {
 		emit = func(types.StreamDelta) error { return nil }
 	}
-	rreq, err := anthropicToResponses(req, false)
+	if p := firstThinkingPolicy(policy); p != nil {
+		thinkingpolicy.ApplyToRequest(&req, p)
+	}
+	rreq, err := anthropicToResponses(req, false, policy...)
 	if err != nil {
 		return ResponsesWSTurnResult{}, err
 	}
@@ -2379,12 +2384,16 @@ func streamResponsesHTTPDetailed(
 	baseURL, apiKey, sessionID string,
 	req types.APIRequest,
 	emit func(types.StreamDelta) error,
+	policy ...*thinkingpolicy.Config,
 ) (responsesHTTPInfo, error) {
 	if emit == nil {
 		emit = func(types.StreamDelta) error { return nil }
 	}
 	var info responsesHTTPInfo
-	rreq, err := anthropicToResponses(req, true)
+	if p := firstThinkingPolicy(policy); p != nil {
+		thinkingpolicy.ApplyToRequest(&req, p)
+	}
+	rreq, err := anthropicToResponses(req, true, policy...)
 	if err != nil {
 		return info, err
 	}
@@ -2481,9 +2490,13 @@ func collectResponsesHTTPDetailed(
 	hc *http.Client,
 	baseURL, apiKey, sessionID string,
 	req types.APIRequest,
+	policy ...*thinkingpolicy.Config,
 ) (*types.APIResponse, responsesHTTPInfo, error) {
 	var info responsesHTTPInfo
-	rreq, err := anthropicToResponses(req, false)
+	if p := firstThinkingPolicy(policy); p != nil {
+		thinkingpolicy.ApplyToRequest(&req, p)
+	}
+	rreq, err := anthropicToResponses(req, false, policy...)
 	if err != nil {
 		return nil, info, err
 	}
@@ -2592,7 +2605,7 @@ func (c *Client) streamResponsesHTTPDetailed(
 	if sessionID == "" {
 		sessionID = extraHeaderValue(c.ExtraHeaders, OpencodeSessionHeader)
 	}
-	return streamResponsesHTTPDetailed(ctx, c.streamingHTTPClient(), c.BaseURL, c.APIKey, sessionID, req, emit)
+	return streamResponsesHTTPDetailed(ctx, c.streamingHTTPClient(), c.BaseURL, c.APIKey, sessionID, req, emit, c.ThinkingPolicy)
 }
 
 // collectResponsesHTTP 是 Client 侧的非流式 HTTP 回退入口。
@@ -2609,7 +2622,7 @@ func (c *Client) collectResponsesHTTPDetailed(
 	if sessionID == "" {
 		sessionID = extraHeaderValue(c.ExtraHeaders, OpencodeSessionHeader)
 	}
-	return collectResponsesHTTPDetailed(ctx, c.Client, c.BaseURL, c.APIKey, sessionID, req)
+	return collectResponsesHTTPDetailed(ctx, c.Client, c.BaseURL, c.APIKey, sessionID, req, c.ThinkingPolicy)
 }
 
 // responsesWSObservationFromTurn 把一轮 WS 传输结果折算成记录侧观测。
@@ -2660,11 +2673,15 @@ func (c *Client) streamResponsesWS(
 	streamRec *LLMCallRecord,
 	streamErrMsg *string,
 	streamRetries *int,
+	thinkTrackers ...*thinkingpolicy.Tracker,
 ) {
 	sentAt := time.Now()
 	ttftSet := false
 
 	emit := func(d types.StreamDelta) error {
+		if len(thinkTrackers) > 0 && thinkTrackers[0] != nil {
+			thinkTrackers[0].ObserveDelta(d, time.Now())
+		}
 		if text := streamDeltaText(d); text != "" && guard.Feed(text) {
 			return &DegenerateOutputError{Reason: guard.Reason(), Runes: guard.TriggeredAtRunes()}
 		}
@@ -2723,7 +2740,7 @@ func (c *Client) streamResponsesWS(
 		APIKey:    c.APIKey,
 		Proxy:     c.Proxy,
 		SessionID: sessionID,
-	}, req, emit)
+	}, req, emit, c.ThinkingPolicy)
 
 	fallbackHTTP := false
 	fallbackReason := ""
@@ -2799,6 +2816,7 @@ func CollectResponsesWS(
 	pool *ResponsesWSPool,
 	cfg ResponsesWSConfig,
 	req types.APIRequest,
+	policy ...*thinkingpolicy.Config,
 ) (*types.APIResponse, ResponsesWSTurnResult, error) {
 	resp := &types.APIResponse{
 		Type: "message", Role: "assistant", Model: req.Model,
@@ -2890,6 +2908,9 @@ func mergeUsage(dst *types.Usage, src *types.Usage) {
 	if src.CacheCreationInputTokens > 0 {
 		dst.CacheCreationInputTokens = src.CacheCreationInputTokens
 	}
+	if src.ThinkingTokens > 0 {
+		dst.ThinkingTokens = src.ThinkingTokens
+	}
 }
 
 // sendResponsesWSDirect 是 Client 非流式路径的 WebSocket 分支。
@@ -2914,7 +2935,7 @@ func (c *Client) sendResponsesWSDirect(
 		APIKey:    c.APIKey,
 		Proxy:     c.Proxy,
 		SessionID: sessionID,
-	}, req)
+	}, req, c.ThinkingPolicy)
 	// WS 未产出任何内容前失败 → HTTP /responses 回退重发全量 (语义见
 	// streamResponsesWS 的同名分支)。非流式没有"已交付内容"的概念, 但仍用
 	// Committed 统一边界: 它只在一轮真正跑完时才为真, 失败轮恒为 false。
@@ -2984,6 +3005,7 @@ func (c *Client) sendResponsesWSDirect(
 			rec.CacheCreationTokens = result.Usage.CacheCreationInputTokens
 			rec.TotalTokens = rec.InputTokens + rec.OutputTokens + rec.CacheReadTokens + rec.CacheCreationTokens
 		}
+		fillThinkingObservation(&rec, thinkingpolicy.FromResponse(result))
 		*debugErr = rec.ErrorMessage
 		emit(rec)
 		return nil, degenErr
@@ -3008,6 +3030,7 @@ func (c *Client) sendResponsesWSDirect(
 		rec.CacheCreationTokens = result.Usage.CacheCreationInputTokens
 		rec.TotalTokens = rec.InputTokens + rec.OutputTokens + rec.CacheReadTokens + rec.CacheCreationTokens
 	}
+	fillThinkingObservation(&rec, thinkingpolicy.FromResponse(result))
 	emit(rec)
 	return result, nil
 }

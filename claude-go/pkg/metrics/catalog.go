@@ -59,6 +59,13 @@ var catalog = []MetricDesc{
 	{Module: "llm", Name: MLLMTimeoutCount, ZH: "超时次数", EN: "Timeout count", Unit: "count", Kind: KindCounter, Panel: "llm"},
 	{Module: "llm", Name: MLLMRefusalCount, ZH: "拒答次数", EN: "Refusal count", Unit: "count", Kind: KindCounter, Panel: "llm"},
 	{Module: "llm", Name: MLLMPromptTooLong, ZH: "Prompt 超长次数", EN: "Prompt-too-long count", Unit: "count", Kind: KindCounter, Panel: "llm"},
+	{Module: "llm", Name: MLLMThinkingChars, ZH: "思考内容字符数 (成功调用含 0)", EN: "Thinking content characters per call (explicit 0 on success)", Unit: "chars", Kind: KindHistogram, Panel: "llm"},
+	{Module: "llm", Name: MLLMTextChars, ZH: "正文内容字符数", EN: "Text content characters per call", Unit: "chars", Kind: KindHistogram, Panel: "llm"},
+	{Module: "llm", Name: MLLMThinkingTokensEst, ZH: "有效思考 token 数 (报告优先/估算)", EN: "Effective thinking tokens (reported or estimated)", Unit: "tokens", Kind: KindHistogram, Panel: "llm"},
+	{Module: "llm", Name: MLLMThinkingRatio, ZH: "思考 token 占输出 token 比例", EN: "Thinking tokens to output tokens ratio", Unit: "ratio", Kind: KindHistogram, Panel: "llm"},
+	{Module: "llm", Name: MLLMThinkingDurationMs, ZH: "思考增量持续时间 (毫秒)", EN: "Thinking delta first-to-last duration (ms)", Unit: "ms", Kind: KindHistogram, Panel: "llm"},
+	{Module: "llm", Name: MLLMPureThinkingTrunc, ZH: "纯思考截断次数 (仅思考无正文无工具)", EN: "Pure thinking truncation count (max_tokens with thinking only)", Unit: "count", Kind: KindCounter, Panel: "llm"},
+	{Module: "llm", Name: MLLMQuotaExhaustedCount, ZH: "配额耗尽次数 (quota_exhausted)", EN: "Quota exhausted count (distinct from 429 rate_limit)", Unit: "count", Kind: KindCounter, Panel: "llm"},
 
 	// LLM 限流 / 熔断
 	{Module: "llm", Name: MLLMGuardInFlight, ZH: "当前在途并发数", EN: "In-flight requests", Unit: "count", Kind: KindGauge, Panel: "llm"},

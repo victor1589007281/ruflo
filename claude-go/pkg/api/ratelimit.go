@@ -490,6 +490,7 @@ const (
 	RateLimitConcurrency               // 并发数限制 (如 coding.dashscope "concurrency allocated quota")
 	RateLimitBilling                   // 计费问题 → 不重试
 	RateLimitOverloaded                // 503/529 服务过载 → 长退避
+	RateLimitUsageLimit                // 套餐/周期用量配额耗尽 (如 GoUsageLimitError / usage limit exceeded) → 不重试
 )
 
 // Classify429 根据错误内容分类限流类型
@@ -503,6 +504,16 @@ func Classify429(statusCode int, body string) RateLimitKind {
 
 	lower := strings.ToLower(body)
 
+	// 不可重试的配额/计费耗尽必须放在 TPM/TPS 子串匹配之前：
+	// 1) 上游 GoUsageLimitError 文案里常带 "token"/URL 等词，避免被宽松子串误判为瞬时限流；
+	// 2) 子串 "tps" 本身会命中 URL 里的 "https"，把带文档链接的错误体误判成 TPM 重试风暴。
+	if isUsageLimitText(lower) {
+		return RateLimitUsageLimit
+	}
+	if strings.Contains(lower, "commodity") || strings.Contains(lower, "prepaid") || strings.Contains(lower, "overdue") || strings.Contains(lower, "insufficient_quota") {
+		return RateLimitBilling
+	}
+
 	// DashScope / coding 端点 并发限制
 	if strings.Contains(lower, "concurrency allocated quota") {
 		return RateLimitConcurrency
@@ -514,16 +525,41 @@ func Classify429(statusCode int, body string) RateLimitKind {
 	if strings.Contains(lower, "allocationquota") || strings.Contains(lower, "allocation_quota") || strings.Contains(lower, "tps") || strings.Contains(lower, "tpm") {
 		return RateLimitTPM
 	}
-	if strings.Contains(lower, "commodity") || strings.Contains(lower, "prepaid") || strings.Contains(lower, "overdue") || strings.Contains(lower, "insufficient_quota") {
-		return RateLimitBilling
-	}
 
 	return RateLimitRPM
 }
 
+func isUsageLimitText(lower string) bool {
+	return strings.Contains(lower, "gousagelimiterror") ||
+		strings.Contains(lower, "go_usage_limit_error") ||
+		strings.Contains(lower, "usage_limit_exceeded") ||
+		strings.Contains(lower, "usage limit exceeded") ||
+		strings.Contains(lower, "usage limit reached") ||
+		strings.Contains(lower, "monthly usage limit") ||
+		strings.Contains(lower, "weekly usage limit")
+}
+
+// IsQuotaExhaustedBody 判断响应体是否属于不可重试的配额/计费耗尽（原地快速失败，不跨模型切换）。
+func IsQuotaExhaustedBody(status int, body string) bool {
+	if status != 429 && status != 400 {
+		return false
+	}
+	lower := strings.ToLower(body)
+	if isUsageLimitText(lower) {
+		return true
+	}
+	return strings.Contains(lower, "commodity") || strings.Contains(lower, "prepaid") ||
+		strings.Contains(lower, "overdue") || strings.Contains(lower, "insufficient_quota")
+}
+
+// IsNonRetryable429 判断该 429 是否为不可重试的计费/用量配额耗尽（区别于 RPM/TPM/并发瞬时限流）。
+func IsNonRetryable429(status int, body string) bool {
+	return status == 429 && !Classify429(status, body).ShouldRetry()
+}
+
 // ShouldRetry 判断该限流类型是否应重试
 func (k RateLimitKind) ShouldRetry() bool {
-	return k != RateLimitBilling
+	return k != RateLimitBilling && k != RateLimitUsageLimit
 }
 
 // String 返回中文描述
@@ -539,6 +575,8 @@ func (k RateLimitKind) String() string {
 		return "并发数超限(Concurrency)"
 	case RateLimitBilling:
 		return "计费/配额问题(不可重试)"
+	case RateLimitUsageLimit:
+		return "用量配额已耗尽(不可重试)"
 	case RateLimitOverloaded:
 		return "服务过载(503/529)"
 	default:

@@ -4199,6 +4199,7 @@ func buildAdvisorClient(jsonCfg *feishu.JSONConfig, projectSettings *settings.Se
 	}
 	client.Protocol = advResolved.Protocol
 	client.ReasoningPlayback = advResolved.ReasoningPlayback
+	client.ThinkingPolicy = advResolved.ThinkingPolicy
 	client.SetProxy(advResolved.Proxy)
 	client.Tag = "advisor"
 	if advResolved.CallTimeoutSec > 0 {
@@ -4231,6 +4232,7 @@ func buildPlanClient(jsonCfg *feishu.JSONConfig, alias string) (*api.Client, boo
 	}
 	client.Protocol = planResolved.Protocol
 	client.ReasoningPlayback = planResolved.ReasoningPlayback
+	client.ThinkingPolicy = planResolved.ThinkingPolicy
 	client.SetProxy(planResolved.Proxy)
 	client.Tag = "plan"
 	if planResolved.CallTimeoutSec > 0 {
@@ -4548,6 +4550,7 @@ func buildEngine() (*engine.QueryEngine, error) {
 		// 漏设会导致 chat/responses 模型 (glm/mimo/muse-spark) 全部被路由到 /messages 而失败。
 		apiClient.Protocol = resolvedModel.Protocol
 		apiClient.ReasoningPlayback = resolvedModel.ReasoningPlayback
+		apiClient.ThinkingPolicy = resolvedModel.ThinkingPolicy
 		// 模型级出站代理: 只有配置了 proxy 的模型 (如 muse-spark 走东京 tinyproxy) 走代理。
 		apiClient.SetProxy(resolvedModel.Proxy)
 		// 模型级超时覆盖 (本地 Ollama 解码慢, 配置中可调大)

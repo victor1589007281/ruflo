@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/anthropic/claude-go/pkg/thinkingpolicy"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -114,6 +115,9 @@ type openAIRequest struct {
 	StreamOptions *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options,omitempty"`
+	// 模型级 openaiThinking 原子能力开启后才非空：透传 thinking 对象 / reasoning_effort。
+	Thinking        json.RawMessage `json:"thinking,omitempty"`
+	ReasoningEffort string          `json:"reasoning_effort,omitempty"`
 }
 
 // buildOpenAIRequest 把 Anthropic 请求翻译为 OpenAI body。
@@ -122,6 +126,10 @@ func (c *Client) buildOpenAIRequest(req types.APIRequest, stream bool) (*openAIR
 	oreq, err := anthropicToOpenAI(req, stream, c.ReasoningPlayback)
 	if err != nil {
 		return nil, nil, err
+	}
+	if th, eff := thinkingpolicy.OpenAIThinkingFields(req, c.ThinkingPolicy); len(th) > 0 || eff != "" {
+		oreq.Thinking = th
+		oreq.ReasoningEffort = eff
 	}
 	body, err := json.Marshal(oreq)
 	if err != nil {
@@ -441,6 +449,9 @@ type openAIResponse struct {
 		PromptTokensDetails struct {
 			CachedTokens int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
+		CompletionTokensDetails struct {
+			ReasoningTokens int `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
 	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
@@ -477,6 +488,7 @@ func parseOpenAIResponse(model string, raw []byte) (types.APIResponse, error) {
 		r.Usage.PromptTokens,
 		r.Usage.CompletionTokens,
 		r.Usage.PromptTokensDetails.CachedTokens,
+		r.Usage.CompletionTokensDetails.ReasoningTokens,
 	)
 	if resp.Content == nil {
 		resp.Content = []types.ContentBlock{}
@@ -566,6 +578,9 @@ type openAIUsage struct {
 	PromptTokensDetails struct {
 		CachedTokens int `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
+	CompletionTokensDetails struct {
+		ReasoningTokens int `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
 }
 
 // captureUsage 把上游 usage 存入翻译器, 供 message_delta 记账。
@@ -577,6 +592,7 @@ func (t *openAIStreamTranslator) captureUsage(u *openAIUsage) {
 		u.PromptTokens,
 		u.CompletionTokens,
 		u.PromptTokensDetails.CachedTokens,
+		u.CompletionTokensDetails.ReasoningTokens,
 	)
 }
 

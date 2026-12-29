@@ -56,6 +56,7 @@ func buildClientFromAlias(alias string) (*api.Client, error) {
 	}
 	client.Protocol = resolved.Protocol
 	client.ReasoningPlayback = resolved.ReasoningPlayback
+	client.ThinkingPolicy = resolved.ThinkingPolicy
 	client.SetProxy(resolved.Proxy)
 	if resolved.CallTimeoutSec > 0 {
 		client.CallTimeout = time.Duration(resolved.CallTimeoutSec) * time.Second

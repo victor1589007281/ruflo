@@ -40,6 +40,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/edg"
 	"github.com/anthropic/claude-go/pkg/sandbox"
 	"github.com/anthropic/claude-go/pkg/sync"
+	"github.com/anthropic/claude-go/pkg/thinkingpolicy"
 )
 
 // BotConfig 飞书机器人配置
@@ -785,6 +786,9 @@ type ProviderModelConfig struct {
 	RetryBudgetSec int `json:"retryBudgetSec,omitempty"`
 	// AutoFallbackEnabled 模型级是否允许失败自动切备用模型 (默认 false, 模型不改)。
 	AutoFallbackEnabled bool `json:"autoFallbackEnabled,omitempty"`
+	// ThinkingPolicy 按模型组合开启的思考控制原子能力; 仅影响本模型思考参数, 绝不切模型。
+	// 语义见 modelconfig.ModelConfig.ThinkingPolicy 与 pkg/thinkingpolicy。
+	ThinkingPolicy *thinkingpolicy.Config `json:"thinkingPolicy,omitempty"`
 }
 
 // ProviderConfig 单个厂商的 API 连接参数。
@@ -805,14 +809,14 @@ type PlanModelConfig struct {
 
 // AISection AI 模型配置段 (只保留别名模式)。
 type AISection struct {
-	ModelAlias      string   `json:"modelAlias,omitempty"`      // 全局默认模型别名
-	ExecutionModel  string   `json:"executionModel,omitempty"`  // 自动相位路由的快速执行模型 (Path B, 工具消费回合); 空=关闭
-	PlanModel       string   `json:"planModel,omitempty"`       // 规划期独立模型 (plan mode 专用, 类似 advisor 独立客户端); 空=关闭
-	FallbackAliases []string `json:"fallbackAliases,omitempty"` // 全局默认备用模型别名
-	AutoFallbackEnabled bool   `json:"autoFallbackEnabled,omitempty"` // 显式 true 才允许自动切换备用模型 (P1-5 默认 false)
-	PromptCacheMode string   `json:"promptCacheMode,omitempty"` // "auto"(默认)/"on"/"off"
-	MaxTurns        int      `json:"maxTurns,omitempty"`        // 全局默认最大回合数 (0=不限); 防 agent 无界循环
-	MaxTokens       int      `json:"maxTokens,omitempty"`       // 全局默认最大输出 token (0=用引擎默认)
+	ModelAlias          string   `json:"modelAlias,omitempty"`          // 全局默认模型别名
+	ExecutionModel      string   `json:"executionModel,omitempty"`      // 自动相位路由的快速执行模型 (Path B, 工具消费回合); 空=关闭
+	PlanModel           string   `json:"planModel,omitempty"`           // 规划期独立模型 (plan mode 专用, 类似 advisor 独立客户端); 空=关闭
+	FallbackAliases     []string `json:"fallbackAliases,omitempty"`     // 全局默认备用模型别名
+	AutoFallbackEnabled bool     `json:"autoFallbackEnabled,omitempty"` // 显式 true 才允许自动切换备用模型 (P1-5 默认 false)
+	PromptCacheMode     string   `json:"promptCacheMode,omitempty"`     // "auto"(默认)/"on"/"off"
+	MaxTurns            int      `json:"maxTurns,omitempty"`            // 全局默认最大回合数 (0=不限); 防 agent 无界循环
+	MaxTokens           int      `json:"maxTokens,omitempty"`           // 全局默认最大输出 token (0=用引擎默认)
 	// LongHorizonMaxTurns 长程任务档的回合上限 (H4-3)。产码/测试/修复这类没有自然
 	// 下界的任务取这个值; 常规任务仍取 maxTurns。0 = 不开分层 (长程档回落 maxTurns)。
 	LongHorizonMaxTurns int                        `json:"longHorizonMaxTurns,omitempty"`
@@ -1104,6 +1108,7 @@ func (jc *JSONConfig) ToModelConfigJSON() modelconfig.ConfigJSON {
 					RetryStatuses:        mc.RetryStatuses,
 					RetryBudgetSec:       mc.RetryBudgetSec,
 					AutoFallbackEnabled:  mc.AutoFallbackEnabled,
+					ThinkingPolicy:       mc.ThinkingPolicy.Clone(),
 				}
 			}
 			out.Providers[name] = modelconfig.ProviderConfig{

@@ -468,6 +468,7 @@ func harnessEvoClientFromResolved(resolved modelconfig.ResolvedConfig) *api.Clie
 	c.PromptCacheMode = resolved.PromptCacheMode
 	c.Protocol = resolved.Protocol
 	c.ReasoningPlayback = resolved.ReasoningPlayback
+	c.ThinkingPolicy = resolved.ThinkingPolicy
 	c.SetProxy(resolved.Proxy)
 	if resolved.FirstTokenTimeoutSec > 0 {
 		c.FirstTokenTimeout = time.Duration(resolved.FirstTokenTimeoutSec) * time.Second

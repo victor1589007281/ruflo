@@ -230,6 +230,7 @@ func (r *ConfigResolver) resolveAlias(alias string) ResolvedConfig {
 	cfg.RetryMaxSec = entry.Params.RetryMaxSec
 	cfg.RetryStatuses = entry.Params.RetryStatuses
 	cfg.RetryBudgetSec = entry.Params.RetryBudgetSec
+	cfg.ThinkingPolicy = entry.Params.ThinkingPolicy.Clone()
 	// AutoFallbackEnabled: 全局或模型级任一显式 true 即开启 (与 Resolve 路径同一 OR 语义); 默认两者均 false → 不切模型。
 	cfg.AutoFallbackEnabled = entry.Params.AutoFallbackEnabled || r.global.AutoFallbackEnabled
 

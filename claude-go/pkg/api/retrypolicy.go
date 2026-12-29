@@ -188,14 +188,23 @@ func DoWithRetry(
 		}
 
 		// prompt_too_long 是确定性请求错误: 即使 400 在可重试状态码里也不能重试
-		// (透传路径否则会带着同一份超长上下文再打上游并放大故障)。只对 4xx 的
-		// 少数状态码做有界预读并回放 body, 不改变其它响应的形状。
-		if policy.Retryable(resp.StatusCode) {
+		// (透传路径否则会带着同一份超长上下文再打上游并放大故障)。429 同理:
+		// 套餐用量配额耗尽 (GoUsageLimitError 等) 在重试窗口内不可能恢复, 必须原地
+		// 停止重试。只对 4xx 的少数状态码做有界预读并回放 body, 不改变响应形状。
+		if policy.Retryable(resp.StatusCode) || resp.StatusCode == http.StatusTooManyRequests {
 			var ptl bool
 			resp, ptl = peekPromptTooLongResponse(resp)
 			if ptl {
 				log.Printf("[api] 上游 status=%d 为 prompt_too_long, 停止重试 (attempts=%d)", resp.StatusCode, attempts)
 				return resp, attempts, nil
+			}
+			if resp.StatusCode == http.StatusTooManyRequests {
+				var noRetry bool
+				resp, noRetry = peekNonRetryable429Response(resp)
+				if noRetry {
+					log.Printf("[api] 上游 status=429 为不可重试用量配额耗尽, 停止重试 (attempts=%d)", attempts)
+					return resp, attempts, nil
+				}
 			}
 		}
 
@@ -250,6 +259,24 @@ func peekPromptTooLongResponse(resp *http.Response) (*http.Response, bool) {
 		}
 	}
 	return resp, ptl
+}
+
+// peekNonRetryable429Response 对 429 响应做有界预读并原样回放 body；若属于不可重试的
+// 计费/用量配额耗尽（Classify429.ShouldRetry()==false）返回 stop=true。
+func peekNonRetryable429Response(resp *http.Response) (*http.Response, bool) {
+	if resp == nil || resp.Body == nil || resp.StatusCode != http.StatusTooManyRequests {
+		return resp, false
+	}
+	const peekLimit = 64 << 10
+	peek, _ := io.ReadAll(io.LimitReader(resp.Body, peekLimit))
+	stop := IsNonRetryable429(resp.StatusCode, string(peek))
+	if len(peek) > 0 {
+		resp.Body = &replayReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(peek), resp.Body),
+			Closer: resp.Body,
+		}
+	}
+	return resp, stop
 }
 
 // drainAndClose 尽力读完一小段 body 再关闭。限长读取: 上游可能回一个巨大的错误页,

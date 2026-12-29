@@ -382,6 +382,7 @@ func NewBot(config *BotConfig) (*Bot, error) {
 	aiClient := api.NewClient(defaultResolved.BaseURL, defaultResolved.APIKey, defaultResolved.OutboundModelName())
 	aiClient.Protocol = defaultResolved.Protocol
 	aiClient.ReasoningPlayback = defaultResolved.ReasoningPlayback
+	aiClient.ThinkingPolicy = defaultResolved.ThinkingPolicy
 	aiClient.SetProxy(defaultResolved.Proxy) // 仅默认模型配置了 proxy 时启用 (如 muse-spark 经东京代理)
 	aiClient.Tag = "feishu"
 	if len(defaultResolved.FallbackModels) > 0 {
@@ -601,6 +602,7 @@ func NewBot(config *BotConfig) (*Bot, error) {
 			advisorClient := api.NewClient(advResolved.BaseURL, advResolved.APIKey, advResolved.OutboundModelName())
 			advisorClient.Protocol = advResolved.Protocol
 			advisorClient.ReasoningPlayback = advResolved.ReasoningPlayback
+			advisorClient.ThinkingPolicy = advResolved.ThinkingPolicy
 			advisorClient.SetProxy(advResolved.Proxy)
 			advisorClient.Tag = "advisor"
 			if advResolved.CallTimeoutSec > 0 {
@@ -635,6 +637,7 @@ func NewBot(config *BotConfig) (*Bot, error) {
 			planClient := api.NewClient(planResolved.BaseURL, planResolved.APIKey, planResolved.OutboundModelName())
 			planClient.Protocol = planResolved.Protocol
 			planClient.ReasoningPlayback = planResolved.ReasoningPlayback
+			planClient.ThinkingPolicy = planResolved.ThinkingPolicy
 			planClient.SetProxy(planResolved.Proxy)
 			planClient.Tag = "plan"
 			if planResolved.CallTimeoutSec > 0 {
@@ -699,6 +702,12 @@ func NewBot(config *BotConfig) (*Bot, error) {
 				"output_tokens": rec.OutputTokens,
 				"retries":       rec.Retries,
 				"error_kind":    rec.ErrorKind,
+				// 思考观测字段与上面相邻字段同风格 (无条件平铺; 完整记录也在 record 里)。
+				"thinking_chars":           rec.ThinkingChars,
+				"thinking_tokens_est":      rec.ThinkingTokensEst,
+				"thinking_ratio":           rec.ThinkingRatio,
+				"pure_thinking_truncation": rec.PureThinkingTruncation,
+				"thinking_duration_ms":     rec.ThinkingDurationMs,
 			},
 		})
 	}
@@ -1185,6 +1194,9 @@ func (b *Bot) ReloadModelConfig(path string) error {
 		// 若也加 if != "" 守卫, 配置里删掉 reasoningPlayback 之后这个 client 会一直留着
 		// 上一次的字段名 —— 热重载的语义是"以新配置为准", 不是"只加不减"。
 		b.apiClient.ReasoningPlayback = rc.ReasoningPlayback
+		// 与 ReasoningPlayback 同理无条件赋值: 新配置删掉 thinkingPolicy 时必须清成 nil,
+		// 不能因 nil 守卫残留旧策略。
+		b.apiClient.ThinkingPolicy = rc.ThinkingPolicy
 	}
 	if b.sessions != nil {
 		b.sessions.SetDefaultModelConfig(rc)
@@ -3855,6 +3867,7 @@ func (b *Bot) handleAdvisorCommand(ctx context.Context, messageID, text string) 
 		client := api.NewClient(resolved.BaseURL, resolved.APIKey, resolved.OutboundModelName())
 		client.Protocol = resolved.Protocol
 		client.ReasoningPlayback = resolved.ReasoningPlayback
+		client.ThinkingPolicy = resolved.ThinkingPolicy
 		client.SetProxy(resolved.Proxy)
 		client.Tag = "advisor"
 		if resolved.CallTimeoutSec > 0 {
@@ -4362,6 +4375,7 @@ func buildModelConfigJSON(cfg *BotConfig) modelconfig.ConfigJSON {
 				DeadlineRetryBaseSec: mc.DeadlineRetryBaseSec,
 				RetryBudgetSec:       mc.RetryBudgetSec,
 				AutoFallbackEnabled:  mc.AutoFallbackEnabled,
+				ThinkingPolicy:       mc.ThinkingPolicy.Clone(),
 			}
 		}
 		out.Providers[name] = modelconfig.ProviderConfig{

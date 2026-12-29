@@ -42,6 +42,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/gatewaytelemetry"
 	"github.com/anthropic/claude-go/pkg/hotreload"
 	"github.com/anthropic/claude-go/pkg/httpauth"
+	"github.com/anthropic/claude-go/pkg/thinkingpolicy"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -124,6 +125,19 @@ func main() {
 		log.Printf("[anthropic-gateway] 特性遥测已开启 feature=%s gateway=%s instance=%s dir=%s",
 			responsesWSFeatureID, store.Gateway(), store.Instance(), store.Dir())
 	}
+	gw.stateDir = stateDir
+	// 雷霆大思考 / 思考控制遥测使用独立的 overthinking 分片目录, 绝不写进 responses_ws
+	// 目录污染现有 WS 面板口径。初始化失败只记日志, 不影响任何请求路径。
+	if store, serr := gatewaytelemetry.NewStore(stateDir, overthinkingFeatureID, gatewayID, instanceID); serr != nil {
+		log.Printf("[anthropic-gateway] 特性遥测初始化失败 (feature=%s): %v", overthinkingFeatureID, serr)
+	} else {
+		gw.overthinkStore = store
+		log.Printf("[anthropic-gateway] 特性遥测已开启 feature=%s gateway=%s instance=%s dir=%s",
+			overthinkingFeatureID, store.Gateway(), store.Instance(), store.Dir())
+	}
+	defer func() {
+		_ = gw.overthinkStore.Close()
+	}()
 
 	// 配置热加载: providers / models / ai 改了立即生效, 不必重启网关。
 	// 网关的 api.Client 本来就是每请求按 rc 重建的 (buildClient), 所以注册表与解析器
@@ -192,6 +206,9 @@ func newGatewayHandler(gw *gateway) http.Handler {
 	mux.HandleFunc("/v1/usage", gw.handleUsage)
 	mux.HandleFunc("/usage", gw.handleUsage)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
+	// 思考控制原子能力与「雷霆大思考」遥测管理口 (本地管理口风格, 无需鉴权)。
+	mux.HandleFunc("/admin/overthinking/capabilities", gw.handleOverthinkingCapabilities)
+	mux.HandleFunc("/admin/overthinking/health", gw.handleOverthinkingHealth)
 
 	// APP 来源标识 (与 :18080 同一套信任级)。直接请求本网关的客户端 (moqi/
 	// askforge/studyforge 经 18989 或 18081) 大多没有注册表 token, 自报头记成
@@ -249,6 +266,13 @@ type gateway struct {
 	// featureStore 负责 Responses WebSocket 等网关特性的检测/质量事件落盘。
 	// 为 nil 时（测试或初始化失败）只是不落盘，不影响请求路径。
 	featureStore *gatewaytelemetry.Store
+
+	// overthinkStore 负责思考控制/大思考遥测 (feature="overthinking") 独立分片落盘。
+	// 与 featureStore 完全隔离; stateDir / 计数器供 /admin/overthinking/health 展示。
+	overthinkStore       *gatewaytelemetry.Store
+	stateDir             string
+	overthinkRecorded    int64 // 由 sync/atomic 读写
+	overthinkWriteErrors int64 // 由 sync/atomic 读写
 }
 
 // lastGoodEntry 一次会话级的成功解析记录。
@@ -457,7 +481,11 @@ func buildClient(rc modelconfig.ResolvedConfig) *api.Client {
 	if rc.RetryBudgetSec != 0 {
 		c.RetryBudget = time.Duration(rc.RetryBudgetSec) * time.Second
 	}
-	c.AutoFallbackEnabled = rc.AutoFallbackEnabled
+	// ThinkingPolicy 交给 api.Client 在协议翻译层统一应用一次 (ApplyToRequest +
+	// Responses/OpenAI 字段映射都在 api.Client 内部完成), 网关不在出站前重复改写。
+	c.ThinkingPolicy = rc.ThinkingPolicy
+	// 网关绝不开启跨模型自动切换: 所有失败 (含配额耗尽 429) 都在当前模型原地快速失败。
+	c.AutoFallbackEnabled = false
 	return c
 }
 
@@ -566,6 +594,7 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 		rc.Alias, rc.ProviderName, rc.AliasOf, rc.Provider, rc.Protocol,
 		transport, transport, gatewayAppLabel(r), requestSessionHeader(r),
 	)
+	initOverthinkingTrace(requestTrace, r, req, rc.ProviderName)
 	// 视频策略: 按 config 的 video 标注决定原生/抽帧/拒绝。
 	//   native  → anthropic 透传 (kimi 官方 coding 端点实测接受 video 块);
 	//             opencode 透传会 400, 视频请求改走 openai 翻译 (video_url);
@@ -611,6 +640,18 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// 思考策略: bridge_anthropic 开启且入站 thinking.type == "disabled" 时, 仅本次请求
+	// 强制切到原生 Anthropic 透传 (/messages), 保留 thinking.disabled 原样发给上游 ——
+	// 不修改 rc / 注册表, 也绝不切换模型。
+	pol := g.thinkingPolicyForResolved(rc)
+	if bridgeToAnthropic(pol, thinkingpolicy.ParseRequested(req.Thinking, req.OutputConfig), transport, rc.BaseURL, videoForceOpenAI) {
+		transport = "anthropic"
+		requestTrace.setDispatchTransport("anthropic")
+		requestTrace.addAppliedPolicies("disabled_bridge_anthropic")
+		log.Printf("[anthropic-gateway] bridge_anthropic model=%s 入站 thinking=disabled, 本次改走原生 Anthropic %s/messages (未切换模型)",
+			rc.Alias, strings.TrimRight(rc.BaseURL, "/"))
+	}
+
 	// anthropic 协议模型 → 原样透传 (保真, 避免重编码丢 metadata/tool_choice/stop_sequences 等)。
 	// 判据是**出站传输**而不是客户端协议: gatewayProtocol 可以把一个 anthropic 协议
 	// (protocol 为空) 的模型改走翻译传输 (例: deepseek-v4.1-flash 走 Responses WS)。
@@ -624,6 +665,12 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 	}
 
 	client := buildClient(rc)
+	if client.ThinkingPolicy == nil {
+		client.ThinkingPolicy = pol
+	}
+	// 翻译路径真正出站由 api.Client.ThinkingPolicy 应用一次; 这里只在浅拷贝上预演
+	// 得到 effective thinking 供 trace 展示, 绝不改动交给 api.Client 的 req / requestOpts。
+	requestTrace.previewThinkingOut(req, pol)
 	// 翻译分派前的块承载预校验: 翻译器 (pkg/api) 自身对承载不了的 user 块也会响
 	// 错误, 但那里报不出**解析后的模型名与协议**, 且流式路径的错误文本到不了
 	// claude CLI (streamMessages 只补 message_stop)。在这里统一 400, 信息带着
@@ -702,10 +749,12 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 	}
 	resp, err := client.SendMessage(ctx, req.Messages, systemPrompt, req.Tools, maxTokens, requestOpts)
 	if err != nil {
+		requestTrace.observeUpstreamError(err)
 		writeUpstreamError(w, err)
 		return
 	}
 	observeResponseOutput(requestTrace, resp)
+	requestTrace.observeNonStreamResponse(resp)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
 }
@@ -830,16 +879,21 @@ func (g *gateway) streamMessages(ctx context.Context, w http.ResponseWriter, cli
 				return false
 			}
 			observeDeltaOutput(trace, delta)
+			trace.observeThinkDelta(delta)
 		}
 	}
 
 	if !started {
 		if upstreamErr != nil {
+			trace.observeUpstreamError(upstreamErr)
 			writeUpstreamError(w, upstreamErr)
 			return true
 		}
 		// 正常但没有任何事件: 仍按旧行为输出一个空 SSE 骨架。
 		writeSSEHeaders()
+	}
+	if upstreamErr != nil {
+		trace.observeUpstreamError(upstreamErr)
 	}
 	if err := finishStream(); err != nil {
 		log.Printf("[anthropic-gateway] SSE 收尾写入失败: %v", err)
@@ -904,7 +958,23 @@ func (g *gateway) proxyPassthrough(w http.ResponseWriter, r *http.Request, body 
 	baseURL := strings.TrimRight(rc.BaseURL, "/")
 	upstream := baseURL + "/messages"
 
+	// ThinkingPolicy 透传侧只应用 Anthropic 原子能力 (幂等, 未触发时逐字节原样)。
+	// bridge_anthropic 切到本函数时, 目标 URL 仍是 provider 原生根地址 rc.BaseURL +
+	// "/messages", 而不是模型级 UpstreamBaseURL (WS/Responses 根地址) —— 后者绝不在此使用。
+	pol := g.thinkingPolicyForResolved(rc)
 	forwardBody := rewriteModelField(body, rc.ProviderName)
+	// 先在**未改写**的 body 副本上预演策略拿到本次实际生效的 applied_policies 与 out 摘要，
+	// 再改写真实出站 body；否则 ApplyAnthropicJSONBody 改完后幂等预演会返回空 Applied。
+	requestTrace := gatewayRequestTraceFrom(r)
+	requestTrace.notePassthroughModel(body, rc.ProviderName)
+	if requestTrace != nil {
+		reqCopy := types.APIRequest{}
+		_ = json.Unmarshal(forwardBody, &reqCopy)
+		eff := thinkingpolicy.ApplyToRequest(&reqCopy, pol)
+		requestTrace.setThinkingOut(eff.ThinkingType, eff.Effort, eff.Applied)
+		requestTrace.setDispatchTransport("anthropic")
+	}
+	forwardBody = thinkingpolicy.ApplyAnthropicJSONBody(forwardBody, pol)
 
 	// 模型级代理: 复用与翻译路径相同的代理语义 (http://host:port)。
 	client := &http.Client{Timeout: 10 * time.Minute}
@@ -967,7 +1037,6 @@ func (g *gateway) proxyPassthrough(w http.ResponseWriter, r *http.Request, body 
 	}
 
 	resp, attempts, err := api.DoWithRetry(ctx, client, policy, build)
-	requestTrace := gatewayRequestTraceFrom(r)
 	requestTrace.observeUpstream(attempts, 0)
 	if resp != nil {
 		requestTrace.observeUpstream(attempts, resp.StatusCode)
@@ -981,6 +1050,7 @@ func (g *gateway) proxyPassthrough(w http.ResponseWriter, r *http.Request, body 
 		// ctx 取消: 客户端已经放弃, 不能再写第二次响应 (写了也无人接收, 且会
 		// 在测试里表现为"取消后仍有一份 502 body")。
 		if r.Context().Err() != nil {
+			requestTrace.markCancelled()
 			log.Printf("[anthropic-gateway] passthrough 已取消 (attempts=%d): %v", attempts, err)
 			return
 		}
@@ -989,14 +1059,21 @@ func (g *gateway) proxyPassthrough(w http.ResponseWriter, r *http.Request, body 
 		if fbExpired || ctx.Err() != nil {
 			log.Printf("[anthropic-gateway] passthrough 首字节超时 (预算=%s, attempts=%d): upstream=%s model=%s",
 				budget, attempts, upstream, rc.ProviderName)
+			requestTrace.markTransportError("upstream_first_byte_timeout")
 			writeError(w, http.StatusGatewayTimeout, "upstream_first_byte_timeout",
 				fmt.Sprintf("上游 %s 在 %s 内未返回任何字节 (model=%s)；可重试", upstream, budget, rc.ProviderName))
 			return
 		}
+		requestTrace.markTransportError("upstream_error")
 		writeError(w, 502, "upstream_error", err.Error())
 		return
 	}
 	defer resp.Body.Close()
+	defer func() {
+		if r.Context().Err() != nil {
+			requestTrace.markCancelled()
+		}
+	}()
 	log.Printf("[anthropic-gateway] passthrough 最终 status=%d attempts=%d", resp.StatusCode, attempts)
 
 	flusher, _ := w.(http.Flusher)
@@ -1012,6 +1089,7 @@ func (g *gateway) proxyPassthrough(w http.ResponseWriter, r *http.Request, body 
 		if fbExpired || remaining <= 0 {
 			log.Printf("[anthropic-gateway] passthrough 首字节超时 (预算=%s, 头已到但无正文, attempts=%d): upstream=%s model=%s",
 				budget, attempts, upstream, rc.ProviderName)
+			requestTrace.markTransportError("upstream_first_byte_timeout")
 			writeError(w, http.StatusGatewayTimeout, "upstream_first_byte_timeout",
 				fmt.Sprintf("上游 %s 在 %s 内未返回响应正文 (model=%s)；可重试", upstream, budget, rc.ProviderName))
 			return
@@ -1020,6 +1098,7 @@ func (g *gateway) proxyPassthrough(w http.ResponseWriter, r *http.Request, body 
 		if timedOut {
 			log.Printf("[anthropic-gateway] passthrough 首字节超时 (预算=%s, attempts=%d): upstream=%s model=%s",
 				budget, attempts, upstream, rc.ProviderName)
+			requestTrace.markTransportError("upstream_first_byte_timeout")
 			writeError(w, http.StatusGatewayTimeout, "upstream_first_byte_timeout",
 				fmt.Sprintf("上游 %s 在 %s 内未返回响应正文 (model=%s)；可重试", upstream, budget, rc.ProviderName))
 			return
@@ -1027,46 +1106,22 @@ func (g *gateway) proxyPassthrough(w http.ResponseWriter, r *http.Request, body 
 		pending, pendingErr = append([]byte(nil), buf[:n]...), rerr
 	}
 
+	// 错误响应必须在写下游状态码之前处理: 不可重试 429 / 配额耗尽 400 要改写成
+	// HTTP 400 invalid_request_error, 一旦先写出上游的 429 就无法再改状态码。
+	if resp.StatusCode >= 400 {
+		g.handlePassthroughError(w, resp, requestTrace)
+		return
+	}
+
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 	w.WriteHeader(resp.StatusCode)
-	if resp.StatusCode >= 400 {
-		io.Copy(w, resp.Body)
+	if streaming || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		// 流式回传: 逐块写 + flush 原字节, 同时旁路喂给 SSE 观察者 (不改动/不延迟转发字节)。
+		writePassthroughSSE(w, flusher, resp, pending, pendingErr, started, requestTrace)
 		return
 	}
-	if len(pending) > 0 {
-		if _, werr := w.Write(pending); werr != nil {
-			log.Printf("[anthropic-gateway] passthrough 回传写入失败: %v", werr)
-			return
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-	if pendingErr != nil {
-		if pendingErr != io.EOF {
-			log.Printf("[anthropic-gateway] passthrough 首块读取失败: %v", pendingErr)
-		}
-		return
-	}
-	// 流式回传: 逐块写 + flush, 保证 SSE 增量到达 claude CLI (整块 io.Copy 会让客户端等完整响应)。
-	for {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				log.Printf("[anthropic-gateway] passthrough 回传写入失败: %v", werr)
-				return
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		if rerr != nil {
-			break
-		}
-	}
-	if flusher != nil {
-		flusher.Flush()
-	}
+	// 非流式: 有界读入用于 FromResponse 观测, 完整原始字节原样转发给下游。
+	writePassthroughNonStream(w, resp, pending, pendingErr, requestTrace)
 }
 
 // handleChatCompletions OpenAI Chat Completions 透传入口: claude-go 内部客户端
@@ -1579,6 +1634,13 @@ func extractSystem(system interface{}) []string {
 func writeUpstreamError(w http.ResponseWriter, err error) {
 	if err == nil {
 		writeError(w, http.StatusBadGateway, "upstream_error", "unknown upstream error")
+		return
+	}
+	// 不可重试配额错误 (429 GoUsageLimitError / usage limit exceeded / 不可重试 429)
+	// 必须先于 IsPromptTooLongError 判定: 配额错误文案里若混有 "prompt is too long" 字样,
+	// 也绝不能当成上下文超长触发 CLI 压缩。统一映射 HTTP 400 invalid_request_error, 避免 429 重试风暴。
+	if isQuotaExhaustedErrorString(err.Error()) {
+		writeQuotaExhaustedError(w, err.Error())
 		return
 	}
 	if api.IsPromptTooLongError(err) {

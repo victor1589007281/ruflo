@@ -403,21 +403,58 @@ type Usage struct {
 	OutputTokens             int `json:"output_tokens"`
 	CacheReadInputTokens     int `json:"cache_read_input_tokens,omitempty"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	// ThinkingTokens 是上游报告的思考 token 精确值（非估算）。
+	// 兼容三种上游字段：output_tokens_details.thinking_tokens（Anthropic 标准）、
+	// output_tokens_details.reasoning_tokens（Responses 协议）、
+	// opencode.tokens.reasoning（opencode 原生 Anthropic 扩展）。0 表示上游未提供。
+	ThinkingTokens int `json:"thinking_tokens,omitempty"`
+}
+
+// UnmarshalJSON 在标准 Anthropic usage 字段之外提取上游思考 token 明细。
+func (u *Usage) UnmarshalJSON(data []byte) error {
+	type alias Usage
+	if err := json.Unmarshal(data, (*alias)(u)); err != nil {
+		return err
+	}
+	var extra struct {
+		OutputTokensDetails *struct {
+			ThinkingTokens  int `json:"thinking_tokens"`
+			ReasoningTokens int `json:"reasoning_tokens"`
+		} `json:"output_tokens_details"`
+		Opencode *struct {
+			Tokens *struct {
+				Reasoning int `json:"reasoning"`
+			} `json:"tokens"`
+		} `json:"opencode"`
+	}
+	if err := json.Unmarshal(data, &extra); err == nil {
+		if extra.OutputTokensDetails != nil {
+			if v := extra.OutputTokensDetails.ThinkingTokens; v > 0 {
+				u.ThinkingTokens = v
+			} else if v := extra.OutputTokensDetails.ReasoningTokens; v > 0 {
+				u.ThinkingTokens = v
+			}
+		}
+		if u.ThinkingTokens == 0 && extra.Opencode != nil && extra.Opencode.Tokens != nil {
+			u.ThinkingTokens = extra.Opencode.Tokens.Reasoning
+		}
+	}
+	return nil
 }
 
 // StreamEventKind 流式事件类型 (用于实时 token-by-token 输出)。
 type StreamEventKind int
 
 const (
-	StreamEventDelta       StreamEventKind = iota // 文本增量 (逐 token)
-	StreamEventBlockDone                          // 一个 content block 完成
-	StreamEventMessageDone                        // 整条 assistant 消息完成
-	StreamEventToolStart                          // 工具调用开始
-	StreamEventToolDone                           // 工具调用完成
-	StreamEventError                              // 错误
-	StreamEventTaskStarted                        // 后台任务开始 (Dynamic Workflow)
-	StreamEventTaskProgress                       // 后台任务进度 (Dynamic Workflow)
-	StreamEventTaskNotification                   // 后台任务终态通知 (Dynamic Workflow)
+	StreamEventDelta            StreamEventKind = iota // 文本增量 (逐 token)
+	StreamEventBlockDone                               // 一个 content block 完成
+	StreamEventMessageDone                             // 整条 assistant 消息完成
+	StreamEventToolStart                               // 工具调用开始
+	StreamEventToolDone                                // 工具调用完成
+	StreamEventError                                   // 错误
+	StreamEventTaskStarted                             // 后台任务开始 (Dynamic Workflow)
+	StreamEventTaskProgress                            // 后台任务进度 (Dynamic Workflow)
+	StreamEventTaskNotification                        // 后台任务终态通知 (Dynamic Workflow)
 )
 
 // StreamEvent 统一流式事件 (支持 token-by-token 输出)。
