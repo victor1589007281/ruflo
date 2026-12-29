@@ -89,8 +89,8 @@ func looseFlatBudget(maxTurns, timeoutSec, maxTokens int, maxTurnsUnlimited bool
 	}, nil
 }
 
-// mergeBudgetPriority 逐字段按 layers[0] 最高优先级合并（budget.MergePriority 语义），
-// 当旧平铺正整数低于新契约 bounded 下界（如 timeoutSec=1）时退回无范围重校验的合并。
+// mergeBudgetPriority 逐字段按 layers[0] 最高优先级合并（MergePriority 语义）并兼容旧平铺/落盘值：
+// 保留超过新契约上界的旧正整数 bounded（如 maxTurns=1000000），bounded<=0 归一为 inherit。
 func mergeBudgetPriority(layers ...*budget.Contract) *budget.Contract {
 	filtered := make([]*budget.Contract, 0, len(layers))
 	for _, l := range layers {
@@ -101,8 +101,8 @@ func mergeBudgetPriority(layers ...*budget.Contract) *budget.Contract {
 	if len(filtered) == 0 {
 		return nil
 	}
-	merged, err := budget.MergePriority(filtered...)
-	if err != nil {
+	merged, err := budget.MergePriorityLegacy(filtered...)
+	if err != nil || merged == nil {
 		merged = mergeBudgetLayersLoose(filtered...)
 	}
 	return merged.FreezeEffective()

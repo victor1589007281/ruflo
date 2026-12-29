@@ -394,6 +394,9 @@ type DispatchRequest struct {
 	OneShot           OneShotConfig    `json:"oneShot,omitempty"`           // 一次性执行配置（或布尔 true）
 	Budget            *budget.Contract `json:"budget,omitempty"`            // 三态预算契约（优先级高于平铺字段）
 	MaxTurnsUnlimited bool             `json:"maxTurnsUnlimited,omitempty"` // 显式无限轮数便捷键（仅 maxTurns==0 时生效）
+	// TurnBudgetOnly 标记本请求的预算/会话策略只作用于当次回合：不写回 bot_role_meta 的 MaxTurns/MaxTokens/
+	// SessionPolicy/ModelAlias，也不下发到会话 /ensure 默认预算；仅 SessionPolicy=="fresh_session" 才新开 session。
+	TurnBudgetOnly bool `json:"turnBudgetOnly,omitempty"`
 }
 
 type ActionRequest struct {

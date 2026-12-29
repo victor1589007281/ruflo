@@ -120,6 +120,12 @@ type Spec struct {
 	AgentName         string `json:"agentName,omitempty"`         // 指定 agent / 人设名
 	RoleKey           string `json:"roleKey,omitempty"`           // 固定角色 key（通常等于 subjectKey），供复用 session 查找
 	SessionPolicy     string `json:"sessionPolicy,omitempty"`     // reuse_role_session | fresh_session
+	// ExplicitSessionID 显式钉死的目标 webapp sessionID：非空时 ensureRemote 直接以它为 bindingKey，
+	// 不被缓存的 roleSessions / bindingSession 覆盖，也不回写污染 roleKey 的角色会话缓存。
+	ExplicitSessionID string `json:"explicitSessionId,omitempty"`
+	// TurnBudgetOnly 标记 Spec 上的预算字段只属于单次回合而非会话默认：
+	// ensureRemote 不把 maxTurns/maxTokens/maxTurnsUnlimited/budget 下发到 /ensure，也不写入 sessionBudget。
+	TurnBudgetOnly bool `json:"turnBudgetOnly,omitempty"`
 	// AutoPlan 是否启用自动规划（AutoPlanMode）。nil = 沿用全局配置；false = 本会话关闭。
 	AutoPlan *bool `json:"autoPlan,omitempty"`
 	// Budget 三态预算契约（§3.2.2/G6）：仅透传给外部执行器，不参与 SpecHash（§3.2.5）。

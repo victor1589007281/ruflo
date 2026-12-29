@@ -24,10 +24,12 @@ type workerTurnParams struct {
 	sessionID        string
 	subjectKey       string
 	prompt           string
-	expectedInputID  string // 非空时：若该 queued run_input 已被前序轮次消费，则不再重复跑一轮
-	timeoutSec       int    // >0 时覆盖单轮 turn 超时（秒）
-	budgetSource     string // 预算来源（用于 TimeoutCause.Source 标识预算层）
-	timeoutUnlimited bool   // 显式 wallTimeoutSec=unlimited，不做本地墙钟截断
+	expectedInputID  string           // 非空时：若该 queued run_input 已被前序轮次消费，则不再重复跑一轮
+	timeoutSec       int              // >0 时覆盖单轮 turn 超时（秒）
+	budgetSource     string           // 预算来源（用于 TimeoutCause.Source 标识预算层）
+	timeoutUnlimited bool             // 显式 wallTimeoutSec=unlimited，不做本地墙钟截断
+	turnBudget       *budget.Contract // 仅本回合生效的预算（随 /turns 下发，不写入会话默认预算）
+	turnSource       string           // 回合来源（"schedule" 时额外落一条过程摘要回执）
 }
 
 // Dispatch 同步创建会话、subject 身份与 queued run 行，然后异步起 worker turn。
@@ -360,20 +362,28 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 	}
 
 	// 会话 ID 决策：外部 claude_session 显式复用 req.SessionID，绝不 CreateIfAbsent 覆盖外部会话。
+	explicitReqSessionID := strings.TrimSpace(req.SessionID)
 	var sessionID string
 	spec := sessionapi.Spec{}
 	if req.SessionID != "" && subjectKind == botcontract.KindClaudeSession {
 		sessionID = req.SessionID
 		spec = buildWorkerSpec(sessionID, req, subjectKey, modelAlias, cwd)
+		spec.ExplicitSessionID = explicitReqSessionID
 	} else if r.botWorkerExec != nil && subjectKind == botcontract.KindBot && (isNativeRole || isWebappClaudeRole) {
 		// 固定角色 claude_native / oneshot_agent / webapp_claude：钉死 executionTrack='rc'、remoteBackend='claude-go'，
 		// 绝不经 withColleagueTrack 改成 bunny。claude_native/oneshot 用 executor='native'，webapp_claude 用 'claude-cli'。
-		freshSession := isOneShot || strings.TrimSpace(req.SessionPolicy) == "fresh_session" || roleMetaFreshPolicy(roleMeta, isOneShot)
+		// TurnBudgetOnly（如定时任务）：fresh_session 只能由显式 SessionPolicy 决定，task.Once/OneShot 不强制新开 session。
+		var freshSession bool
+		if req.TurnBudgetOnly {
+			freshSession = strings.TrimSpace(req.SessionPolicy) == "fresh_session"
+		} else {
+			freshSession = isOneShot || strings.TrimSpace(req.SessionPolicy) == "fresh_session" || roleMetaFreshPolicy(roleMeta, isOneShot)
+		}
 		if freshSession {
 			sessionID = newUUIDString()
 			r.markRCSession(sessionID)
 		} else {
-			cand := strings.TrimSpace(req.SessionID)
+			cand := explicitReqSessionID
 			if cand == "" && roleMeta != nil {
 				cand = roleMeta.SessionID
 			}
@@ -383,6 +393,14 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 			sessionID = r.resolveRcBotSessionID(userID, subjectKey, cand)
 		}
 		spec = buildRoleWorkerSpec(sessionID, req, subjectKey, r.explicitDispatchModel(req), cwd, freshSession, isWebappClaudeRole)
+		if req.TurnBudgetOnly {
+			spec.TurnBudgetOnly = true
+			if !freshSession {
+				spec.ExplicitSessionID = sessionID
+			}
+		} else if explicitReqSessionID != "" {
+			spec.ExplicitSessionID = explicitReqSessionID
+		}
 		spec.PermissionMode = resolveRolePermMode(req.PermMode, isWebappClaudeRole, r.cfg.PermissionMode)
 		spec.AllowedTools = mergeRoleAllowedTools(req.AllowedTools)
 		if spec.Executor == "native" {
@@ -410,12 +428,18 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 		}
 	} else if r.botWorkerExec != nil && subjectKind == botcontract.KindBot {
 		// 同事 bot 改走 webapp Remote Control 会话（claude-cli，轮数上限按 req.MaxTurns / 默认预算执行）。
-		cand := strings.TrimSpace(req.SessionID)
+		cand := explicitReqSessionID
 		if cand == "" && existingSub != nil {
 			cand = existingSub.SessionID
 		}
 		sessionID = r.resolveRcBotSessionID(userID, subjectKey, cand)
 		spec = r.withColleagueTrack(buildRcWorkerSpec(sessionID, req, subjectKey, r.explicitDispatchModel(req), cwd))
+		if req.TurnBudgetOnly {
+			spec.TurnBudgetOnly = true
+			spec.ExplicitSessionID = sessionID
+		} else if explicitReqSessionID != "" {
+			spec.ExplicitSessionID = explicitReqSessionID
+		}
 		if err := ensureSessionSpecWith(ctx, r.botWorkerExec, spec); err != nil {
 			return nil, botcontract.Subject{}, err
 		}
@@ -432,6 +456,9 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 			sessionID = "bot_sess_" + sanitizeIDPart(subjectKey)
 		}
 		spec = buildWorkerSpec(sessionID, req, subjectKey, modelAlias, cwd)
+		if req.TurnBudgetOnly {
+			spec.TurnBudgetOnly = true
+		}
 		if err := r.ensureSessionSpec(ctx, spec); err != nil {
 			return nil, botcontract.Subject{}, err
 		}
@@ -504,11 +531,16 @@ func (r *Runtime) Dispatch(ctx context.Context, userID string, req botcontract.D
 	r.rememberSession(sessionID, userID, runID, subjectKey)
 
 	started := r.goTurn(sessionID, func(bgCtx context.Context) {
-		r.executeWorkerTurn(bgCtx, workerTurnParams{
+		p := workerTurnParams{
 			userID: userID, runID: runID, sessionID: sessionID,
 			subjectKey: subjectKey, prompt: promptText,
 			timeoutSec: turnTimeoutSec, budgetSource: budgetSrc, timeoutUnlimited: wallUnlimited,
-		})
+		}
+		if req.TurnBudgetOnly {
+			p.turnSource = "schedule"
+			p.turnBudget = cloneBudgetContract(req.Budget)
+		}
+		r.executeWorkerTurn(bgCtx, p)
 	})
 	if !started {
 		_, _ = r.st.UpdateRunState(ctx, userID, runID, botcontract.RunStateQueued, botcontract.RunStateCancelled, "", "runtime 已停止")
@@ -1213,7 +1245,22 @@ func (r *Runtime) executeWorkerTurnInner(ctx context.Context, p workerTurnParams
 		}
 	}()
 	turnCtx = context.WithValue(turnCtx, collectorCtxKey{}, col)
-	reply, runErr := safeExecRun(turnCtx, exec, hostRunID, p.sessionID, promptText)
+	turnRunCtx := turnCtx
+	if p.turnBudget != nil || p.turnSource != "" {
+		turnRunCtx = sessionapi.WithTurnRunOverrides(turnRunCtx, sessionapi.TurnRunOverrides{
+			Source: p.turnSource,
+			Budget: p.turnBudget,
+		})
+	}
+	procRec := newRunProcessRecorder(p.turnSource)
+	procRec.add("回合开始执行")
+	var reply string
+	var runErr error
+	defer func() {
+		r.writeScheduledProcessReceipt(p, procRec, reply, runErr)
+	}()
+	reply, runErr = safeExecRunWithObserver(turnRunCtx, exec, hostRunID, p.sessionID, promptText, procRec)
+	procRec.add("执行器返回")
 
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer dbCancel()
@@ -1359,12 +1406,16 @@ func (r *Runtime) reserveWithRetryOn(ctx context.Context, exec sessionapi.Sessio
 }
 
 func safeExecRun(ctx context.Context, exec sessionapi.SessionExecutor, hostRunID, sessionID, prompt string) (reply string, err error) {
+	return safeExecRunWithObserver(ctx, exec, hostRunID, sessionID, prompt, nil)
+}
+
+func safeExecRunWithObserver(ctx context.Context, exec sessionapi.SessionExecutor, hostRunID, sessionID, prompt string, obs sessionapi.RunObserver) (reply string, err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			err = fmt.Errorf("exec.Run panic: %v", rec)
 		}
 	}()
-	return exec.Run(ctx, hostRunID, sessionID, prompt, nil)
+	return exec.Run(ctx, hostRunID, sessionID, prompt, obs)
 }
 
 func (r *Runtime) finishRun(ctx context.Context, userID, runID, fromState, toState, reply, errText string) {

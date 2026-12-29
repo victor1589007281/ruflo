@@ -269,11 +269,34 @@ func (r *Runtime) execScheduledBotDispatch(ctx context.Context, userID string, i
 		execType = "claude_native"
 	}
 	permMode := ""
-	if m, err := r.loadRoleMeta(ctx, userID, subjectKey); err == nil && m != nil {
-		permMode = m.PermMode
+	roleMeta, _ := r.loadRoleMeta(ctx, userID, subjectKey)
+	if roleMeta != nil {
+		permMode = roleMeta.PermMode
 	}
 
 	subjectKind, sessionID, reqName, reqRole := scheduledDispatchSubjectMeta(r, ctx, userID, subjectKey, in, execType)
+	sessionPolicy := strings.TrimSpace(in.SessionPolicy)
+	if subjectKind == botcontract.KindBot {
+		// 定时任务默认复用角色稳定绑定会话（与手动 Dispatch 同一 sessionID 决策链），
+		// 仅当任务或角色显式配置 SessionPolicy=fresh_session 才新开 session；
+		// task.Once 触发的 OneShot 不再把会话切到新 UUID（否则过程与结果落到用户看不到的临时会话）。
+		if sessionPolicy == "" && roleMeta != nil {
+			sessionPolicy = strings.TrimSpace(roleMeta.SessionPolicy)
+		}
+		if sessionPolicy == "" {
+			sessionPolicy = "reuse_role_session"
+		}
+		if r.botWorkerExec != nil && sessionPolicy != "fresh_session" {
+			cand := ""
+			if roleMeta != nil {
+				cand = strings.TrimSpace(roleMeta.SessionID)
+			}
+			if cand == "" {
+				cand = strings.TrimSpace(sessionID)
+			}
+			sessionID = r.resolveRcBotSessionID(userID, subjectKey, cand)
+		}
+	}
 
 	wallUnlimited := in.Budget != nil && in.Budget.WallTimeoutSec.Mode == budget.ModeUnlimited
 	budgetSrc := budget.SourceSchedulePolicy
@@ -320,11 +343,14 @@ func (r *Runtime) execScheduledBotDispatch(ctx context.Context, userID string, i
 		MaxTokens:     in.MaxTokens,
 		TimeoutSec:    dispatchTimeoutSec,
 		Budget:        cloneBudgetContract(in.Budget),
-		SessionPolicy: in.SessionPolicy,
+		SessionPolicy: sessionPolicy,
 		ToolProfile:   in.ToolProfile,
 		AllowedTools:  append([]string(nil), in.AllowedTools...),
 		PermMode:      permMode,
 		OneShot:       botcontract.OneShotConfig{Enabled: in.OneShot},
+		// 定时任务的轮数/token/墙钟预算只属于本次回合：不写入角色持久配置、不污染会话 /ensure 默认预算，
+		// 经 /turns 的 budget / maxTurns / explicitBudget 按回合下发。
+		TurnBudgetOnly: true,
 	}
 	if m := strings.TrimSpace(in.ModelAlias); m != "" {
 		dispatchReq.ModelAlias = m

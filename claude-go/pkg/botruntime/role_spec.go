@@ -285,22 +285,24 @@ func mergeRoleMetaFromDispatch(m *roleMetaRow, req botcontract.DispatchRequest, 
 	if spec.AgentName != "" {
 		m.AgentName = spec.AgentName
 	}
-	if req.MaxTurns > 0 {
-		m.MaxTurns = req.MaxTurns
+	if !req.TurnBudgetOnly {
+		if req.MaxTurns > 0 {
+			m.MaxTurns = req.MaxTurns
+		}
+		if req.MaxTokens > 0 {
+			m.MaxTokens = req.MaxTokens
+		}
+		// TimeoutSec 属于角色持久配置（由 UpdateRoleConfig / BindNativeRole 维护），
+		// 单次派发的超时覆盖只影响当次 run，不覆写角色默认超时。
+		m.SessionPolicy = spec.SessionPolicy
+		if spec.ModelAlias != "" {
+			m.ModelAlias = spec.ModelAlias
+		}
 	}
-	if req.MaxTokens > 0 {
-		m.MaxTokens = req.MaxTokens
-	}
-	// TimeoutSec 属于角色持久配置（由 UpdateRoleConfig / BindNativeRole 维护），
-	// 单次派发的超时覆盖只影响当次 run，不覆写角色默认超时。
-	m.SessionPolicy = spec.SessionPolicy
 	m.PermMode = spec.PermissionMode
 	m.ToolProfile = spec.ToolProfile
 	if spec.AllowedTools != nil {
 		m.AllowedTools = append([]string(nil), (*spec.AllowedTools)...)
-	}
-	if spec.ModelAlias != "" {
-		m.ModelAlias = spec.ModelAlias
 	}
 	if strings.TrimSpace(req.Cwd) != "" {
 		m.Cwd = strings.TrimSpace(req.Cwd)

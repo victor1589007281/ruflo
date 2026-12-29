@@ -327,20 +327,26 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 	}
 	origID := spec.ID
 	bindingKey := strings.TrimSpace(spec.ID)
+	explicitSID := strings.TrimSpace(spec.ExplicitSessionID)
 	roleKey := strings.TrimSpace(spec.RoleKey)
 	reuseRole := roleKey != "" && strings.TrimSpace(spec.SessionPolicy) != "fresh_session"
 
 	// 同角色且 sessionPolicy=reuse_role_session（或未显式要求 fresh_session）时复用已缓存 sessionId。
 	// webapp ensureBotRcSession 令 sessions.id = bindingKey，因此复用即把 bindingKey 指回既有 sessionId。
+	// 显式指定 ExplicitSessionID 时优先级最高，不被缓存的 bindingSession / roleSessions 覆盖。
 	w.mu.Lock()
-	if w.bindingSession != nil {
-		if existing := w.bindingSession[bindingKey]; existing != "" {
-			bindingKey = existing
+	if explicitSID != "" {
+		bindingKey = explicitSID
+	} else {
+		if w.bindingSession != nil {
+			if existing := w.bindingSession[bindingKey]; existing != "" {
+				bindingKey = existing
+			}
 		}
-	}
-	if reuseRole && w.roleSessions != nil {
-		if cached := w.roleSessions[roleKey]; cached != "" {
-			bindingKey = cached
+		if reuseRole && w.roleSessions != nil {
+			if cached := w.roleSessions[roleKey]; cached != "" {
+				bindingKey = cached
+			}
 		}
 	}
 	w.mu.Unlock()
@@ -403,25 +409,25 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 		}
 	}
 	if budget.Enabled() {
-		if spec.MaxTurns > 0 && !spec.MaxTurnsUnlimited {
+		if spec.MaxTurns > 0 && !spec.MaxTurnsUnlimited && !spec.TurnBudgetOnly {
 			body["maxTurns"] = spec.MaxTurns
 		}
-		if spec.MaxTurnsUnlimited {
+		if spec.MaxTurnsUnlimited && !spec.TurnBudgetOnly {
 			body["maxTurnsUnlimited"] = true
 		}
 	} else {
-		if spec.MaxTurns > 0 {
+		if spec.MaxTurns > 0 && !spec.TurnBudgetOnly {
 			body["maxTurns"] = spec.MaxTurns
 		}
-		if spec.MaxTurnsUnlimited {
+		if spec.MaxTurnsUnlimited && !spec.TurnBudgetOnly {
 			body["maxTurnsUnlimited"] = true
 		}
 	}
-	if spec.MaxTokens > 0 {
+	if spec.MaxTokens > 0 && !spec.TurnBudgetOnly {
 		body["maxTokens"] = spec.MaxTokens
 		body["maxRunTokens"] = spec.MaxTokens
 	}
-	if sanBudget != nil && budget.Enabled() {
+	if sanBudget != nil && budget.Enabled() && !spec.TurnBudgetOnly {
 		nb := normalizeBudgetCopy(sanBudget)
 		body["budget"] = nb
 		body["budgetMode"] = true
@@ -460,8 +466,12 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 	if resolvedSID == "" {
 		resolvedSID = bindingKey
 	}
-	w.rememberBinding(origID, bindingKey, roleKey, strings.TrimSpace(spec.SessionPolicy) != "fresh_session", resolvedSID)
-	w.storeSessionBudget(spec.Budget, origID, bindingKey, resolvedSID)
+	// 显式钉死的单次目标会话不回写 roleKey 角色缓存，避免一次性覆盖劫持后续同角色未显式指定的会话选择。
+	rememberReuseRole := strings.TrimSpace(spec.SessionPolicy) != "fresh_session" && explicitSID == ""
+	w.rememberBinding(origID, bindingKey, roleKey, rememberReuseRole, resolvedSID)
+	if !spec.TurnBudgetOnly {
+		w.storeSessionBudget(spec.Budget, origID, bindingKey, resolvedSID)
+	}
 	if out.TemplateHash == "" && strings.TrimSpace(out.SessionID) == "" {
 		return fmt.Errorf("webapp_session_ensure_empty_hash: binding=%s", bindingKey)
 	}
@@ -572,6 +582,83 @@ func (w *WebappExecutor) recordTurnUsage(runID string, u *Usage) {
 	w.mu.Unlock()
 }
 
+// TurnRunOverrides 是一次 Run 级别的额外投递参数（仅作用于当前回合，不写回会话 ensure 默认预算）。
+// Source 透传 /turns 的 source（如 "schedule"）；Budget 非 nil 时作为本回合 budget 下发并附带 explicitBudget 映射。
+type TurnRunOverrides struct {
+	Source string
+	Budget *budget.Contract
+}
+
+type turnRunOverridesCtxKey struct{}
+
+// WithTurnRunOverrides 把单次回合覆盖参数挂到 ctx，供 WebappExecutor.RunWithTurnKey 读取。
+func WithTurnRunOverrides(ctx context.Context, o TurnRunOverrides) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, turnRunOverridesCtxKey{}, o)
+}
+
+// TurnRunOverridesFromContext 读取 ctx 上的单次回合覆盖参数。
+func TurnRunOverridesFromContext(ctx context.Context) (TurnRunOverrides, bool) {
+	if ctx == nil {
+		return TurnRunOverrides{}, false
+	}
+	o, ok := ctx.Value(turnRunOverridesCtxKey{}).(TurnRunOverrides)
+	return o, ok
+}
+
+// explicitBudgetMapFromContract 把三态 budget.Contract 映射为 claude-go ExplicitTurnBudget 六字段 JSON 形态。
+func explicitBudgetMapFromContract(b *budget.Contract) map[string]any {
+	if b == nil {
+		return nil
+	}
+	out := map[string]any{}
+	switch b.MaxTurns.Mode {
+	case budget.ModeBounded:
+		if b.MaxTurns.Value != nil && *b.MaxTurns.Value > 0 {
+			out["maxTurns"] = *b.MaxTurns.Value
+		}
+	case budget.ModeUnlimited:
+		out["maxTurnsUnlimited"] = true
+	}
+	switch b.MaxTokens.Mode {
+	case budget.ModeBounded:
+		if b.MaxTokens.Value != nil && *b.MaxTokens.Value > 0 {
+			out["runMaxTokens"] = *b.MaxTokens.Value
+		}
+	case budget.ModeUnlimited:
+		out["unlimitedRunTokens"] = true
+	}
+	switch b.WallTimeoutSec.Mode {
+	case budget.ModeBounded:
+		if b.WallTimeoutSec.Value != nil && *b.WallTimeoutSec.Value > 0 {
+			out["wallTimeoutSec"] = *b.WallTimeoutSec.Value
+		}
+	case budget.ModeUnlimited:
+		out["unlimitedWallTimeout"] = true
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// turnProgressObserver 是可选的进度回调接口：RunObserver 本身只有 OnInject，不能强制扩展；
+// 仅当调用方 observer 额外实现了 OnTurnProgress 时才回调，老实现完全不受影响。
+type turnProgressObserver interface {
+	OnTurnProgress(stage, detail string)
+}
+
+func notifyTurnProgress(obs RunObserver, stage, detail string) {
+	if obs == nil {
+		return
+	}
+	if po, ok := obs.(turnProgressObserver); ok && po != nil {
+		po.OnTurnProgress(stage, detail)
+	}
+}
+
 func (w *WebappExecutor) Run(ctx context.Context, runID, id, text string, obs RunObserver) (string, error) {
 	return w.RunWithTurnKey(ctx, runID, "", id, text, obs)
 }
@@ -579,7 +666,6 @@ func (w *WebappExecutor) Run(ctx context.Context, runID, id, text string, obs Ru
 // RunWithTurnKey 以稳定的 turnKey 提交回合；turnKey 为空时退回本次 runID。
 // 返回错误时尽力保留最后一次观测到的部分 reply，供上层如实上报 partialText。
 func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id, text string, obs RunObserver) (string, error) {
-	_ = obs // 运行中插话由调用方通过 Inject(runID, text) 触发。
 	var created webappTurnResp
 	key := strings.TrimSpace(turnKey)
 	if key == "" {
@@ -593,11 +679,27 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 	if strings.TrimSpace(runID) != "" {
 		body["clientRunId"] = runID
 	}
-	if b := w.sessionBudgetFor(id, bindingID); b != nil && budget.Enabled() {
+	if tro, ok := TurnRunOverridesFromContext(ctx); ok {
+		if src := strings.TrimSpace(tro.Source); src != "" {
+			body["source"] = src
+		}
+		if b := tro.Budget; b != nil {
+			nb := normalizeBudgetCopy(b)
+			body["budget"] = nb
+			// 兼容当前 webapp flag-off 分支：maxTurns 正整数会进入其 turnBudgetOverrides 仅作用于本回合。
+			if mt := nb.LegacyMaxTurns(); mt > 0 {
+				body["maxTurns"] = mt
+			}
+			if eb := explicitBudgetMapFromContract(nb); len(eb) > 0 {
+				body["explicitBudget"] = eb
+			}
+		}
+	} else if b := w.sessionBudgetFor(id, bindingID); b != nil && budget.Enabled() {
 		body["budget"] = normalizeBudgetCopy(b)
 	}
 	err := w.doJSON(ctx, http.MethodPost, "/internal/claude-agent-sessions/bindings/"+url.PathEscape(bindingID)+"/turns", body, &created)
 	if err != nil {
+		notifyTurnProgress(obs, "submit_failed", err.Error())
 		return "", err
 	}
 	turnID := strings.TrimSpace(created.TurnID)
@@ -607,6 +709,7 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 	if turnID == "" {
 		return "", fmt.Errorf("webapp_session_turn_id_missing: binding=%s", id)
 	}
+	notifyTurnProgress(obs, "submitted", turnID)
 
 	sessKeys := activeSessionKeys(id, bindingID, created.SessionID)
 	w.trackActiveTurn(runID, sessKeys, turnID)
@@ -633,6 +736,14 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 		}
 		return lastReply, re
 	}
+	lastStatus := ""
+	notifyStatus := func(st string) {
+		if st == "" || st == lastStatus {
+			return
+		}
+		lastStatus = st
+		notifyTurnProgress(obs, "status", st)
+	}
 	if pending, ok := w.takePendingRunCancel(runID); ok && ctx.Err() == nil {
 		if cerr := w.cancelRemote(turnID, pending.reason, pending.source, pending.timeoutSec); cerr != nil {
 			log.Printf("[sessionapi] WARN pending run cancel failed run_id=%s turn_id=%s err=%v", runID, turnID, cerr)
@@ -640,16 +751,19 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 	}
 	for {
 		if ctx.Err() != nil {
+			notifyTurnProgress(obs, "cancelled", localCancelStageDetail(ctx))
 			return cancelOnLocalCtx()
 		}
 		var view webappTurnResp
 		err := w.doJSON(ctx, http.MethodGet, "/internal/claude-agent-sessions/turns/"+url.PathEscape(turnID), nil, &view)
 		if err != nil {
 			if ctx.Err() != nil {
+				notifyTurnProgress(obs, "cancelled", localCancelStageDetail(ctx))
 				return cancelOnLocalCtx()
 			}
 			consecutiveErrs++
 			if consecutiveErrs >= 5 {
+				notifyTurnProgress(obs, "failed", "poll_failed")
 				return lastReply, fmt.Errorf("webapp_session_turn_poll_failed: %w", err)
 			}
 		} else {
@@ -659,10 +773,12 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 			}
 			recordUsage(view)
 			status := strings.ToLower(strings.TrimSpace(view.Status))
+			notifyStatus(status)
 			switch status {
 			case "succeeded", "completed":
 				return view.Reply, nil
 			case "failed":
+				notifyTurnProgress(obs, "failed", firstNonEmptyDetail(view.Error, view.CancelReason, view.CancelReasonSnake))
 				if re := remoteTerminalReasonError(turnID, "failed", view); re != nil {
 					return view.Reply, re
 				}
@@ -675,6 +791,7 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 				}
 				return view.Reply, fmt.Errorf("webapp session run failed: %s", msg)
 			case "cancelled":
+				notifyTurnProgress(obs, "cancelled", firstNonEmptyDetail(view.CancelReason, view.CancelReasonSnake, "remote_cancelled"))
 				if re := remoteTerminalReasonError(turnID, "cancelled", view); re != nil {
 					return view.Reply, re
 				}
@@ -685,10 +802,30 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 		select {
 		case <-ctx.Done():
 			t.Stop()
+			notifyTurnProgress(obs, "cancelled", localCancelStageDetail(ctx))
 			return cancelOnLocalCtx()
 		case <-t.C:
 		}
 	}
+}
+
+func localCancelStageDetail(ctx context.Context) string {
+	if ctx == nil || ctx.Err() == nil {
+		return "context_cancelled"
+	}
+	return ctx.Err().Error()
+}
+
+func firstNonEmptyDetail(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			if len([]rune(s)) > 120 {
+				s = string([]rune(s)[:120])
+			}
+			return s
+		}
+	}
+	return "unknown"
 }
 
 type webappCancelResp struct {

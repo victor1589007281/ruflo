@@ -140,6 +140,7 @@ func (r *DispatchRequest) UnmarshalJSON(data []byte) error {
 	pickStr(&out.SessionPolicy, "sessionPolicy", "session_policy")
 	pickStr(&out.PermMode, "permMode", "perm_mode")
 	pickBool(&out.MaxTurnsUnlimited, "maxTurnsUnlimited", "max_turns_unlimited")
+	pickBool(&out.TurnBudgetOnly, "turnBudgetOnly", "turn_budget_only")
 	for _, k := range []string{"budget"} {
 		if v, ok := raw[k]; ok {
 			_ = json.Unmarshal(v, &out.Budget)
