@@ -2800,10 +2800,12 @@ func (c *Client) sendMessageDirect(
 		c.applyExtraHeaders(httpReq)  // 调用方注入的会话头等 (覆盖默认头)
 
 		resp, err := c.Client.Do(httpReq)
-		if cancelAttempt != nil {
-			cancelAttempt()
-		}
+		// 注意：非流式也必须等 io.ReadAll(resp.Body) 读完后再 cancelAttempt。
+		// 若在 Do() 拿到响应头就取消 attemptCtx，上游分块稍后发送 body 时会被 context canceled 掐断。
 		if err != nil {
+			if cancelAttempt != nil {
+				cancelAttempt()
+			}
 			lastErr = fmt.Errorf("API 请求失败: %w", err)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -2852,6 +2854,9 @@ func (c *Client) sendMessageDirect(
 
 		respBody, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		if cancelAttempt != nil {
+			cancelAttempt()
+		}
 		if err != nil {
 			return nil, fmt.Errorf("读取响应失败: %w", err)
 		}
