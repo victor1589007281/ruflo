@@ -262,6 +262,12 @@ func MergePriority(layers ...*Contract) (*Contract, error) {
 		}
 		norm = append(norm, n)
 	}
+	return mergeFirstNonInheritLayers(norm), nil
+}
+
+// mergeFirstNonInheritLayers 按字段级独立优先级（layers[0] 最高）逐字段取首个非 inherit Bound，
+// 调用方负责先行完成各层校验与深拷贝归一；返回值带独立 Value 指针与 Effective 投影。
+func mergeFirstNonInheritLayers(norm []*Contract) *Contract {
 	out := &Contract{
 		SchemaVersion:  1,
 		WallTimeoutSec: Inherit(),
@@ -292,7 +298,6 @@ func MergePriority(layers ...*Contract) (*Contract, error) {
 		}
 		out.SourceDetail = p.SourceDetail
 	} else {
-		// 全部 inherit：沿用首个非空 sourceDetail 便于审计，来源标记 platform_default。
 		for _, l := range norm {
 			if l.SourceDetail != "" {
 				out.SourceDetail = l.SourceDetail
@@ -302,33 +307,21 @@ func MergePriority(layers ...*Contract) (*Contract, error) {
 	}
 	eff := out.ComputeEffective()
 	out.Effective = &eff
-	return out, nil
+	return out
 }
 
-func isLegacyOverLimit(field string, v int) bool {
-	switch field {
-	case "wallTimeoutSec":
-		return v > MaxWallTimeoutSec
-	case "maxTurns":
-		return v > MaxMaxTurns
-	case "maxTokens":
-		return v > MaxMaxTokens
-	default:
-		return false
-	}
-}
-
-// SanitizeLegacyContract 深拷贝旧落盘/旧平铺预算并归一旧平铺越界/零值语义：
-// bound>max 转为 unlimited；bounded 且 value<=0 转为 inherit；inherit/unlimited 剥除 value。
-// 非法的 mode / 负数边界保持原样，交由 Validate 报错。绝不修改入参。
+// SanitizeLegacyContract 深拷贝旧落盘/旧平铺预算并归一旧平铺零值/异常语义：
+// bounded 正整数（含超过新契约上限的旧值如 1000000）一律保留为 bounded（绝不偷换成 unlimited）；
+// bounded 且 value==nil 或 value<=0 转为 inherit；inherit/unlimited/空 mode 剥除 value；
+// 非法 mode / SchemaVersion 保持原样交由 ValidateLegacyContract 报错。绝不修改入参。
 func SanitizeLegacyContract(c *Contract) *Contract {
 	if c == nil {
 		return nil
 	}
 	out := *c
-	out.WallTimeoutSec = sanitizeLegacyBound(c.WallTimeoutSec, "wallTimeoutSec")
-	out.MaxTurns = sanitizeLegacyBound(c.MaxTurns, "maxTurns")
-	out.MaxTokens = sanitizeLegacyBound(c.MaxTokens, "maxTokens")
+	out.WallTimeoutSec = sanitizeLegacyBound(c.WallTimeoutSec)
+	out.MaxTurns = sanitizeLegacyBound(c.MaxTurns)
+	out.MaxTokens = sanitizeLegacyBound(c.MaxTokens)
 	if c.Effective != nil {
 		eff := *c.Effective
 		if eff.WallTimeoutSec != nil {
@@ -348,25 +341,21 @@ func SanitizeLegacyContract(c *Contract) *Contract {
 	if out.SchemaVersion == 0 {
 		out.SchemaVersion = 1
 	}
+	if out.Source == "" {
+		out.Source = SourcePlatformDefault
+	}
 	return &out
 }
 
-func sanitizeLegacyBound(b Bound, field string) Bound {
+func sanitizeLegacyBound(b Bound) Bound {
 	switch b.Mode {
 	case ModeInherit, ModeUnlimited:
 		return Bound{Mode: b.Mode}
 	case ModeBounded:
-		if b.Value == nil {
-			return Bound{Mode: ModeBounded}
-		}
-		v := *b.Value
-		if v <= 0 {
+		if b.Value == nil || *b.Value <= 0 {
 			return Inherit()
 		}
-		if isLegacyOverLimit(field, v) {
-			return Unlimited()
-		}
-		return Bounded(v)
+		return Bounded(*b.Value)
 	case "":
 		return Inherit()
 	default:
@@ -374,18 +363,76 @@ func sanitizeLegacyBound(b Bound, field string) Bound {
 	}
 }
 
-// MergePriorityLegacy 与 MergePriority 相同，但先把各层视为旧落盘/旧平铺配置做兼容归一
-// （越界正整数 → unlimited、bounded<=0 → inherit），再严格校验合并。
-// 仅供历史持久化状态、旧平铺字段与内部默认层使用；显式 HTTP/API 入参仍走 MergePriority/Validate。
+// validateLegacyBounds 校验经 SanitizeLegacyContract 归一后的契约结构：
+// 与严格 Validate 一样拒绝未知 mode、inherit/unlimited 携带 value、bounded 缺 value 或非正值、未知 schemaVersion；
+// 区别是 enforceMax=false 时不限制 bounded 上界（旧平铺如 maxTurns=1000000 仍是真实 100 万轮上限，而非无限），
+// enforceMin=false 时也不套用新契约下界（兼容旧 timeoutSec=1 等历史值）。
+func validateLegacyBounds(c Contract, enforceMin, enforceMax bool) error {
+	if c.SchemaVersion != 1 {
+		return fmt.Errorf("budget: 不支持的 schemaVersion=%d（仅支持 1）", c.SchemaVersion)
+	}
+	checks := []struct {
+		name string
+		b    Bound
+		minV int
+		maxV int
+	}{
+		{"wallTimeoutSec", c.WallTimeoutSec, MinWallTimeoutSec, MaxWallTimeoutSec},
+		{"maxTurns", c.MaxTurns, MinMaxTurns, MaxMaxTurns},
+		{"maxTokens", c.MaxTokens, MinMaxTokens, MaxMaxTokens},
+	}
+	for _, item := range checks {
+		switch item.b.Mode {
+		case ModeInherit, ModeUnlimited:
+			if item.b.Value != nil {
+				return fmt.Errorf("budget: %s mode=%s 禁止携带 value", item.name, item.b.Mode)
+			}
+		case ModeBounded:
+			if item.b.Value == nil {
+				return fmt.Errorf("budget: %s mode=bounded 缺少 value", item.name)
+			}
+			v := *item.b.Value
+			if v <= 0 {
+				return fmt.Errorf("budget: %s bounded value 必须为正整数（收到 %d）", item.name, v)
+			}
+			if enforceMin && v < item.minV {
+				return fmt.Errorf("budget: %s value=%d 低于下界 %d", item.name, v, item.minV)
+			}
+			if enforceMax && v > item.maxV {
+				return fmt.Errorf("budget: %s value=%d 超出上界 %d", item.name, v, item.maxV)
+			}
+		default:
+			return fmt.Errorf("budget: %s 非法 mode %q", item.name, string(item.b.Mode))
+		}
+	}
+	return nil
+}
+
+// ValidateLegacyContract 校验旧落盘/旧平铺契约：拒绝非法 mode、未知 schemaVersion 与低于下界的 bounded 值，
+// 但允许超过新契约上界的正整数 bounded（保留真实轮数/token/墙钟上限语义）。供旧 Spec/持久化契约入口使用。
+func ValidateLegacyContract(c *Contract) error {
+	if c == nil {
+		return errors.New("budget: contract 为 nil")
+	}
+	return validateLegacyBounds(*c, true, false)
+}
+
+// MergePriorityLegacy 先把各层视为旧落盘/旧平铺配置做兼容归一（保留超过新契约上界的正整数 bounded、
+// bounded<=0 归一为 inherit），再按字段级独立优先级合并不对上界做严格拒绝。
+// 仅供历史持久化状态、旧平铺字段与内部兼容层使用；显式 HTTP/API 结构化 budget 入参仍走 MergePriority/Validate。
 func MergePriorityLegacy(layers ...*Contract) (*Contract, error) {
 	compat := make([]*Contract, 0, len(layers))
 	for _, l := range layers {
 		if l == nil {
 			continue
 		}
-		compat = append(compat, SanitizeLegacyContract(l))
+		s := SanitizeLegacyContract(l)
+		if err := validateLegacyBounds(*s, false, false); err != nil {
+			return nil, err
+		}
+		compat = append(compat, s)
 	}
-	return MergePriority(compat...)
+	return mergeFirstNonInheritLayers(compat), nil
 }
 
 // ComputeEffective 由契约自身的三态字段计算 Effective（inherit/unlimited 投影为 nil）。
@@ -456,14 +503,12 @@ func FromLegacyInt(v int) (Bound, error) {
 	return Bounded(v), nil
 }
 
-// FromLegacyIntCompat 旧平铺整数兼容投影：0/负数 → inherit（负数不表示无限），
-// 正整数超过该字段契约上限时视为旧配置的「事实无限」并归一为 unlimited。
+// FromLegacyIntCompat 旧平铺整数兼容投影：0/负数 → inherit（负数不表示无限）；
+// 正整数一律 → bounded 真实值（含 1000000 等超过新契约上界的旧值，绝不偷换成 unlimited 无限）。
 func FromLegacyIntCompat(v int, field string) Bound {
+	_ = field
 	if v <= 0 {
 		return Inherit()
-	}
-	if isLegacyOverLimit(field, v) {
-		return Unlimited()
 	}
 	return Bounded(v)
 }
@@ -503,7 +548,8 @@ func LegacyFromIntsWithUnlimited(maxTurns, timeoutSec, maxTokens int, maxTurnsUn
 	if c.Source == "" {
 		c.Source = SourceAPIRequest
 	}
-	if err := c.Validate(); err != nil {
+	// 显式入参兼容投影：正整数（含超过新契约上界的旧值如 1000000）→ bounded 真实上限；0 → inherit；负数报错。
+	if err := validateLegacyBounds(*c, false, false); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -591,7 +637,7 @@ func EffectiveBudgetText(c *Contract) string {
 		return "本轮未声明预算契约，模型轮数与资源预算继承上游或执行器默认兜底（默认上限 40 轮）；请合理规划并在接近上限前输出完整结论。"
 	}
 	base := SanitizeLegacyContract(c)
-	if err := base.Validate(); err != nil {
+	if err := validateLegacyBounds(*base, false, false); err != nil {
 		return "本轮预算契约无效，已按执行器默认兜底执行（默认上限 40 轮）；请合理规划并在接近上限前输出完整结论。"
 	}
 	source := base.Source
