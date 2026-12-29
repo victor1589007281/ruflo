@@ -62,21 +62,21 @@ func cloneBudgetContract(c *budget.Contract) *budget.Contract {
 // maxTurnsUnlimited && maxTurns==0 -> unlimited，负数报错（带字段名）。
 // 注意：不对旧平铺正整数调用 Contract.Validate() 的下界校验，避免历史 timeoutSec=1..4 配置被判非法。
 func looseFlatBudget(maxTurns, timeoutSec, maxTokens int, maxTurnsUnlimited bool, source string) (*budget.Contract, error) {
-	mt, err := budget.FromLegacyInt(maxTurns)
-	if err != nil {
-		return nil, fmt.Errorf("maxTurns: %v", err)
+	if maxTurns < 0 {
+		return nil, fmt.Errorf("maxTurns: budget: 旧平铺字段不允许负数 %d（负数既不表示默认也不表示无限）", maxTurns)
 	}
+	if timeoutSec < 0 {
+		return nil, fmt.Errorf("timeoutSec: budget: 旧平铺字段不允许负数 %d（负数既不表示默认也不表示无限）", timeoutSec)
+	}
+	if maxTokens < 0 {
+		return nil, fmt.Errorf("maxTokens: budget: 旧平铺字段不允许负数 %d（负数既不表示默认也不表示无限）", maxTokens)
+	}
+	mt := budget.FromLegacyIntCompat(maxTurns, "maxTurns")
 	if maxTurnsUnlimited && maxTurns == 0 {
 		mt = budget.Unlimited()
 	}
-	to, err := budget.FromLegacyInt(timeoutSec)
-	if err != nil {
-		return nil, fmt.Errorf("timeoutSec: %v", err)
-	}
-	mk, err := budget.FromLegacyInt(maxTokens)
-	if err != nil {
-		return nil, fmt.Errorf("maxTokens: %v", err)
-	}
+	to := budget.FromLegacyIntCompat(timeoutSec, "wallTimeoutSec")
+	mk := budget.FromLegacyIntCompat(maxTokens, "maxTokens")
 	if source == "" {
 		source = budget.SourceAPIRequest
 	}
@@ -95,7 +95,7 @@ func mergeBudgetPriority(layers ...*budget.Contract) *budget.Contract {
 	filtered := make([]*budget.Contract, 0, len(layers))
 	for _, l := range layers {
 		if l != nil {
-			filtered = append(filtered, l)
+			filtered = append(filtered, budget.SanitizeLegacyContract(l))
 		}
 	}
 	if len(filtered) == 0 {
@@ -198,8 +198,11 @@ func roleBudgetConstraintTextForBudget(b *budget.Contract) string {
 	case b.WallTimeoutSec.Mode == budget.ModeUnlimited:
 		s += "，墙钟超时显式不设固定上限"
 	}
-	if b.MaxTokens.Mode == budget.ModeBounded && b.MaxTokens.Value != nil {
+	switch {
+	case b.MaxTokens.Mode == budget.ModeBounded && b.MaxTokens.Value != nil:
 		s += fmt.Sprintf("，单次运行 token 预算上限为 %d", *b.MaxTokens.Value)
+	case b.MaxTokens.Mode == budget.ModeUnlimited:
+		s += "，单次运行 token 预算不设固定上限"
 	}
 	return s + "。"
 }

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/budget"
+
 	_ "modernc.org/sqlite"
 )
 
@@ -250,6 +252,9 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		if b, berr := legacyPolicyBudget(t.Policy, t.Target.Kind); berr == nil {
 			t.Policy.Budget = b
 		}
+	} else {
+		// 历史落盘的 Budget：兼容归一旧平铺越界值（>上限 → unlimited）与零值边界；非法 mode/负数保留供严格校验报错。
+		t.Policy.Budget = budget.SanitizeLegacyContract(t.Policy.Budget)
 	}
 	if t.Target.DigestGroup == nil {
 		t.Target.DigestGroup = []string{}

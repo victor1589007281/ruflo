@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/anthropic/claude-go/pkg/basedir"
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/engine"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
 )
@@ -111,6 +112,13 @@ func (s *specStore) load() {
 			if sp.ID == "" {
 				continue
 			}
+			// 持久化的历史预算做兼容归一（越界平铺值→unlimited、零值/inherit 剥除），
+			// 非法 mode/负数仍跳过该文件而不是把错误配置带进内存。
+			if norm, err := sanitizeSpecBudget(sp); err == nil {
+				sp = norm
+			} else {
+				continue
+			}
 			s.cache[sp.ID] = sp
 		}
 	})
@@ -118,6 +126,11 @@ func (s *specStore) load() {
 
 // put 写入/更新一条 spec: 先更新内存缓存, 再原子落盘 (临时文件 + rename)。
 func (s *specStore) put(sp sessionapi.Spec) error {
+	norm, err := sanitizeSpecBudget(sp)
+	if err != nil {
+		return err
+	}
+	sp = norm
 	s.mu.Lock()
 	s.cache[sp.ID] = sp
 	s.mu.Unlock()
@@ -194,6 +207,20 @@ func applySpecTo(cfg *engine.Config, sp sessionapi.Spec) {
 	if sp.MaxRunTokens > 0 {
 		// run 级 token 止损 (考场类会话的双闸门之一, 另一道是平台的倒计时)。
 		cfg.MaxRunTokens = sp.MaxRunTokens
+	}
+	// 预算契约开启时，显式 unlimited / bounded 轮数必须覆盖 legacy 默认与 40 轮兜底；
+	// 继承态保持 cfg 原值，不写任何字段。绝不用 spec.MaxTokens 覆盖 cfg.MaxTokens
+	// （那是单次请求输出上限，run 级 token 预算由回合闸门执行）。
+	if budget.Enabled() && sp.Budget != nil {
+		san := budget.SanitizeLegacyContract(sp.Budget)
+		switch san.MaxTurns.Mode {
+		case budget.ModeUnlimited:
+			cfg.MaxTurns = 0
+		case budget.ModeBounded:
+			if san.MaxTurns.Value != nil {
+				cfg.MaxTurns = *san.MaxTurns.Value
+			}
+		}
 	}
 }
 

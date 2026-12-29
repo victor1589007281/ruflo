@@ -97,6 +97,16 @@ func (sm *SessionManager) ReserveAndRunStream(ctx context.Context, id string, bl
 		sm.configureSessionTools(sess, resolveSessionToolProfile(text))
 	}
 
+	// 直接会话入口（非 native runner 标记上下文）按 spec 应用回合预算契约：
+	// 显式 unlimited/bounded 轮数、墙钟、run 级 token 闸门（含清理残留闸门），回合结束还原。
+	runCtx, restoreBudget, berr := sm.applySessionTurnBudget(runCtx, sess)
+	if berr != nil {
+		runErr = berr
+		err = berr
+		return "", runID, berr
+	}
+	defer restoreBudget()
+
 	// 4. 原子占位已完成且 sess.mu 已释放：触发占位成功回调（单次运行最多一次，
 	// 在 SubmitStreamBlocks 之前同步执行）。
 	if fn := RCReserveHookFromContext(runCtx); fn != nil {
@@ -166,7 +176,7 @@ func (sm *SessionManager) ReserveAndRunStream(ctx context.Context, id string, bl
 	if sess.Engine.Config != nil {
 		maxTurnsCfg = sess.Engine.Config.MaxTurns
 	}
-	if termErr := resolveStreamRunError(runCtx.Err(), sess.Engine.LastTerminal(), maxTurnsCfg, runErr); termErr != nil {
+	if termErr := resolveStreamRunError(runCtx.Err(), sess.Engine.LastTerminal(), maxTurnsFallbackForRun(runCtx, maxTurnsCfg), runErr); termErr != nil {
 		return reply, runID, termErr
 	}
 	return reply, runID, runErr

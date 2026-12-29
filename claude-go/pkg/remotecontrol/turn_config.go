@@ -111,8 +111,13 @@ func turnApplyPatch(base SessionConfig, patch ConfigPatch) (SessionConfig, bool)
 		if v < 0 {
 			v = 0
 		}
-		if v != out.MaxTurns {
-			out.MaxTurns = v
+		proj := v
+		if budget.Enabled() && v > budget.MaxMaxTurns {
+			// 旧平铺越界正整数在契约开启时归一为 unlimited，平铺投影落 0。
+			proj = 0
+		}
+		if proj != out.MaxTurns {
+			out.MaxTurns = proj
 			changed = true
 		}
 	}
@@ -121,13 +126,19 @@ func turnApplyPatch(base SessionConfig, patch ConfigPatch) (SessionConfig, bool)
 		if v < 0 {
 			v = 0
 		}
-		if v != out.MaxTokens {
-			out.MaxTokens = v
+		proj := v
+		if budget.Enabled() && v > budget.MaxMaxTokens {
+			proj = 0
+		}
+		if proj != out.MaxTokens {
+			out.MaxTokens = proj
 			changed = true
 		}
 	}
 	// BUDGET_CONTRACT_V1 开启时支持三态预算契约：更新会话默认 Budget，并同步平铺 legacy 投影。
-	// 单独传平铺 maxTurns/maxTokens 时也同步回 Budget.Bound（>0→bounded，0→inherit 清值语义）。
+	// 单独传平铺 maxTurns/maxTokens 时也同步回 Budget.Bound（>0→bounded，0→inherit 清值语义）；
+	// 旧平铺越界正整数（如 maxTurns=1000000）归一为 unlimited。显式 patch.Budget 与冲突平铺字段
+	// 已由 turnValidatePatch 拒绝，因此这里可视为字段投影（无冲突）。
 	if budget.Enabled() {
 		if patch.Budget != nil {
 			if norm, err := budget.NormalizeAndValidate(patch.Budget); err == nil {
@@ -136,69 +147,79 @@ func turnApplyPatch(base SessionConfig, patch ConfigPatch) (SessionConfig, bool)
 					out.Budget = frozen
 					changed = true
 				}
+				// 结构化 patch.Budget 是平铺上限的唯一权威投影：inherit/unlimited 都必须把旧平铺落 0，
+				// 否则 resolveTurnBudget 的 sessLegacy 层仍会用残留平铺值压过 inherit。
 				if patch.MaxTurns == nil {
-					switch norm.MaxTurns.Mode {
-					case budget.ModeBounded:
-						if v := norm.LegacyMaxTurns(); v != out.MaxTurns {
-							out.MaxTurns = v
-							changed = true
-						}
-					case budget.ModeUnlimited:
-						if out.MaxTurns != 0 {
-							out.MaxTurns = 0
-							changed = true
-						}
+					v := 0
+					if norm.MaxTurns.Mode == budget.ModeBounded {
+						v = norm.LegacyMaxTurns()
+					}
+					if v != out.MaxTurns {
+						out.MaxTurns = v
+						changed = true
 					}
 				}
 				if patch.MaxTokens == nil {
-					switch norm.MaxTokens.Mode {
-					case budget.ModeBounded:
-						if v := norm.LegacyMaxTokens(); v != out.MaxTokens {
-							out.MaxTokens = v
-							changed = true
-						}
-					case budget.ModeUnlimited:
-						if out.MaxTokens != 0 {
-							out.MaxTokens = 0
-							changed = true
-						}
+					v := 0
+					if norm.MaxTokens.Mode == budget.ModeBounded {
+						v = norm.LegacyMaxTokens()
+					}
+					if v != out.MaxTokens {
+						out.MaxTokens = v
+						changed = true
 					}
 				}
 			}
-		} else if out.Budget != nil {
-			updated := *out.Budget
-			dirty := false
-			if patch.MaxTurns != nil {
-				v := *patch.MaxTurns
-				if v < 0 {
-					v = 0
+		} else {
+			needBudget := patch.MaxTurns != nil || patch.MaxTokens != nil
+			if out.Budget != nil || needBudget {
+				updated := budget.SanitizeLegacyContract(out.Budget)
+				if updated == nil {
+					// 旧会话 Config 只有平铺上限（无 Budget）时，修改平铺字段需建立契约以承载
+					// unlimited 等三态语义；普通低值平铺仍投影到 legacy 字段与 Budget 保持同步。
+					updated = budget.New(budget.SourceSessionConfig)
 				}
-				nb := budget.Inherit()
-				if v > 0 {
-					nb = budget.Bounded(v)
+				beforeBudget := out.Budget
+				if updated.MaxTurns.Mode == budget.ModeInherit && out.MaxTurns > 0 {
+					updated.MaxTurns = budget.FromLegacyIntCompat(out.MaxTurns, "maxTurns")
 				}
-				if !reflect.DeepEqual(updated.MaxTurns, nb) {
-					updated.MaxTurns = nb
-					dirty = true
+				if updated.MaxTokens.Mode == budget.ModeInherit && out.MaxTokens > 0 {
+					updated.MaxTokens = budget.FromLegacyIntCompat(out.MaxTokens, "maxTokens")
 				}
-			}
-			if patch.MaxTokens != nil {
-				v := *patch.MaxTokens
-				if v < 0 {
-					v = 0
+				if patch.MaxTurns != nil {
+					v := *patch.MaxTurns
+					if v < 0 {
+						v = 0
+					}
+					nb := budget.FromLegacyIntCompat(v, "maxTurns")
+					if !reflect.DeepEqual(updated.MaxTurns, nb) {
+						updated.MaxTurns = nb
+					}
 				}
-				nb := budget.Inherit()
-				if v > 0 {
-					nb = budget.Bounded(v)
+				if patch.MaxTokens != nil {
+					v := *patch.MaxTokens
+					if v < 0 {
+						v = 0
+					}
+					nb := budget.FromLegacyIntCompat(v, "maxTokens")
+					if !reflect.DeepEqual(updated.MaxTokens, nb) {
+						updated.MaxTokens = nb
+					}
 				}
-				if !reflect.DeepEqual(updated.MaxTokens, nb) {
-					updated.MaxTokens = nb
-					dirty = true
+				frozen := updated.FreezeEffective()
+				if !reflect.DeepEqual(beforeBudget, frozen) {
+					out.Budget = frozen
+					changed = true
 				}
-			}
-			if dirty {
-				out.Budget = updated.FreezeEffective()
-				changed = true
+				// 归一后同步平铺投影（overcap → 0，bounded → value，inherit/unlimited → 0）。
+				if proj := frozen.LegacyMaxTurns(); proj != out.MaxTurns {
+					out.MaxTurns = proj
+					changed = true
+				}
+				if proj := frozen.LegacyMaxTokens(); proj != out.MaxTokens {
+					out.MaxTokens = proj
+					changed = true
+				}
 			}
 		}
 	}
@@ -265,6 +286,19 @@ func turnValidatePatch(patch ConfigPatch) error {
 			case budget.ModeUnlimited:
 				if *patch.MaxTurns != 0 {
 					return fmt.Errorf("%w: conflicting maxTurns=%d with budget.maxTurns unlimited", ErrInvalidInput, *patch.MaxTurns)
+				}
+			}
+		}
+		if patch.MaxTokens != nil {
+			mb := patch.Budget.MaxTokens
+			switch mb.Mode {
+			case budget.ModeBounded:
+				if mb.Value != nil && *patch.MaxTokens != *mb.Value {
+					return fmt.Errorf("%w: conflicting maxTokens=%d with budget.maxTokens.value=%d", ErrInvalidInput, *patch.MaxTokens, *mb.Value)
+				}
+			case budget.ModeUnlimited:
+				if *patch.MaxTokens != 0 {
+					return fmt.Errorf("%w: conflicting maxTokens=%d with budget.maxTokens unlimited", ErrInvalidInput, *patch.MaxTokens)
 				}
 			}
 		}
@@ -355,7 +389,7 @@ func (t *TurnController) UpdateConfig(ctx context.Context, patch ConfigPatch) (*
 	}
 
 	t.applyRuntimeConfig(ctx, persisted.Config, modeOrExecChange || modelChange)
-	if modelChange || modeOrExecChange {
+	if changed || modelChange || modeOrExecChange {
 		t.syncSpecConfig(persisted.Config)
 	}
 	if changed || patch.ClearAllowRules {
@@ -394,7 +428,8 @@ func (t *TurnController) applyRuntimeConfig(ctx context.Context, cfg SessionConf
 		if b, ok := r.(interface{ SetBudgetLimits(int, int) }); ok {
 			b.SetBudgetLimits(cfg.MaxTurns, cfg.MaxTokens)
 		}
-		if budget.Enabled() && cfg.Budget != nil {
+		if budget.Enabled() {
+			// flag 开启时必须无条件下发（含 nil 清除）：否则清除会话预算后旧结构化契约仍留在 runner 上。
 			if bc, ok := r.(BudgetContractSetter); ok {
 				bc.SetBudgetContract(cfg.Budget)
 			}
@@ -570,7 +605,7 @@ func (t *TurnController) syncSpecConfig(cfg SessionConfig) {
 	sp := sessionapi.Spec{}
 	if err == nil {
 		sp = existing
-		if sp.ModelAlias == cfg.Model && sp.Cwd == cfg.Cwd {
+		if sp.ModelAlias == cfg.Model && sp.Cwd == cfg.Cwd && turnSpecBudgetMatches(sp, cfg) {
 			return
 		}
 	} else {
@@ -588,9 +623,61 @@ func (t *TurnController) syncSpecConfig(cfg SessionConfig) {
 	}
 	sp.ModelAlias = cfg.Model
 	sp.Cwd = cfg.Cwd
+	turnApplyConfigBudgetToSpec(&sp, cfg)
 	if err := host.Ensure(sp); err != nil {
 		t.logf("remotecontrol: sync Spec for %s failed: %v", t.sessionID, err)
 	}
+}
+
+// turnApplyConfigBudgetToSpec 把会话配置的预算投影到 Spec（BUDGET_CONTRACT_V1 开启时携带结构化契约；
+// 关闭时保持旧行为，仅 cfg.MaxTokens>0 写入 MaxRunTokens，绝不改动已有预算字段）。
+func turnApplyConfigBudgetToSpec(sp *sessionapi.Spec, cfg SessionConfig) {
+	if sp == nil || !budget.Enabled() {
+		if sp != nil && cfg.MaxTokens > 0 {
+			sp.MaxRunTokens = cfg.MaxTokens
+		}
+		return
+	}
+	if cfg.Budget != nil {
+		sb := budget.SanitizeLegacyContract(cfg.Budget)
+		sp.Budget = sb
+		sp.MaxTurns = sb.LegacyMaxTurns()
+		sp.MaxTokens = sb.LegacyMaxTokens()
+		sp.MaxTurnsUnlimited = sb.MaxTurns.Mode == budget.ModeUnlimited
+		if sp.MaxTokens > 0 {
+			sp.MaxRunTokens = sp.MaxTokens
+		} else {
+			sp.MaxRunTokens = 0
+		}
+		return
+	}
+	// 显式清除结构化契约后，仅保留旧平铺投影：
+	sp.Budget = nil
+	mt := budget.FromLegacyIntCompat(cfg.MaxTurns, "maxTurns")
+	sp.MaxTurns = 0
+	if mt.Mode == budget.ModeBounded && mt.Value != nil {
+		sp.MaxTurns = *mt.Value
+	}
+	sp.MaxTurnsUnlimited = mt.Mode == budget.ModeUnlimited
+	mtok := budget.FromLegacyIntCompat(cfg.MaxTokens, "maxTokens")
+	sp.MaxTokens = 0
+	if mtok.Mode == budget.ModeBounded && mtok.Value != nil {
+		sp.MaxTokens = *mtok.Value
+	}
+	sp.MaxRunTokens = sp.MaxTokens
+}
+
+func turnSpecBudgetMatches(sp sessionapi.Spec, cfg SessionConfig) bool {
+	if !budget.Enabled() {
+		return true
+	}
+	cp := sp
+	turnApplyConfigBudgetToSpec(&cp, cfg)
+	return cp.MaxTurns == sp.MaxTurns &&
+		cp.MaxTokens == sp.MaxTokens &&
+		cp.MaxTurnsUnlimited == sp.MaxTurnsUnlimited &&
+		cp.MaxRunTokens == sp.MaxRunTokens &&
+		reflect.DeepEqual(cp.Budget, sp.Budget)
 }
 
 // ensureSpecForConfig 幂等确保会话 Spec 存在（只在 Spec 不存在时创建）。
@@ -664,7 +751,16 @@ func turnBuildSpec(sid string, cfg SessionConfig, ownerApp, ownerKey string) ses
 		OwnerID:     ownerKey,
 		App:         ownerApp,
 	}
-	if cfg.MaxTokens > 0 {
+	if budget.Enabled() && cfg.Budget != nil {
+		sb := budget.SanitizeLegacyContract(cfg.Budget)
+		sp.Budget = sb
+		sp.MaxTurns = sb.LegacyMaxTurns()
+		sp.MaxTokens = sb.LegacyMaxTokens()
+		sp.MaxTurnsUnlimited = sb.MaxTurns.Mode == budget.ModeUnlimited
+		if sp.MaxTokens > 0 {
+			sp.MaxRunTokens = sp.MaxTokens
+		}
+	} else if cfg.MaxTokens > 0 {
 		// 仅非零时写入：零值不改变既有 SpecHash，避免未配置预算的会话发生无意义漂移。
 		sp.MaxRunTokens = cfg.MaxTokens
 	}

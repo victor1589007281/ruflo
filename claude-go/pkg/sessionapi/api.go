@@ -34,6 +34,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/botcontract"
 	"github.com/anthropic/claude-go/pkg/budget"
 
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
@@ -630,6 +631,16 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(sp.ID) == "" {
 			writeErr(w, http.StatusBadRequest, "id 不能为空")
 			return
+		}
+		// 显式 HTTP 入口的 Budget 保持严格校验（inherit/unlimited 带 value、bounded 越界、
+		// 未知 mode 等 → 400）；持久化与 legacy 迁移的兼容归一发生在 Host 内部。
+		if sp.Budget != nil {
+			norm, berr := botcontract.ValidateBudgetInput(sp.Budget, budget.SourceAPIRequest)
+			if berr != nil {
+				writeErr(w, http.StatusBadRequest, "budget 非法: "+berr.Error())
+				return
+			}
+			sp.Budget = norm
 		}
 		// P4 fail-closed: bunny (多 worker 进程内执行体) 目前只支持 native 执行器。
 		// claude-cli 外部执行器是 RC 单会话 runner 契约 (pkg/remotecontrol)，
