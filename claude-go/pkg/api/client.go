@@ -1816,6 +1816,15 @@ func (c *Client) StreamMessage(
 		}
 		// 在三种协议 body 序列化与 WS 分支之前统一应用模型思考策略（幂等）。
 		c.applyThinkingPolicy(&req, &streamRec)
+		// 上游 Responses WS 服务端会忽略 reasoning.effort="none"（实测仍产出 thinking token），
+		// 而 HTTP /responses 下发同样 reasoning 可真正关闭思考。对本次解析出 effort="none" 的
+		// 请求仅本次改走同模型 HTTP /responses（不切换模型），复用下方标准 HTTP Responses 链路。
+		if c.isOpenAIResponsesWS() && thinkingpolicy.ForceHTTPForEffortNone(req, c.ThinkingPolicy) {
+			cLocal := *c
+			cLocal.Protocol = ProtocolOpenAIResponses
+			c = &cLocal
+			streamRec.Transport = ProtocolOpenAIResponses
+		}
 		if len(tools) > 0 {
 			req.Tools = tools
 			if c.ForceToolChoiceAny {
@@ -2684,6 +2693,12 @@ func (c *Client) sendMessageDirect(
 	}
 	// 在协议翻译/WS 分支之前统一应用模型思考策略（幂等）。
 	c.applyThinkingPolicy(&req, &policyMeta)
+	if c.isOpenAIResponsesWS() && thinkingpolicy.ForceHTTPForEffortNone(req, c.ThinkingPolicy) {
+		cLocal := *c
+		cLocal.Protocol = ProtocolOpenAIResponses
+		c = &cLocal
+		policyMeta.Transport = ProtocolOpenAIResponses
+	}
 	if len(tools) > 0 {
 		req.Tools = tools
 	}

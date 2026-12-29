@@ -409,6 +409,14 @@ func ApplyToRequest(req *types.APIRequest, cfg *Config) EffectiveThinking {
 	res.ThinkingType = after.ThinkingType
 	res.BudgetTokens = after.BudgetTokens
 	res.Effort = after.Effort
+	if cfg != nil && after.ThinkingType == "disabled" {
+		// 标记 disabledMode 已匹配本次关闭思考请求（实际 wire 映射在 Responses / 网关桥接层完成）。
+		// 仅写入观测标签，不改 req.Thinking，保持 Anthropic 协议请求体不受影响。
+		switch strings.TrimSpace(cfg.DisabledMode) {
+		case DisabledEffortNone:
+			res.Applied = append(res.Applied, "disabled_effort_none")
+		}
+	}
 	if res.Applied == nil {
 		res.Applied = []string{}
 	}
@@ -428,6 +436,18 @@ func setRequestEffort(req *types.APIRequest, effort string) {
 	if err == nil {
 		req.OutputConfig = b
 	}
+}
+
+// ForceHTTPForEffortNone 判断本次请求解析后的 Responses wire effort 是否为 "none"。
+// 实测 opencode 上游 WS response.create 会忽略 reasoning.effort="none"（仍返回 thinking 块与
+// thinking_tokens），而 HTTP /responses 下发同样的 reasoning 可真正得到 reasoning_tokens=0。
+// 返回 true 时调用方可在仅本次请求内把 WS 传输切到同模型 HTTP /responses（不切换模型）。
+func ForceHTTPForEffortNone(req types.APIRequest, cfg *Config) bool {
+	if cfg == nil {
+		return false
+	}
+	spec, _, _ := BuildResponsesReasoning(req, cfg)
+	return spec != nil && spec.Effort == "none"
 }
 
 // ReasoningSpec 与 Responses wire 上的 reasoning 对象一一对应（避免本包反向依赖 api）。

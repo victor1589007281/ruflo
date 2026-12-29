@@ -60,6 +60,13 @@ func (c *Client) applyThinkingPolicy(req *types.APIRequest, rec *LLMCallRecord) 
 		rec.EffectiveThinkingType = eff.ThinkingType
 		rec.AppliedThinkingPolicies = append([]string{}, eff.Applied...)
 	}
+	// disabledMode=effort_none 在 Responses 线上把 disabled 映射为 reasoning.effort="none"，
+	// 记录有效 effort="none" 供指标与网关观测展示真实出站档位。
+	if thinkingpolicy.ForceHTTPForEffortNone(*req, c.ThinkingPolicy) {
+		if rec != nil {
+			rec.EffectiveEffort = "none"
+		}
+	}
 }
 
 // mergeThinkingPolicyFields 把请求级策略摘要合入即将发出的记录（不覆盖已显式写入的值）。
@@ -78,6 +85,9 @@ func mergeThinkingPolicyFields(rec *LLMCallRecord, meta LLMCallRecord) {
 	}
 	if rec.AppliedThinkingPolicies == nil && meta.AppliedThinkingPolicies != nil {
 		rec.AppliedThinkingPolicies = append([]string{}, meta.AppliedThinkingPolicies...)
+	}
+	if rec.Transport == "" && meta.Transport != "" {
+		rec.Transport = meta.Transport
 	}
 }
 

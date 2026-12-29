@@ -193,10 +193,16 @@ func (t *gatewayRequestTrace) setThinkingOut(thinkType, effort string, applied [
 	t.mu.Unlock()
 }
 
-func (t *gatewayRequestTrace) previewThinkingOut(req types.APIRequest, pol *thinkingpolicy.Config) {
+func (t *gatewayRequestTrace) previewThinkingOut(req types.APIRequest, pol *thinkingpolicy.Config, transport ...string) {
 	// 浅拷贝: ApplyToRequest 只替换 Thinking / OutputConfig 为新分配的字节, 不原地改底层数组。
 	cp := req
 	eff := thinkingpolicy.ApplyToRequest(&cp, pol)
+	if tr := firstNonEmpty(transport...); strings.HasPrefix(tr, "openai-responses") {
+		// Responses 出站时 effort_out 展示真实下发的 wire effort（如 effort_none 映射出的 none）。
+		if spec, wireEffort, _ := thinkingpolicy.BuildResponsesReasoning(cp, pol); spec != nil {
+			eff.Effort = wireEffort
+		}
+	}
 	t.setThinkingOut(eff.ThinkingType, eff.Effort, eff.Applied)
 }
 

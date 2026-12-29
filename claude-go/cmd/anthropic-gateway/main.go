@@ -670,7 +670,7 @@ func (g *gateway) handleMessagesRequest(w http.ResponseWriter, r *http.Request) 
 	}
 	// 翻译路径真正出站由 api.Client.ThinkingPolicy 应用一次; 这里只在浅拷贝上预演
 	// 得到 effective thinking 供 trace 展示, 绝不改动交给 api.Client 的 req / requestOpts。
-	requestTrace.previewThinkingOut(req, pol)
+	requestTrace.previewThinkingOut(req, pol, transport)
 	// 翻译分派前的块承载预校验: 翻译器 (pkg/api) 自身对承载不了的 user 块也会响
 	// 错误, 但那里报不出**解析后的模型名与协议**, 且流式路径的错误文本到不了
 	// claude CLI (streamMessages 只补 message_stop)。在这里统一 400, 信息带着
