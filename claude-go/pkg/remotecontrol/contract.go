@@ -119,6 +119,7 @@ var (
 	ErrRCDisabled          = errors.New("rc: disabled")
 	ErrTurnMismatch        = errors.New("rc: turn_mismatch")
 	ErrInvalidCancelReason = errors.New("invalid_cancel_reason")
+	ErrUserInterrupted     = errors.New("rc: user_interrupt pending")
 )
 
 // TurnMismatchError 携带 expectedTurnId fencing 失败的期望/实际 turn 信息。
@@ -261,6 +262,10 @@ type OutboxItem struct {
 type PostMessageOptions struct {
 	Source         string
 	ExplicitBudget *ExplicitTurnBudget
+	// PreserveUserInterrupt: goal turns must not clear an existing user_interrupt
+	// marker; when one is present PostMessageWithOptions returns ErrUserInterrupted
+	// without enqueuing the message (goal D4).
+	PreserveUserInterrupt bool
 }
 
 type TurnKeyRecord struct {
@@ -711,6 +716,8 @@ type TurnDeps struct {
 	Logf          func(string, ...any)
 	// WorkersActive 返回该会话非终态 :w: worker 数量（nil = 无 worker 检查）。
 	WorkersActive func(sessionID string) int
+	OnTurnSettled func(TurnSettledSummary)
+	OnUserMessage func(sessionID string)
 }
 
 // TurnEngine 是会话回合状态机对外接口（WP3 实现并注册到 TurnEngineFactory）。
@@ -813,6 +820,29 @@ type ManagerDeps struct {
 	BinaryPath string
 	Now        func() time.Time
 	Logf       func(string, ...any)
+	// OnTurnSettled receives a typed outcome for every finalized turn.
+	OnTurnSettled func(TurnSettledSummary)
+	// OnUserMessage receives plain interactive user message submissions.
+	OnUserMessage func(sessionID string)
+}
+
+// TurnSettledSummary is the typed turn completion summary passed to
+// goal controllers (avoids an import cycle with pkg/goal).
+type TurnSettledSummary struct {
+	SessionID      string
+	WorkerID       string
+	TurnID         string
+	TurnKey        string
+	Source         string
+	Status         string
+	Outcome        string
+	TerminalReason string
+	Error          string
+	CancelReason   string
+	CancelSource   string
+	ModelCalls     int
+	InputTokens    int64
+	OutputTokens   int64
 }
 
 // OfficialStreamHandler 处理官方信封流（WP7 注册到 hooks.go）。

@@ -49,7 +49,22 @@ type WorkerIncoming struct {
 	// Attachments 结构化附件 (图片/文本/引用)。有附件时不会走 steer 注入,
 	// 而是作为独立 turn 排队, 保留多模态内容块。
 	Attachments []Attachment `json:"attachments,omitempty"`
-	At          time.Time    `json:"at,omitempty"`
+	// Source 来源类别 ("interactive" | "goal" | "schedule")；goal turn 会禁 AutoPlan/GoalContinuation。
+	Source string `json:"source,omitempty"`
+	// TurnKey 幂等键（goal turn 形如 goal:<gid>:<seq>:e<epoch>）。
+	TurnKey string `json:"turnKey,omitempty"`
+	// GoalID 可选的来源目标 ID。
+	GoalID string `json:"goalId,omitempty"`
+	// ExplicitBudget 单回合显式预算覆盖（与 RC ExplicitTurnBudget 同形）。
+	ExplicitBudget *WorkerTurnBudget `json:"explicitBudget,omitempty"`
+	At             time.Time         `json:"at,omitempty"`
+}
+
+// WorkerTurnBudget is the JSON wire shape of a per-turn explicit budget.
+type WorkerTurnBudget struct {
+	MaxTurns       int `json:"maxTurns,omitempty"`
+	RunMaxTokens   int `json:"runMaxTokens,omitempty"`
+	WallTimeoutSec int `json:"wallTimeoutSec,omitempty"`
 }
 
 // WorkerSubmission 投递回执 (202)。

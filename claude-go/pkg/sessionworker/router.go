@@ -35,6 +35,11 @@ type Router struct {
 	// 拓扑、账本、thread 粘性映射、inbox 与事件尾巴, 进程重启后恢复。
 	stateDir  string
 	persistMu sync.Mutex
+
+	// submit dedupe (MessageID/TurnKey): completed results LRU (1024) + in-flight waiters.
+	submitDone     map[string]*SubmissionResult
+	submitOrder    []string
+	submitInflight map[string]chan struct{}
 }
 
 // RouterCounter 路由计数 (监控面)。
@@ -72,14 +77,16 @@ type sessionState struct {
 // NewRouter 构造。repoOf 可为 nil (非仓内会话 → 永不做 worktree 隔离)。
 func NewRouter(cfg Config, admit *admission.Controller, factory RuntimeFactory, ws *workspace.Manager, class Classifier, repoOf RepoResolver) *Router {
 	return &Router{
-		cfg:      cfg.normalize(),
-		sessions: map[string]*sessionState{},
-		admit:    admit,
-		factory:  factory,
-		ws:       ws,
-		class:    class,
-		repoOf:   repoOf,
-		counter:  RouterCounter{ByMode: map[string]uint64{}},
+		cfg:            cfg.normalize(),
+		sessions:       map[string]*sessionState{},
+		submitDone:     map[string]*SubmissionResult{},
+		submitInflight: map[string]chan struct{}{},
+		admit:          admit,
+		factory:        factory,
+		ws:             ws,
+		class:          class,
+		repoOf:         repoOf,
+		counter:        RouterCounter{ByMode: map[string]uint64{}},
 	}
 }
 
@@ -171,6 +178,43 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 	r.msgSeq++
 	seqN := r.msgSeq
 	r.mu.Unlock()
+	providedID := strings.TrimSpace(msg.ID)
+	dedupeKey := ""
+	if providedID != "" {
+		dedupeKey = sessionID + "\x00" + providedID
+		r.mu.Lock()
+		if res, ok := r.submitDone[dedupeKey]; ok {
+			cp := *res
+			r.mu.Unlock()
+			return &cp, nil
+		}
+		if ch, busy := r.submitInflight[dedupeKey]; busy {
+			r.mu.Unlock()
+			<-ch
+			r.mu.Lock()
+			res := r.submitDone[dedupeKey]
+			r.mu.Unlock()
+			if res != nil {
+				cp := *res
+				return &cp, nil
+			}
+			// first attempt failed; retry normally
+			r.mu.Lock()
+		}
+		ch := make(chan struct{})
+		r.submitInflight[dedupeKey] = ch
+		r.mu.Unlock()
+		var finishOnce sync.Once
+		finish := func() {
+			finishOnce.Do(func() {
+				r.mu.Lock()
+				delete(r.submitInflight, dedupeKey)
+				close(ch)
+				r.mu.Unlock()
+			})
+		}
+		defer finish()
+	}
 	msg.ID = ensureID(msg.ID, seqN)
 	if msg.At.IsZero() {
 		msg.At = time.Now()
@@ -188,11 +232,19 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 		s.lifecycleMu.Unlock()
 	}
 	defer s.lifecycleMu.Unlock()
+	var explicitBudget *TurnBudget
+	if msg.ExplicitBudget != nil {
+		cp := *msg.ExplicitBudget
+		explicitBudget = &cp
+	}
 	entry := &LedgerEntry{
 		MessageID: msg.ID, Text: msg.Text, From: msg.From,
 		ReplyTo: msg.ReplyTo, ThreadID: msg.ThreadID,
-		Attachments: msg.Attachments,
-		State:       MsgPending, EnqueuedAt: msg.At,
+		Attachments:    msg.Attachments,
+		Source:         msg.Source,
+		TurnKey:        msg.TurnKey,
+		ExplicitBudget: explicitBudget,
+		State:          MsgPending, EnqueuedAt: msg.At,
 	}
 	s.ledger.Put(entry)
 
@@ -223,7 +275,7 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 			r.mu.Unlock()
 			seq := s.mux.Append(SessionEvent{Kind: EvSteerInjected, WorkerID: target.ID, MessageID: msg.ID, Mode: ModeSteer, At: time.Now()})
 			r.persistSession(s)
-			return &SubmissionResult{MessageID: msg.ID, WorkerID: target.ID, Mode: ModeSteer, State: MsgSteered, SessionSeq: seq}, nil
+			return r.rememberSubmit(dedupeKey, &SubmissionResult{MessageID: msg.ID, WorkerID: target.ID, Mode: ModeSteer, State: MsgSteered, SessionSeq: seq}), nil
 		}
 		// race: turn 恰好结束/引擎没起 —— 回落 inbox (next_turn 语义, 不丢)
 		mode = ModeNextTurn
@@ -236,7 +288,7 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 		r.countMode(mode)
 		seq := s.mux.Append(SessionEvent{Kind: EvInboxAppended, WorkerID: target.ID, MessageID: msg.ID, Mode: mode, Text: shortOf(msg.Text, 80), At: time.Now()})
 		r.persistSession(s)
-		return &SubmissionResult{MessageID: msg.ID, WorkerID: target.ID, Mode: mode, State: MsgInbox, SessionSeq: seq}, nil
+		return r.rememberSubmit(dedupeKey, &SubmissionResult{MessageID: msg.ID, WorkerID: target.ID, Mode: mode, State: MsgInbox, SessionSeq: seq}), nil
 	default:
 		return nil, fmt.Errorf("sessionworker: 未知投递模式 %q", mode)
 	}
@@ -618,6 +670,49 @@ func (r *Router) ResolveWorkerQuestion(sessionID, id string, answers json.RawMes
 
 // CancelWorker 停一名 worker: 取消当前 turn + 停 loop + 槽位释放。
 // inbox 里的消息标记 cancelled。
+func (r *Router) CancelWorkerWithSource(sessionID, workerID, source string) error {
+	s, ok := r.getSession(sessionID)
+	if !ok {
+		return fmt.Errorf("会话 %s 没有 worker 状态", sessionID)
+	}
+	w, ok := s.workers[workerID]
+	if !ok {
+		return fmt.Errorf("worker %s 不存在", workerID)
+	}
+	w.StopWithSource(source)
+	r.admit.Cancel(sessionID, workerID)
+	for {
+		w.mu.Lock()
+		if len(w.inbox) == 0 {
+			w.mu.Unlock()
+			break
+		}
+		e := w.inbox[0]
+		w.inbox = w.inbox[1:]
+		w.mu.Unlock()
+		s.ledger.UpdateState(e.MessageID, MsgCancelled, "")
+	}
+	s.mux.Append(SessionEvent{Kind: EvWorkerStopped, WorkerID: workerID, At: time.Now()})
+	r.persistSession(s)
+	return nil
+}
+
+// CancelTurnWithSource cancels the in-flight turn of a worker without stopping it.
+func (r *Router) CancelTurnWithSource(sessionID, workerID, source string) error {
+	s, ok := r.getSession(sessionID)
+	if !ok {
+		return fmt.Errorf("会话 %s 没有 worker 状态", sessionID)
+	}
+	w, ok := s.workers[workerID]
+	if !ok {
+		return fmt.Errorf("worker %s 不存在", workerID)
+	}
+	if !w.CancelCurrentTurn(source) {
+		return fmt.Errorf("worker %s 没有在跑回合", workerID)
+	}
+	return nil
+}
+
 func (r *Router) CancelWorker(sessionID, workerID string) error {
 	s, ok := r.getSession(sessionID)
 	if !ok {
@@ -1104,4 +1199,22 @@ func shortOf(s string, n int) string {
 		return string(r[:n]) + "…"
 	}
 	return s
+}
+
+// rememberSubmit stores a submission result for MessageID dedupe (LRU 1024).
+func (r *Router) rememberSubmit(key string, res *SubmissionResult) *SubmissionResult {
+	if key == "" || res == nil {
+		return res
+	}
+	cp := *res
+	r.mu.Lock()
+	r.submitDone[key] = &cp
+	r.submitOrder = append(r.submitOrder, key)
+	if len(r.submitOrder) > 1024 {
+		drop := r.submitOrder[0]
+		r.submitOrder = r.submitOrder[1:]
+		delete(r.submitDone, drop)
+	}
+	r.mu.Unlock()
+	return res
 }

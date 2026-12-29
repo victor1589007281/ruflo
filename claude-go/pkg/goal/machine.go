@@ -1,0 +1,860 @@
+package goal
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+)
+
+func newGoalID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "g_" + hex.EncodeToString(b[:])
+}
+
+// TurnKeyFor builds the deterministic goal turn key goal:<gid>:<seq>:e<epoch>.
+func TurnKeyFor(goalID string, seq uint64, epoch int64) string {
+	return fmt.Sprintf("goal:%s:%d:e%d", goalID, seq, epoch)
+}
+
+// Step is the pure state machine: given the current state and an event it
+// returns the next state and the effects to execute (after CAS persistence).
+// It never performs I/O and is safe for exhaustive unit/fuzz testing.
+func Step(st GoalState, ev Event, cfg Config) (GoalState, []Effect) {
+	now := ev.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cfg = cfg.withDefaults()
+	var effects []Effect
+
+	// Events that apply to an empty state.
+	switch ev.Type {
+	case EventSetGoal:
+		return stepSetGoal(st, ev, cfg, now, false)
+	case EventSetGoalTool:
+		return stepSetGoalTool(st, ev, cfg, now)
+	case EventClear:
+		return stepClear(st, now)
+	case EventProposalDecision:
+		if st.PendingProposal != nil {
+			return stepProposalDecision(st, ev, cfg, now)
+		}
+		return st, nil
+	case EventControllerDisabled:
+		if st.GoalID != "" && st.Status == StatusActive {
+			st, effects = stepPause(st, PauseControllerDisabled, "goal controller disabled", now, cfg)
+			return st, append(effects, statusEffects(st, now)...)
+		}
+		return st, nil
+	}
+
+	if st.GoalID == "" {
+		return st, nil
+	}
+
+	switch ev.Type {
+	case EventProposalDecision:
+		return stepProposalDecision(st, ev, cfg, now)
+	case EventDispatch:
+		return stepDispatch(st, ev, cfg, now)
+	case EventTurnSettled:
+		return stepTurnSettled(st, ev, cfg, now)
+	case EventTurnRejected:
+		return stepTurnRejected(st, ev, cfg, now)
+	case EventBindWorker:
+		if ev.WorkerID != "" && st.BindingWorkerID != ev.WorkerID {
+			st.BindingWorkerID = ev.WorkerID
+			return st, statusEffects(st, now)
+		}
+		return st, nil
+	case EventEvalResult:
+		return stepEvalResult(st, ev, cfg, now)
+	case EventTimer:
+		return stepTimer(st, ev, cfg, now)
+	case EventPause:
+		if st.Status == StatusActive || st.Status == StatusPaused {
+			kind := ev.PauseKind
+			if kind == "" {
+				kind = PauseManual
+			}
+			reason := ev.Reason
+			if reason == "" {
+				reason = "manual"
+			}
+			st, effects = stepPause(st, kind, reason, now, cfg)
+			effects = append(effects, statusEffects(st, now)...)
+			return st, effects
+		}
+		return st, nil
+	case EventResume:
+		if st.Status != StatusPaused {
+			return st, nil
+		}
+		st.Epoch++
+		st.Status = StatusActive
+		st.Phase = PhaseEvaluating
+		st.PauseKind = ""
+		st.PauseReason = ""
+		st.ConsecutiveCheckErrors = 0
+		st.RetryCount = 0
+		st.RetryKind = ""
+		st.RetryAt = nil
+		st.QuotaResetAt = nil
+		st.QuotaWaits = 0
+		st.InsufficientStreak = 0
+		st.AwaitUserEval = false
+		st.ResumeOnNextUserMsg = false
+		st.EndedAt = nil
+		st.HandoffError = ""
+		effects = append(effects, Effect{Type: EffectCallEvaluator, Epoch: st.Epoch})
+		effects = append(effects, statusEffects(st, now)...)
+		return st, effects
+	case EventUserMessage:
+		if !ev.IsPlainUser {
+			return st, nil
+		}
+		if st.PendingHandoff != nil {
+			return st, nil
+		}
+		if st.Status == StatusPaused && st.PauseKind == PauseModelPause && st.ResumeOnNextUserMsg {
+			st.Epoch++
+			st.Status = StatusActive
+			st.Phase = PhaseIdleReady
+			st.PauseKind = ""
+			st.PauseReason = ""
+			st.ResumeOnNextUserMsg = false
+			st.AwaitUserEval = true
+			effects = append(effects, statusEffects(st, now)...)
+			return st, effects
+		}
+		if st.Status == StatusActive && st.Phase == PhaseIdleReady {
+			st.AwaitUserEval = true
+		}
+		return st, effects
+	case EventPolicyBlocked:
+		if st.Status == StatusActive {
+			st, effects = stepPause(st, PausePolicyBlocked, ev.Reason, now, cfg)
+			effects = append(effects, statusEffects(st, now)...)
+			return st, effects
+		}
+		return st, nil
+	case EventStartHandoff:
+		return stepStartHandoff(st, ev, cfg, now)
+	case EventHandoffPhase:
+		return stepHandoffPhase(st, ev, now)
+	case EventHandoffCommit:
+		if st.PendingHandoff == nil {
+			return st, nil
+		}
+		st.Plane = ev.ToPlane
+		if st.Plane == "" {
+			st.Plane = st.PendingHandoff.ToPlane
+		}
+		if ev.WorkerID != "" {
+			st.BindingWorkerID = ev.WorkerID
+		}
+		st.PendingHandoff.Phase = "migrated"
+		effects = append(effects, statusEffects(st, now)...)
+		return st, effects
+	case EventHandoffComplete:
+		hadBrief := st.PendingHandoff != nil
+		wasActive := st.Status == StatusActive
+		st.PendingHandoff = nil
+		if wasActive {
+			st.Phase = PhaseIdleReady
+			st.AwaitUserEval = true
+			if hadBrief && st.ActiveTurnKey == "" {
+				// Dispatch with handoff brief on next dispatch.
+				st.HandoffError = ""
+				st.LastReason = HandoffBrief(st)
+			}
+			effects = append(effects, Effect{Type: EffectDispatchNow, Epoch: st.Epoch})
+		}
+		effects = append(effects, statusEffects(st, now)...)
+		return st, effects
+	case EventHandoffRollback:
+		if st.PendingHandoff == nil {
+			return st, nil
+		}
+		plan := st.PendingHandoff
+		st.Epoch++
+		st.PendingHandoff = nil
+		st.Plane = plan.FromPlane
+		st.BindingWorkerID = plan.FromWorkerID
+		st.HandoffError = ev.Reason
+		if st.Status == StatusActive {
+			st.Phase = PhaseIdleReady
+			effects = append(effects, Effect{Type: EffectDispatchNow, Epoch: st.Epoch})
+		}
+		effects = append(effects, statusEffects(st, now)...)
+		return st, effects
+	case EventBackgroundCheck:
+		if st.Status != StatusActive {
+			return st, nil
+		}
+		if ev.BackgroundTasks > 0 {
+			st.Phase = PhaseBgDeferring
+			next := now.Add(time.Duration(cfg.BgCheckinMinutes) * time.Minute)
+			st.BgCheckInAt = &next
+			effects = append(effects, Effect{Type: EffectScheduleTimer, TimerKind: "bg_checkin", At: next, Epoch: st.Epoch})
+			return st, effects
+		}
+		st.Phase = PhaseEvaluating
+		st.BgCheckInAt = nil
+		effects = append(effects, Effect{Type: EffectCallEvaluator, Epoch: st.Epoch})
+		return st, effects
+	}
+
+	return st, effects
+}
+
+func stepSetGoal(st GoalState, ev Event, cfg Config, now time.Time, isTool bool) (GoalState, []Effect) {
+	// Idempotent set: same condition while active returns existing goal.
+	if !isTool && st.GoalID != "" && st.Status == StatusActive && st.Condition == ev.Condition {
+		return st, nil
+	}
+	var effects []Effect
+	if st.GoalID != "" && (st.Status == StatusActive || st.Status == StatusPaused) {
+		if st.ActiveTurnID != "" || st.ActiveTurnKey != "" {
+			effects = append(effects, Effect{Type: EffectCancelTurn, TurnID: st.ActiveTurnID, TurnKey: st.ActiveTurnKey, CancelReason: CancelReplace})
+		}
+	}
+	gid := ev.GoalID
+	if gid == "" {
+		gid = newGoalID()
+	}
+	nextEpoch := int64(1)
+	if st.GoalID != "" {
+		nextEpoch = st.Epoch + 1
+	}
+	plane := st.Plane
+	if ev.ToPlane != "" && ev.ToPlane != PlaneAuto {
+		plane = ev.ToPlane
+	}
+	st = GoalState{
+		GoalID:      gid,
+		SessionID:   st.SessionID,
+		Plane:       plane,
+		Condition:   ev.Condition,
+		Status:      StatusActive,
+		Phase:       PhaseIdleReady,
+		Epoch:       nextEpoch,
+		TurnsWorked: 0,
+		SetTurnID:   ev.TurnID,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+		SliceBudget: ev.SliceBudget,
+		TotalBudget: ev.TotalBudget,
+	}
+	if st.Plane == "" {
+		st.Plane = PlaneRC
+	}
+	effects = append(effects, Effect{Type: EffectCancelTimer})
+	effects = append(effects, statusEffects(st, now)...)
+	// T5 dispatch is scheduled asynchronously so the actor can Inspect first.
+	effects = append(effects, Effect{Type: EffectDispatchNow, Epoch: st.Epoch})
+	return st, effects
+}
+
+func stepSetGoalTool(st GoalState, ev Event, cfg Config, now time.Time) (GoalState, []Effect) {
+	if cfg.ModelProposedGoals == "disabled" {
+		return st, nil
+	}
+	ask := ev.AskUser || cfg.ModelProposedGoals == "alwaysAsk"
+	if ask {
+		prop := &GoalProposal{
+			ProposalID: "prop_" + strings.TrimPrefix(newGoalID(), "g_"),
+			Condition:  ev.Condition,
+			AskUser:    true,
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(10 * time.Minute),
+		}
+		st.PendingProposal = prop
+		effects := []Effect{
+			{Type: EffectScheduleTimer, TimerKind: "proposal", At: prop.ExpiresAt, Epoch: st.Epoch},
+			{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)},
+		}
+		return st, effects
+	}
+	if ev.GoalID == "" {
+		ev.GoalID = newGoalID()
+	}
+	st, effects := stepSetGoal(st, ev, cfg, now, true)
+	st.SetTurnID = ev.TurnID
+	st.PendingProposal = nil
+	return st, effects
+}
+
+func stepProposalDecision(st GoalState, ev Event, cfg Config, now time.Time) (GoalState, []Effect) {
+	prop := st.PendingProposal
+	if prop == nil {
+		return st, nil
+	}
+	expired := now.After(prop.ExpiresAt)
+	if ev.Decision == "expire" || (expired && ev.Decision != "approve") {
+		st.PendingProposal = nil
+		return st, []Effect{{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)}}
+	}
+	if ev.Decision != "approve" {
+		st.PendingProposal = nil
+		return st, []Effect{{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)}}
+	}
+	cond := prop.Condition
+	st.PendingProposal = nil
+	newSt, effects := stepSetGoal(st, Event{
+		Type: EventSetGoal, Now: now, Condition: cond,
+		GoalID: ev.GoalID, SliceBudget: ev.SliceBudget, TotalBudget: ev.TotalBudget,
+	}, cfg, now, false)
+	effects = append(effects, Effect{Type: EffectNotice, Notice: "Goal set: " + cond})
+	return newSt, effects
+}
+
+func stepDispatch(st GoalState, ev Event, cfg Config, now time.Time) (GoalState, []Effect) {
+	if st.Status != StatusActive || st.Phase != PhaseIdleReady || st.PendingHandoff != nil {
+		return st, nil
+	}
+	if exceeded, reason := TotalBudgetExceeded(st, now); exceeded {
+		n, effects := stepPause(st, PauseBudgetExhausted, reason, now, cfg)
+		return n, append(effects, statusEffects(n, now)...)
+	}
+	st.Seq++
+	key := TurnKeyFor(st.GoalID, st.Seq, st.Epoch)
+	st.Phase = PhaseTurnRunning
+	st.ActiveTurnKey = key
+	st.TurnStartedAt = &now
+	st.AwaitUserEval = false
+	content := nextTurnContent(st, cfg)
+	return st, []Effect{{
+		Type:    EffectSubmitTurn,
+		TurnKey: key,
+		Seq:     st.Seq,
+		Epoch:   st.Epoch,
+		Content: content,
+	}}
+}
+
+func nextTurnContent(st GoalState, cfg Config) string {
+	if st.Seq <= 1 && st.TurnsWorked == 0 && st.LastReason == "" && st.PendingHandoff == nil {
+		return ActivationMessage(st.Condition)
+	}
+	if strings.HasPrefix(st.LastReason, "Goal handoff brief") {
+		return st.LastReason + "\n\n" + ContinuationMessage(st.Condition, "", st.LastFailing, st.LastParts, false)
+	}
+	return ContinuationMessage(st.Condition, st.LastReason, st.LastFailing, st.LastParts, st.NoProgressStreak >= cfg.NoProgressWarn)
+}
+
+func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalState, []Effect) {
+	var effects []Effect
+	// Non-goal (user/interactive) turn settled: wake evaluation/scheduling.
+	isGoalTurn := ev.TurnKey != "" && ev.TurnKey == st.ActiveTurnKey
+	if !isGoalTurn {
+		if ev.TurnKey == "" && st.Status == StatusActive {
+			if st.AwaitUserEval || st.Phase == PhaseIdleReady {
+				st.AwaitUserEval = false
+				st.Phase = PhaseEvaluating
+				effects = append(effects, Effect{Type: EffectCallEvaluator, Epoch: st.Epoch})
+				return st, effects
+			}
+		}
+		return st, nil
+	}
+	if ev.Epoch != 0 && ev.Epoch != st.Epoch {
+		return st, nil
+	}
+	seq := ev.Seq
+	if seq == 0 {
+		seq = st.Seq
+	}
+	if seq <= st.LastCompletedSeq && st.LastCompletedSeq > 0 {
+		return st, nil // high-water dedupe
+	}
+	st.LastCompletedSeq = seq
+	st.ActiveTurnKey = ""
+	st.ActiveTurnID = ""
+	st.TurnStartedAt = nil
+	st.ActiveTurnKey = ""
+
+	// Handoff drain: freeze goal evaluation; once the in-flight turn settles
+	// (or was cancelled as handoff_cancel) advance straight to migration.
+	if st.PendingHandoff != nil {
+		if ev.Outcome == OutcomeCompleted && ev.ModelCalls > 0 {
+			st.TurnsWorked++
+		}
+		st.TotalTokensUsed += uint64(maxInt64(ev.Tokens, 0))
+		st.Phase = PhaseIdleReady
+		st.PendingHandoff.Phase = "migrating"
+		effects = append(effects, Effect{Type: EffectCancelTimer})
+		effects = append(effects, Effect{Type: EffectHandoffMigrate, ToPlane: st.PendingHandoff.ToPlane, Epoch: st.Epoch})
+		effects = append(effects, Effect{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)})
+		return st, effects
+	}
+
+	switch ev.Outcome {
+	case OutcomeCompleted, OutcomeBudgetExhausted:
+		if ev.ModelCalls > 0 {
+			st.TurnsWorked++
+			st.RetryCount = 0
+			st.RetryKind = ""
+		}
+		st.TotalTokensUsed += uint64(maxInt64(ev.Tokens, 0))
+		if ev.BackgroundTasks > 0 {
+			st.Phase = PhaseBgDeferring
+			next := now.Add(time.Duration(cfg.BgCheckinMinutes) * time.Minute)
+			st.BgCheckInAt = &next
+			effects = append(effects, Effect{Type: EffectScheduleTimer, TimerKind: "bg_checkin", At: next, Epoch: st.Epoch})
+			effects = append(effects, Effect{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)})
+			return st, effects
+		}
+		st.Phase = PhaseEvaluating
+		effects = append(effects, Effect{Type: EffectCallEvaluator, Epoch: st.Epoch})
+		return st, effects
+	case OutcomeUserAbort:
+		st.Phase = PhaseIdleReady
+		n, pe := stepPause(st, PauseUserAbort, "user aborted the goal turn", now, cfg)
+		if cfg.ResumeOnUserMsgAfterAbort {
+			n.ResumeOnNextUserMsg = true
+		}
+		return n, append(pe, statusEffects(n, now)...)
+	case OutcomeGoalCancel, OutcomeHandoffCancel:
+		// Cancellation initiated by the controller/handoff: state already
+		// transitioned or handoff coordinator owns the transition.
+		return st, nil
+	case OutcomeError, OutcomeAdmissionFailed:
+		st.TotalTokensUsed += uint64(maxInt64(ev.Tokens, 0))
+		return handleTurnFailure(st, ev.Failure, cfg, now)
+	}
+	return st, effects
+}
+
+func handleTurnFailure(st GoalState, f *UpstreamFailure, cfg Config, now time.Time) (GoalState, []Effect) {
+	if f == nil {
+		f = &UpstreamFailure{Kind: FailureUnknown, IsTransient: false}
+	}
+	if kind, fatal := f.FatalPauseKind(); fatal && cfg.KeepOnFatalError {
+		n, pe := stepPause(st, kind, f.Message, now, cfg)
+		return n, append(pe, statusEffects(n, now)...)
+	}
+	if f.Kind == FailureUsageLimit {
+		if deadline, ok := QuotaResetDeadline(f.ResetAt, now); ok {
+			st.Phase = PhaseQuotaWaiting
+			st.QuotaResetAt = &deadline
+			st.QuotaWaits++
+			if st.QuotaWaits > 2 {
+				n, pe := stepPause(st, PauseTurnError, "repeated quota waits without progress", now, cfg)
+				return n, append(pe, statusEffects(n, now)...)
+			}
+			effects := []Effect{
+				{Type: EffectScheduleTimer, TimerKind: "quota", At: deadline, Epoch: st.Epoch},
+				{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)},
+			}
+			return st, effects
+		}
+		n, pe := stepPause(st, PauseTurnError, f.Message, now, cfg)
+		return n, append(pe, statusEffects(n, now)...)
+	}
+	if f.IsTransient && st.RetryCount < 3 {
+		st.RetryCount++
+		st.RetryKind = "turn"
+		at := RetryBackoff(st.RetryCount, f.RetryAfterSec, now)
+		st.RetryAt = &at
+		st.Phase = PhaseRetryBackoff
+		return st, []Effect{
+			{Type: EffectScheduleTimer, TimerKind: "retry", At: at, Epoch: st.Epoch},
+			{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)},
+		}
+	}
+	n, pe := stepPause(st, PauseTurnError, f.Message, now, cfg)
+	return n, append(pe, statusEffects(n, now)...)
+}
+
+func stepEvalResult(st GoalState, ev Event, cfg Config, now time.Time) (GoalState, []Effect) {
+	if st.Status != StatusActive || st.PendingHandoff != nil {
+		return st, nil
+	}
+	if ev.Epoch != 0 && ev.Epoch != st.Epoch {
+		return st, nil
+	}
+	if st.Phase != PhaseEvaluating && !(st.Phase == PhaseRetryBackoff && st.RetryKind == "eval") {
+		return st, nil
+	}
+	var effects []Effect
+
+	if ev.TimedOut {
+		n, pe := stepPause(st, PauseGoalCheckTimeout, "goal check timed out", now, cfg)
+		return n, append(pe, statusEffects(n, now)...)
+	}
+	if ev.EvalErr != "" || ev.Verdict == nil {
+		st.ConsecutiveCheckErrors++
+		if st.ConsecutiveCheckErrors >= cfg.EvalMaxCheckErrors {
+			n, pe := stepPause(st, PauseGoalCheckError, firstNonEmpty(ev.EvalErr, "goal check failed repeatedly"), now, cfg)
+			return n, append(pe, statusEffects(n, now)...)
+		}
+		st.RetryKind = "eval"
+		at := now.Add(EvalRetryDelay(st.ConsecutiveCheckErrors))
+		st.RetryAt = &at
+		st.Phase = PhaseRetryBackoff
+		return st, []Effect{
+			{Type: EffectScheduleTimer, TimerKind: "retry", At: at, Epoch: st.Epoch},
+			{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)},
+		}
+	}
+
+	v := ev.Verdict
+	prevReason := st.LastReason
+	prevHash := st.LastProgressHash
+	st.ConsecutiveCheckErrors = 0
+	st.RetryKind = ""
+	st.RetryAt = nil
+	st.LastReason = v.Reason
+	st.LastFailing = v.Failing
+	parts := make([]PartVerdict, 0, len(v.Parts))
+	for _, p := range v.Parts {
+		parts = append(parts, PartVerdict{Part: p.Part, Evidence: p.Evidence, Met: p.Met})
+	}
+	st.LastParts = parts
+	st.AwaitUserEval = false
+
+	if v.OkValue() {
+		st.Status = StatusMet
+		st.Phase = ""
+		st.EndedAt = &now
+		st.LastUnfinished = v.Unfinished
+		st.PendingHandoff = nil
+		st.ResumeOnNextUserMsg = false
+		effects = append(effects, Effect{Type: EffectCancelTimer})
+		effects = append(effects, statusEffects(st, now)...)
+		return st, effects
+	}
+	if v.Impossible {
+		st.Status = StatusFailed
+		st.Phase = ""
+		st.EndedAt = &now
+		st.PendingHandoff = nil
+		effects = append(effects, Effect{Type: EffectCancelTimer})
+		effects = append(effects, statusEffects(st, now)...)
+		return st, effects
+	}
+
+	// ok == false, keep working.
+	if IsInsufficientReason(v.Reason) {
+		st.InsufficientStreak++
+		if cfg.InsufficientLimit > 0 && st.InsufficientStreak >= cfg.InsufficientLimit {
+			n, pe := stepPause(st, PauseInsufficientEvidence, "连续 3 次证据不足，建议把条件改为可命令验证的形式或补充验证环境", now, cfg)
+			return n, append(pe, statusEffects(n, now)...)
+		}
+	} else {
+		st.InsufficientStreak = 0
+	}
+
+	// No-progress detection (fingerprint + reason similarity).
+	hash := ProgressHash(v)
+	if prevHash != "" && hash == prevHash {
+		st.NoProgressStreak++
+	} else if prevReason != "" && JaccardSimilarity(prevReason, v.Reason) >= 0.9 {
+		st.NoProgressStreak++
+	} else {
+		st.NoProgressStreak = 0
+	}
+	st.LastProgressHash = hash
+	if cfg.StrictCap8 && st.NoProgressStreak >= 8 {
+		n, pe := stepPause(st, PauseGoalCheckCapped, "strict cap: blocked 8 times without progress", now, cfg)
+		return n, append(pe, statusEffects(n, now)...)
+	}
+	if st.NoProgressStreak >= cfg.NoProgressPause {
+		n, pe := stepPause(st, PauseGoalCheckCapped, "no substantial progress across repeated checks", now, cfg)
+		return n, append(pe, statusEffects(n, now)...)
+	}
+
+	if exceeded, reason := TotalBudgetExceeded(st, now); exceeded {
+		n, pe := stepPause(st, PauseBudgetExhausted, reason, now, cfg)
+		return n, append(pe, statusEffects(n, now)...)
+	}
+
+	st.Phase = PhaseIdleReady
+	effects = append(effects, Effect{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)})
+	effects = append(effects, Effect{Type: EffectDispatchNow, Epoch: st.Epoch})
+	return st, effects
+}
+
+func stepTimer(st GoalState, ev Event, cfg Config, now time.Time) (GoalState, []Effect) {
+	if ev.Epoch != 0 && ev.Epoch != st.Epoch && ev.TimerKind != "proposal" {
+		return st, nil
+	}
+	var effects []Effect
+	switch ev.TimerKind {
+	case "proposal":
+		if st.PendingProposal != nil && !now.Before(st.PendingProposal.ExpiresAt) {
+			st.PendingProposal = nil
+			effects = append(effects, Effect{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)})
+		}
+		return st, effects
+	case "eval_now":
+		if st.Status == StatusActive && st.PendingHandoff == nil {
+			st.Phase = PhaseEvaluating
+			effects = append(effects, Effect{Type: EffectCallEvaluator, Epoch: st.Epoch})
+		}
+		return st, effects
+	case "retry":
+		if st.Status != StatusActive {
+			return st, nil
+		}
+		if st.Phase == PhaseRetryBackoff && st.RetryKind == "eval" {
+			st.RetryAt = nil
+			st.Phase = PhaseEvaluating
+			effects = append(effects, Effect{Type: EffectCallEvaluator, Epoch: st.Epoch})
+			return st, effects
+		}
+		if st.Phase == PhaseRetryBackoff && st.RetryKind == "turn" {
+			st.RetryAt = nil
+			st.Phase = PhaseIdleReady
+			effects = append(effects, Effect{Type: EffectDispatchNow, Epoch: st.Epoch})
+			return st, effects
+		}
+		return st, nil
+	case "quota":
+		if st.Status == StatusActive && st.Phase == PhaseQuotaWaiting {
+			st.QuotaResetAt = nil
+			st.Phase = PhaseIdleReady
+			effects = append(effects, Effect{Type: EffectDispatchNow, Epoch: st.Epoch})
+		}
+		return st, effects
+	case "bg_checkin":
+		if st.Status == StatusActive && st.Phase == PhaseBgDeferring {
+			if ev.BackgroundTasks > 0 {
+				st.BgIdleChecks++
+				if st.BgIdleChecks >= 3 {
+					n, pe := stepPause(st, PauseGoalCheckCapped, "background tasks still running after check-ins", now, cfg)
+					return n, append(pe, statusEffects(n, now)...)
+				}
+				next := now.Add(time.Duration(cfg.BgCheckinMinutes) * time.Minute)
+				st.BgCheckInAt = &next
+				effects = append(effects, Effect{Type: EffectScheduleTimer, TimerKind: "bg_checkin", At: next, Epoch: st.Epoch})
+				return st, effects
+			}
+			st.BgIdleChecks = 0
+			st.BgCheckInAt = nil
+			st.Phase = PhaseEvaluating
+			effects = append(effects, Effect{Type: EffectCallEvaluator, Epoch: st.Epoch})
+		}
+		return st, effects
+	case "dispatch":
+		if st.Status == StatusActive && st.Phase == PhaseIdleReady {
+			effects = append(effects, Effect{Type: EffectDispatchNow, Epoch: st.Epoch})
+		}
+		return st, effects
+	case "handoff_timeout":
+		if st.PendingHandoff != nil && st.PendingHandoff.Phase == "draining" && st.Status == StatusActive && st.Phase == PhaseTurnRunning && st.ActiveTurnKey != "" {
+			st.PendingHandoff.Phase = "canceling"
+			cancelAt := now.Add(5 * time.Second)
+			st.PendingHandoff.DeadlineAt = cancelAt
+			effects = append(effects, Effect{Type: EffectCancelTurn, TurnID: st.ActiveTurnID, TurnKey: st.ActiveTurnKey, CancelReason: CancelHandoff})
+			effects = append(effects, Effect{Type: EffectScheduleTimer, TimerKind: "handoff_cancel_timeout", At: cancelAt, Epoch: st.Epoch})
+			effects = append(effects, Effect{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)})
+		}
+		return st, effects
+	case "handoff_cancel_timeout":
+		if st.PendingHandoff != nil && st.PendingHandoff.Phase == "canceling" && st.ActiveTurnKey != "" {
+			plan := st.PendingHandoff
+			st.Epoch++
+			st.PendingHandoff = nil
+			st.Plane = plan.FromPlane
+			st.BindingWorkerID = plan.FromWorkerID
+			st.HandoffError = "handoff cancelled: old plane turn did not stop in time"
+			return st, []Effect{
+				{Type: EffectCancelTimer},
+				{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)},
+			}
+		}
+		return st, effects
+	}
+	return st, nil
+}
+
+func stepPause(st GoalState, kind PauseKind, reason string, now time.Time, cfg Config) (GoalState, []Effect) {
+	var effects []Effect
+	// T26: model_pause does not interrupt the in-flight turn; it just stops
+	// advancing once that turn ends (no CancelTurn effect).
+	if !(kind == PauseModelPause && st.Phase == PhaseTurnRunning && st.ActiveTurnKey != "") && (st.ActiveTurnID != "" || st.ActiveTurnKey != "") && st.Phase == PhaseTurnRunning {
+		cr := CancelManualPause
+		switch kind {
+		case PauseUserAbort:
+			cr = CancelUserAbort
+		case PauseGoalCheckTimeout, PauseGoalCheckError, PausePolicyBlocked:
+			cr = CancelManualPause
+		}
+		effects = append(effects, Effect{Type: EffectCancelTurn, TurnID: st.ActiveTurnID, TurnKey: st.ActiveTurnKey, CancelReason: cr})
+	}
+	effects = append(effects, Effect{Type: EffectCancelTimer})
+	st.Epoch++
+	st.Status = StatusPaused
+	st.Phase = ""
+	st.PauseKind = kind
+	st.PauseReason = reason
+	st.ActiveTurnKey = ""
+	st.ActiveTurnID = ""
+	st.TurnStartedAt = nil
+	st.ResumeOnNextUserMsg = kind == PauseModelPause
+	st.AwaitUserEval = false
+	st.UpdatedAt = now
+	return st, effects
+}
+
+func stepClear(st GoalState, now time.Time) (GoalState, []Effect) {
+	if st.GoalID == "" {
+		return st, nil
+	}
+	var effects []Effect
+	if st.ActiveTurnID != "" || st.ActiveTurnKey != "" {
+		effects = append(effects, Effect{Type: EffectCancelTurn, TurnID: st.ActiveTurnID, TurnKey: st.ActiveTurnKey, CancelReason: CancelClear})
+	}
+	effects = append(effects, Effect{Type: EffectCancelTimer})
+	st.Epoch++
+	st.Status = StatusCleared
+	st.Phase = ""
+	st.PauseKind = ""
+	st.PauseReason = ""
+	st.ActiveTurnKey = ""
+	st.ActiveTurnID = ""
+	st.TurnStartedAt = nil
+	st.PendingProposal = nil
+	st.PendingHandoff = nil
+	st.ResumeOnNextUserMsg = false
+	st.AwaitUserEval = false
+	st.LastUnfinished = false
+	st.EndedAt = &now
+	effects = append(effects, statusEffects(st, now)...)
+	return st, effects
+}
+
+func statusPtr(st GoalState, now time.Time) *StatusRecord {
+	rec := StatusFromState(st, now)
+	return &rec
+}
+
+func statusEffects(st GoalState, now time.Time) []Effect {
+	rec := StatusFromState(st, now)
+	return []Effect{
+		{Type: EffectEmitStatus, StatusRecord: &rec},
+		{Type: EffectWriteTranscript, StatusRecord: &rec},
+	}
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// stepStartHandoff implements P0: freeze new dispatches behind PendingHandoff,
+// bump Epoch to fence late callbacks and keep the goal identity unchanged.
+func stepStartHandoff(st GoalState, ev Event, cfg Config, now time.Time) (GoalState, []Effect) {
+	if st.GoalID == "" || st.Status.Terminal() {
+		return st, nil
+	}
+	if st.PendingHandoff != nil {
+		return st, nil
+	}
+	to := ev.ToPlane
+	if to == "" {
+		to = PlaneBunny
+		if st.Plane == PlaneBunny {
+			to = PlaneRC
+		}
+	}
+	if to == st.Plane {
+		return st, nil
+	}
+	drain := ev.DrainTimeout
+	if drain <= 0 {
+		drain = 90 * time.Second
+	}
+	st.Epoch++
+	handoffID := ev.HandoffPhase
+	if handoffID == "" || strings.HasPrefix(handoffID, "handoff:") {
+		handoffID = "ho_" + strings.TrimPrefix(newGoalID(), "g_")
+	}
+	plan := &HandoffPlan{
+		HandoffID:      handoffID,
+		FromPlane:      st.Plane,
+		ToPlane:        to,
+		FromWorkerID:   st.BindingWorkerID,
+		TargetWorkerID: ev.WorkerID,
+		Phase:          "draining",
+		StartedAt:      now,
+		DeadlineAt:     now.Add(drain),
+		DrainTimeoutMs: int(drain.Milliseconds()),
+	}
+	st.PendingHandoff = plan
+	st.HandoffError = ""
+	effects := []Effect{
+		{Type: EffectCancelTimer},
+		{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)},
+	}
+	// If nothing is running, immediately proceed to migration; otherwise arm
+	// the drain deadline timer.
+	if !(st.Status == StatusActive && st.Phase == PhaseTurnRunning && st.ActiveTurnKey != "") {
+		plan.Phase = "migrating"
+		effects = append(effects, Effect{Type: EffectHandoffMigrate, ToPlane: to, Epoch: st.Epoch})
+	} else {
+		effects = append(effects, Effect{Type: EffectScheduleTimer, TimerKind: "handoff_timeout", At: plan.DeadlineAt, Epoch: st.Epoch})
+	}
+	return st, effects
+}
+
+// stepHandoffPhase advances the pending handoff phase (draining/canceling/migrating).
+func stepHandoffPhase(st GoalState, ev Event, now time.Time) (GoalState, []Effect) {
+	if st.PendingHandoff == nil {
+		return st, nil
+	}
+	switch ev.HandoffPhase {
+	case "draining":
+		st.PendingHandoff.Phase = "draining"
+	case "canceling":
+		st.PendingHandoff.Phase = "canceling"
+		st.PendingHandoff.DeadlineAt = now.Add(5 * time.Second)
+	case "migrating":
+		st.PendingHandoff.Phase = "migrating"
+		return st, []Effect{{Type: EffectHandoffMigrate, ToPlane: st.PendingHandoff.ToPlane, Epoch: st.Epoch}}
+	}
+	return st, []Effect{{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)}}
+}
+
+// stepTurnRejected handles a synchronous SubmitGoalTurn failure.
+func stepTurnRejected(st GoalState, ev Event, cfg Config, now time.Time) (GoalState, []Effect) {
+	if st.Status != StatusActive || st.PendingHandoff != nil {
+		return st, nil
+	}
+	// Only the active goal turn may be rejected.
+	if ev.TurnKey != "" && ev.TurnKey != st.ActiveTurnKey {
+		return st, nil
+	}
+	st.ActiveTurnKey = ""
+	st.ActiveTurnID = ""
+	st.TurnStartedAt = nil
+	if ev.Failure != nil && ev.Failure.Kind == FailureKind("workers_active") {
+		st.ConflictAttempts++
+		if st.ConflictAttempts >= 4 {
+			n, pe := stepPause(st, PausePlaneConflict, "session execution plane conflict (workers active)", now, cfg)
+			return n, append(pe, statusEffects(n, now)...)
+		}
+		st.Phase = PhaseIdleReady
+		at := now.Add(30 * time.Second)
+		return st, []Effect{{Type: EffectScheduleTimer, TimerKind: "dispatch", At: at, Epoch: st.Epoch}}
+	}
+	if strings.Contains(ev.Reason, "user_interrupt") {
+		st.Phase = PhaseIdleReady
+		at := now.Add(15 * time.Second)
+		return st, []Effect{{Type: EffectScheduleTimer, TimerKind: "dispatch", At: at, Epoch: st.Epoch}}
+	}
+	st.Phase = PhaseIdleReady
+	st.ConflictAttempts = 0
+	if ev.Failure != nil {
+		return handleTurnFailure(st, ev.Failure, cfg, now)
+	}
+	n, pe := stepPause(st, PauseTurnError, firstNonEmpty(ev.Reason, "goal turn rejected"), now, cfg)
+	return n, append(pe, statusEffects(n, now)...)
+}

@@ -1623,6 +1623,9 @@ func (b *Bot) TeamManager() *agent.ProductionTeamManager { return b.teamMgr }
 // 同一模式: 只读暴露, 不转移所有权。
 func (b *Bot) Sessions() *SessionManager { return b.sessions }
 
+// APIClient exposes the process-level model client (goal evaluator uses it).
+func (b *Bot) APIClient() *api.Client { return b.apiClient }
+
 // LLMGateway 返回 bot 的 L1 网关 (design/02 §3.1)。
 // 供需要 LLM 但不需要 api.Client 具体能力的子系统注入, 只读暴露不转移所有权
 // (与 TeamManager/CronScheduler 同一模式)。

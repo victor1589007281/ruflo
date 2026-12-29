@@ -127,6 +127,23 @@ func NewManager(deps ManagerDeps) (*Manager, error) {
 	return m, nil
 }
 
+// SetTurnHooks attaches goal turn hooks to the manager and all live controllers.
+func (m *Manager) SetTurnHooks(onSettled func(TurnSettledSummary), onUser func(string)) {
+	m.mu.Lock()
+	m.deps.OnTurnSettled = onSettled
+	m.deps.OnUserMessage = onUser
+	entries := make([]*registryEntry, 0, len(m.sessions))
+	for _, e := range m.sessions {
+		entries = append(entries, e)
+	}
+	m.mu.Unlock()
+	for _, e := range entries {
+		if tc, ok := e.te.(*TurnController); ok {
+			tc.SetTurnHooks(onSettled, onUser)
+		}
+	}
+}
+
 func (m *Manager) BridgeURL() string {
 	if m == nil {
 		return ""

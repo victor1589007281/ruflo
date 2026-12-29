@@ -532,6 +532,28 @@ func effectiveRef(ctx context.Context, bodyRef string) string {
 	return bodyRef
 }
 
+var (
+	goalRouterMu sync.RWMutex
+	goalRouterFn func(w http.ResponseWriter, r *http.Request, sessionID string, sub []string)
+)
+
+// SetGoalRouter 注册 /api/sessions/{id}/goal* 的处理器（由 pkg/goal 装配）。
+// 传 nil 清除；未注册时该子路径返回 404。
+func SetGoalRouter(fn func(w http.ResponseWriter, r *http.Request, sessionID string, sub []string)) {
+	goalRouterMu.Lock()
+	goalRouterFn = fn
+	goalRouterMu.Unlock()
+}
+
+func getGoalRouter() func(http.ResponseWriter, *http.Request, string, []string) {
+	goalRouterMu.RLock()
+	defer goalRouterMu.RUnlock()
+	return goalRouterFn
+}
+
+// GoalV1Enabled 报告是否已挂载 goal_v1 控制面。
+func GoalV1Enabled() bool { return getGoalRouter() != nil }
+
 // Server 会话 HTTP 面的处理器。
 type Server struct {
 	host func() Host
@@ -724,11 +746,12 @@ func (s *Server) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
-				"spec":        sp,
-				"busy":        h.Busy(id),
-				"lastRun":     s.lastRun(id),
-				"recentRuns":  s.recentRunIDs(id, 10),
-				"runningRuns": s.runningRunIDs(id),
+				"spec":         sp,
+				"busy":         h.Busy(id),
+				"lastRun":      s.lastRun(id),
+				"recentRuns":   s.recentRunIDs(id, 10),
+				"runningRuns":  s.runningRunIDs(id),
+				"capabilities": map[string]any{"goal_v1": GoalV1Enabled()},
 			})
 		case http.MethodDelete:
 			if err := h.Delete(id); err != nil {
@@ -862,6 +885,14 @@ func (s *Server) handleSessionItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, s.runView(h, run))
+
+	case "goal":
+		if router := getGoalRouter(); router != nil {
+			router(w, r, id, sub[1:])
+			return
+		}
+		writeErr(w, http.StatusNotFound, "goal 控制面未启用")
+		return
 
 	case "rc":
 		// Remote Control 会话级控制面（可选 Host 能力，见 rc_host.go）。

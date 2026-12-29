@@ -275,6 +275,15 @@ func (t *TurnController) Ensure(ctx context.Context, cfg SessionConfig) error {
 	return nil
 }
 
+// SetTurnHooks updates the typed turn hooks (used when goal manager attaches
+// after the controller was constructed).
+func (t *TurnController) SetTurnHooks(onSettled func(TurnSettledSummary), onUser func(string)) {
+	t.mu.Lock()
+	t.deps.OnTurnSettled = onSettled
+	t.deps.OnUserMessage = onUser
+	t.mu.Unlock()
+}
+
 func (t *TurnController) Snapshot() *PersistedState {
 	st, err := t.deps.Store.Load()
 	t.mu.Lock()
@@ -403,15 +412,20 @@ func (t *TurnController) PostMessageWithOptions(ctx context.Context, text string
 	now := t.nowFn()
 
 	var (
-		res              PostMessageResult
-		idempotent       bool
-		clearedTurnID    string
-		clearedInterrupt bool
+		res                  PostMessageResult
+		idempotent           bool
+		clearedTurnID        string
+		clearedInterrupt     bool
+		blockedUserInterrupt bool
 	)
 
 	_, err := t.deps.Store.Update(func(s *PersistedState) {
 		if s.OwnerTrack != "" && s.OwnerTrack != TrackClaudeGo {
 			res = PostMessageResult{}
+			return
+		}
+		if opts.PreserveUserInterrupt && s.Interrupted != nil && s.Interrupted.Reason == "user_interrupt" {
+			blockedUserInterrupt = true
 			return
 		}
 		if s.TurnKeys == nil {
@@ -506,11 +520,17 @@ func (t *TurnController) PostMessageWithOptions(ctx context.Context, text string
 	if err != nil {
 		return nil, err
 	}
+	if blockedUserInterrupt {
+		return nil, ErrUserInterrupted
+	}
 	if res.ItemID == "" && !idempotent {
 		return nil, ErrHandoffInProgress
 	}
 
 	t.syncAllowRules()
+	if !idempotent && itemSource == "interactive" && t.deps.OnUserMessage != nil {
+		go t.deps.OnUserMessage(t.sessionID)
+	}
 	if !idempotent {
 		t.mu.Lock()
 		t.pumpReady = true
@@ -990,18 +1010,30 @@ func (t *TurnController) pumpOnce(pumpCtx context.Context) bool {
 // nextQueuedOutboxIndex 在 queued 项中选择下一条执行者：交互/goal 等非 schedule 类优先于 schedule 类（同类内保持 FIFO）。
 // 只影响「哪一条先跑」，不改变单串行泵「同一时刻最多一个回合在跑」的不变量。
 func nextQueuedOutboxIndex(outbox []OutboxItem) int {
+	firstGoal := -1
 	firstSchedule := -1
 	for i, it := range outbox {
 		if it.Status != "queued" {
 			continue
 		}
-		if isScheduleSource(effectiveItemSource(it)) {
+		src := effectiveItemSource(it)
+		if isScheduleSource(src) {
 			if firstSchedule < 0 {
 				firstSchedule = i
 			}
 			continue
 		}
+		if normalizeItemSource(src) == "goal" {
+			if firstGoal < 0 {
+				firstGoal = i
+			}
+			continue
+		}
+		// interactive priority
 		return i
+	}
+	if firstGoal >= 0 {
+		return firstGoal
 	}
 	return firstSchedule
 }
@@ -1567,7 +1599,61 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 		doneFields["inputTokens"] = res.InputTokens
 		doneFields["outputTokens"] = res.OutputTokens
 	}
+	// Goal v1 §5.6 turn_done additive fields (omitempty semantics via conditionals).
+	source := effectiveItemSource(item)
+	if source != "" && source != "interactive" {
+		doneFields["source"] = source
+	}
+	if item.TurnKey != "" {
+		doneFields["turn_key"] = item.TurnKey
+	}
+	if status == "completed" {
+		doneFields["terminal_reason"] = "completed"
+	} else if status == "cancelled" {
+		doneFields["terminal_reason"] = firstNonEmptyStr(cancelReasonStr, "cancelled")
+	} else if status == "failed" {
+		doneFields["terminal_reason"] = "api_error"
+	}
+	if status == "failed" {
+		doneFields["upstream_failure"] = buildUpstreamFailureField(errText)
+	}
 	t.publish(MsgTurnDone, doneFields)
+
+	if t.deps.OnTurnSettled != nil {
+		outcome := "completed"
+		switch status {
+		case "cancelled":
+			if termSrc == "handoff" || cancelReasonStr == "handoff" || cancelReasonStr == string(termreason.ParentCancel) {
+				outcome = "handoff_cancel"
+			} else if termCode == termreason.UserCancel || interruptReq {
+				outcome = "user_abort"
+			} else {
+				outcome = "goal_cancel"
+			}
+		case "failed":
+			outcome = "error"
+		}
+		modelCalls := numTurns
+		if modelCalls <= 0 && (res.InputTokens > 0 || res.OutputTokens > 0) {
+			modelCalls = 1
+		}
+		summary := TurnSettledSummary{
+			SessionID:      t.sessionID,
+			TurnID:         item.TurnID,
+			TurnKey:        item.TurnKey,
+			Source:         source,
+			Status:         status,
+			Outcome:        outcome,
+			TerminalReason: firstNonEmptyStr(cancelReasonStr, status),
+			Error:          errText,
+			CancelReason:   cancelReasonStr,
+			CancelSource:   termSrc,
+			ModelCalls:     modelCalls,
+			InputTokens:    int64(res.InputTokens),
+			OutputTokens:   int64(res.OutputTokens),
+		}
+		t.deps.OnTurnSettled(summary)
+	}
 
 	if needInterrupted {
 		infFields := map[string]any{
@@ -2019,4 +2105,42 @@ func turnIDOr(a, b string) string {
 		return a
 	}
 	return b
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// buildUpstreamFailureField renders a lightweight upstream_failure object for
+// the turn_done event (full classification happens in pkg/goal).
+func buildUpstreamFailureField(errText string) map[string]any {
+	lower := strings.ToLower(errText)
+	kind := "unknown"
+	status := 0
+	switch {
+	case strings.Contains(lower, "429") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many requests"):
+		kind, status = "rate_limited", 429
+	case strings.Contains(lower, "usage limit") || strings.Contains(lower, "quota"):
+		kind = "usage_limit"
+	case strings.Contains(lower, "billing") || strings.Contains(lower, "balance") || strings.Contains(lower, "402"):
+		kind, status = "billing", 402
+	case strings.Contains(lower, "401") || strings.Contains(lower, "unauthorized") || strings.Contains(lower, "auth"):
+		kind, status = "auth", 401
+	case strings.Contains(lower, "context") || strings.Contains(lower, "too long") || strings.Contains(lower, "413"):
+		kind = "context_limit"
+	case strings.Contains(lower, "529") || strings.Contains(lower, "overloaded"):
+		kind, status = "overloaded", 529
+	case strings.Contains(lower, "eof") || strings.Contains(lower, "timeout") || strings.Contains(lower, "reset"):
+		kind = "network"
+	}
+	out := map[string]any{"kind": kind, "message": errText}
+	if status > 0 {
+		out["http_status"] = status
+	}
+	return out
 }

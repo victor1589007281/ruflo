@@ -249,6 +249,10 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	if cfg.AutoPlan != nil && !*cfg.AutoPlan {
 		runCtx = engine.WithAutoPlanDisabled(runCtx)
 	}
+	if item.Source == "goal" {
+		runCtx = engine.WithAutoPlanDisabled(runCtx)
+		runCtx = engine.WithGoalContinuationDisabled(runCtx)
+	}
 
 	// 预算墙钟：基于本回合生效预算 wallTimeoutSec 包 WithTimeoutCause（Kind=turn_timeout）。
 	budgetCtx := runCtx

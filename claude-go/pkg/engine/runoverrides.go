@@ -118,6 +118,26 @@ func AutoPlanDisabledFromContext(ctx context.Context) bool {
 	return internal_hook.AutoPlanDisabled(ctx)
 }
 
+type goalContinuationDisabledKey struct{}
+
+// WithGoalContinuationDisabled 在本 run 的 ctx 上标记禁用引擎内 GoalContinuation
+// （OpenTodos 续做），供 pkg/goal 的 goal turn 使用，避免与外部 goal 状态机形成双层续推。
+func WithGoalContinuationDisabled(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithValue(ctx, goalContinuationDisabledKey{}, true)
+}
+
+// GoalContinuationDisabledFromContext 报告该 ctx 是否禁用引擎内 GoalContinuation。
+func GoalContinuationDisabledFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(goalContinuationDisabledKey{}).(bool)
+	return v
+}
+
 // WithRunOverrides 把本轮覆盖写进 ctx。零值等价于不设置。
 func WithRunOverrides(ctx context.Context, o RunOverrides) context.Context {
 	if ctx == nil || o.IsZero() {

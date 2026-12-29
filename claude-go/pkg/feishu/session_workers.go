@@ -74,6 +74,25 @@ func (rt *sessionWorkerRuntime) run(ctx context.Context, text string, attachment
 	if has && sp.AutoPlan != nil && !*sp.AutoPlan {
 		runCtx = engine.WithAutoPlanDisabled(runCtx)
 	}
+	meta := sessionworker.TurnMetaFromContext(ctx)
+	if meta.Source == "goal" {
+		runCtx = engine.WithAutoPlanDisabled(runCtx)
+		runCtx = engine.WithGoalContinuationDisabled(runCtx)
+	}
+	if meta.Budget != nil {
+		if meta.Budget.MaxTurns > 0 {
+			ov, _ := engine.RunOverridesFromContext(runCtx)
+			v := meta.Budget.MaxTurns
+			ov.MaxTurnsOverride = &v
+			ov.MaxTurns = v
+			runCtx = engine.WithRunOverrides(runCtx, ov)
+		}
+		if meta.Budget.WallTimeoutSec > 0 {
+			var bcancel context.CancelFunc
+			runCtx, bcancel = context.WithTimeout(runCtx, time.Duration(meta.Budget.WallTimeoutSec)*time.Second)
+			defer bcancel()
+		}
+	}
 
 	// 预算墙钟（与 RC native 同语义）：仅在 BUDGET_CONTRACT_V1 开启且契约
 	// 显式给出 wallTimeoutSec 时施加，termination cause 映射 turn_timeout。
@@ -88,6 +107,9 @@ func (rt *sessionWorkerRuntime) run(ctx context.Context, text string, attachment
 	runMaxTokens := 0
 	if has {
 		runMaxTokens = sp.MaxTokens
+	}
+	if meta.Budget != nil && meta.Budget.RunMaxTokens > 0 {
+		runMaxTokens = meta.Budget.RunMaxTokens
 	}
 	if budget.Enabled() && turnBudget != nil {
 		switch turnBudget.MaxTokens.Mode {
@@ -633,11 +655,23 @@ func (sm *SessionManager) SubmitWorkerMessage(r *http.Request, sessionID string,
 	if err != nil {
 		return nil, err
 	}
+	var explicitBudget *sessionworker.TurnBudget
+	if msg.ExplicitBudget != nil {
+		explicitBudget = &sessionworker.TurnBudget{
+			MaxTurns: msg.ExplicitBudget.MaxTurns, RunMaxTokens: msg.ExplicitBudget.RunMaxTokens,
+			WallTimeoutSec: msg.ExplicitBudget.WallTimeoutSec,
+		}
+	}
+	incomingID := msg.ID
+	if incomingID == "" && msg.TurnKey != "" {
+		incomingID = msg.TurnKey
+	}
 	res, err := router.Submit(r.Context(), sessionID, sessionworker.IncomingMessage{
-		ID: msg.ID, Text: msg.Text, WorkerID: msg.WorkerID,
+		ID: incomingID, Text: msg.Text, WorkerID: msg.WorkerID,
 		ReplyTo: msg.ReplyTo, ThreadID: msg.ThreadID, From: msg.From,
 		RequireWorktree: msg.RequireWorktree, ModelAlias: msg.ModelAlias, Delivery: msg.Delivery,
 		Attachments: msg.Attachments, At: msg.At,
+		Source: msg.Source, TurnKey: msg.TurnKey, ExplicitBudget: explicitBudget,
 	})
 	if err != nil {
 		return nil, err
@@ -742,6 +776,31 @@ func (sm *SessionManager) WorkerWorktree(sessionID, workerID string) (*sessionap
 		Name: wt.Name, Path: wt.Path, Branch: wt.Branch,
 		State: wt.State, Checkpoint: wt.Checkpoint,
 	}, nil
+}
+
+// CancelWorkerTurn 取消 worker 当前在跑的 turn（不停止 worker 本体）。
+func (sm *SessionManager) CancelWorkerTurn(sessionID, workerID, source string) error {
+	router, err := sm.workerRouterOrErr()
+	if err != nil {
+		return err
+	}
+	return router.CancelTurnWithSource(sessionID, workerID, source)
+}
+
+// CancelWorkerWithSource 停止 worker 并记录取消来源（user_abort/goal/handoff）。
+func (sm *SessionManager) CancelWorkerWithSource(sessionID, workerID, source string) error {
+	router, err := sm.workerRouterOrErr()
+	if err != nil {
+		return err
+	}
+	if err := router.CancelWorkerWithSource(sessionID, workerID, source); err != nil {
+		return err
+	}
+	sm.workerSpecs.Delete(WorkerChatID(sessionID, workerID))
+	sm.mu.Lock()
+	delete(sm.sessions, WorkerChatID(sessionID, workerID))
+	sm.mu.Unlock()
+	return nil
 }
 
 // CancelWorkerMessage 取消一条未消费消息。

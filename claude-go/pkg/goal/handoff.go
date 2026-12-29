@@ -1,0 +1,105 @@
+package goal
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// PlaneMigrator is an optional RuntimeAdapter capability: it moves execution
+// between RC and Bunny planes (worker handoff / worker creation) during a goal
+// handoff. It returns the new BindingWorkerID (empty for RC).
+type PlaneMigrator interface {
+	MigratePlane(ctx context.Context, sessionID string, fromPlane, toPlane Plane, targetWorkerID string) (bindingWorkerID string, err error)
+}
+
+// HandoffInput is the REST POST /goal/handoff payload.
+type HandoffInput struct {
+	ToPlane        Plane
+	DrainTimeout   time.Duration
+	TargetWorkerID string
+	IdempotencyKey string
+}
+
+// Handoff starts a two-phase goal handoff (P0–P7, §7). The goal identity
+// (GoalID/Condition/Progress) never moves: only Plane and BindingWorkerID
+// change after the old plane's turn has drained/cancelled.
+func (m *Manager) Handoff(ctx context.Context, sid string, in HandoffInput) (GoalState, error) {
+	if in.ToPlane != PlaneRC && in.ToPlane != PlaneBunny {
+		return GoalState{}, fmt.Errorf("goal: invalid toPlane %q", in.ToPlane)
+	}
+	a, ok, err := m.getActor(sid, false)
+	if err != nil {
+		return GoalState{}, err
+	}
+	if !ok {
+		st, has, lerr := m.store.Load(sid)
+		if lerr != nil || !has || st.Status.Terminal() {
+			return GoalState{}, fmt.Errorf("goal: no active goal to hand off")
+		}
+		a, _, err = m.getActor(sid, true)
+		if err != nil {
+			return GoalState{}, err
+		}
+	}
+	st, _ := a.snapshot()
+	if st.GoalID == "" || st.Status.Terminal() {
+		return st, fmt.Errorf("goal: no active goal to hand off")
+	}
+	if st.PendingHandoff != nil {
+		if in.IdempotencyKey != "" && in.IdempotencyKey == st.PendingHandoff.HandoffID {
+			return st, nil
+		}
+		return st, ErrHandoffInProgress
+	}
+	if st.Plane == in.ToPlane {
+		return st, fmt.Errorf("goal: goal is already on plane %s", in.ToPlane)
+	}
+	ev := Event{
+		Type:         EventStartHandoff,
+		Now:          m.now(),
+		ToPlane:      in.ToPlane,
+		DrainTimeout: in.DrainTimeout,
+		WorkerID:     in.TargetWorkerID,
+		HandoffPhase: in.IdempotencyKey,
+	}
+	return a.call(ctx, ev)
+}
+
+// runHandoffMigrate executes P3–P5 after the old plane has drained.
+func (m *Manager) runHandoffMigrate(a *actor, toPlane Plane, epoch int64) {
+	st, has := a.snapshot()
+	if !has || st.PendingHandoff == nil {
+		return
+	}
+	plan := *st.PendingHandoff
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	newWorkerID := plan.TargetWorkerID
+	var mErr error
+	if pm, ok := m.adapter.(PlaneMigrator); ok {
+		from := plan.FromPlane
+		var wid string
+		wid, mErr = pm.MigratePlane(ctx, a.sid, from, toPlane, plan.TargetWorkerID)
+		if mErr == nil {
+			newWorkerID = wid
+		}
+	} else if m.adapter != nil && m.adapter.Plane() != toPlane {
+		mErr = fmt.Errorf("goal: adapter %s cannot migrate to plane %s", m.adapter.Plane(), toPlane)
+	}
+	if mErr != nil {
+		_, _ = a.call(ctx, Event{Type: EventHandoffRollback, Now: m.now(), Reason: mErr.Error()})
+		return
+	}
+	if _, err := a.call(ctx, Event{Type: EventHandoffCommit, Now: m.now(), ToPlane: toPlane, WorkerID: newWorkerID, Epoch: epoch}); err != nil {
+		_, _ = a.call(ctx, Event{Type: EventHandoffRollback, Now: m.now(), Reason: err.Error()})
+		return
+	}
+	if _, err := a.call(ctx, Event{Type: EventHandoffComplete, Now: m.now()}); err != nil {
+		m.logf("goal: handoff complete failed sid=%s: %v", a.sid, err)
+	}
+}
+
+var errNoAdapter = errors.New("goal: adapter not configured")

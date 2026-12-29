@@ -11,6 +11,7 @@ import (
 
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
+	"github.com/anthropic/claude-go/pkg/statestore"
 	"github.com/anthropic/claude-go/pkg/tool/builtin"
 )
 
@@ -32,6 +33,14 @@ type sessionHost struct {
 //
 // 由 Bot.Sessions() 交出去 (见 bot.go), 再经 main.go 的 APIExtensions 挂到 wiki
 // 的 mux 上 —— 于是它自动落在 httpauth.Middleware 的覆盖范围里。
+// StateStore exposes the process-level state store (goal KV/transcripts).
+func (sm *SessionManager) StateStore() statestore.StateStore {
+	if sm == nil {
+		return nil
+	}
+	return sm.stateStore
+}
+
 func (sm *SessionManager) SessionHost() sessionapi.Host {
 	if sm == nil {
 		return nil
@@ -174,6 +183,11 @@ func (sm *SessionManager) syncWorkerSpecsForParent(sp sessionapi.Spec, prev sess
 			nw.ModelAlias = old.ModelAlias
 		}
 		sm.workerSpecs.Store(chatID, nw)
+		if isGoalWorkerPinned(sessionID, workerID) {
+			// Active goal-bound worker stays resident; the new spec applies on
+			// its next reconstruction after the goal pauses/finishes.
+			return true
+		}
 		sm.mu.Lock()
 		delete(sm.sessions, chatID)
 		sm.mu.Unlock()

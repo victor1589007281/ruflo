@@ -1,0 +1,176 @@
+package goal
+
+import (
+	"strings"
+	"time"
+)
+
+// CoreDecide is the stateless pure-compute RPC used by both the claude-go
+// controller and the webapp local RC bridge (mode B). It receives the current
+// state and an event, and returns the next state plus the effect list. It is
+// idempotent: calling it twice with the same input yields the same output.
+func CoreDecide(req DecideRequest) DecideResponse {
+	cfg := DefaultConfig()
+	if req.Config != nil {
+		cfg = *req.Config
+	}
+	now := time.Now()
+	if req.Now != nil && !req.Now.IsZero() {
+		now = *req.Now
+	}
+	ev := goalEventFromCore(req.State, req.Event, now, cfg)
+	next, effects := Step(req.State, ev, cfg)
+	// Fill in defaults the pure machine may not know (SessionID).
+	if next.SessionID == "" {
+		next.SessionID = req.State.SessionID
+	}
+	resp := DecideResponse{NextState: next, Effects: effects}
+	for i := range effects {
+		if effects[i].Type == EffectEmitStatus && effects[i].StatusRecord != nil {
+			rec := *effects[i].StatusRecord
+			// Re-project with the final state to ensure latest version/epoch.
+			rec = StatusFromState(next, now)
+			resp.GoalStatusRecord = &rec
+			break
+		}
+	}
+	if next.RetryAt != nil && !next.RetryAt.Before(now) {
+		resp.RetryAfterMs = next.RetryAt.Sub(now).Milliseconds()
+	}
+	if next.QuotaResetAt != nil && next.Phase == PhaseQuotaWaiting && !next.QuotaResetAt.Before(now) {
+		resp.RetryAfterMs = next.QuotaResetAt.Sub(now).Milliseconds()
+	}
+	return resp
+}
+
+func goalEventFromCore(st GoalState, ce CoreEvent, now time.Time, cfg Config) Event {
+	ev := Event{Now: now}
+	switch strings.ToLower(strings.TrimSpace(ce.Type)) {
+	case "set_goal", "setgoal":
+		ev.Type = EventSetGoal
+		ev.Condition = strings.TrimSpace(ce.Condition)
+		ev.Source = "cmd"
+	case "set_goal_tool":
+		ev.Type = EventSetGoalTool
+		ev.Condition = strings.TrimSpace(ce.Condition)
+		ev.Source = "tool"
+		ev.AskUser = ce.AskUser
+	case "proposal_decision":
+		ev.Type = EventProposalDecision
+		ev.ProposalID = ce.ProposalID
+		ev.Decision = ce.Decision
+	case "pause":
+		ev.Type = EventPause
+		ev.Reason = ce.Reason
+		ev.PauseKind = PauseManual
+		if ce.PauseKind != "" {
+			ev.PauseKind = PauseKind(ce.PauseKind)
+		}
+	case "dispatch":
+		ev.Type = EventDispatch
+		ev.Epoch = ce.Epoch
+	case "resume":
+		ev.Type = EventResume
+	case "clear":
+		ev.Type = EventClear
+	case "user_message":
+		ev.Type = EventUserMessage
+		ev.IsPlainUser = ce.IsPlainUser
+	case "turn_settled":
+		ev.Type = EventTurnSettled
+		ev.Outcome = TurnOutcome(ce.Outcome)
+		ev.TurnKey = ce.TurnKey
+		ev.Seq = ce.Seq
+		ev.Epoch = ce.Epoch
+		ev.Failure = ce.Failure
+		ev.ModelCalls = ce.ModelCalls
+		ev.BackgroundTasks = ce.BackgroundTasks
+	case "turn_rejected":
+		ev.Type = EventTurnRejected
+		ev.TurnKey = ce.TurnKey
+		ev.Epoch = ce.Epoch
+		ev.Failure = ce.Failure
+		ev.Reason = ce.Reason
+	case "eval_result":
+		ev.Type = EventEvalResult
+		ev.TurnKey = ce.TurnKey
+		ev.Seq = ce.Seq
+		ev.Epoch = ce.Epoch
+		if ce.EvalRes == nil {
+			ev.EvalErr = "missing eval result"
+			break
+		}
+		switch {
+		case ce.EvalRes.TimedOut:
+			ev.TimedOut = true
+		case ce.EvalRes.HTTPStatus != 0 && (ce.EvalRes.HTTPStatus < 200 || ce.EvalRes.HTTPStatus >= 300):
+			ev.EvalErr = "evaluator http " + itoa(ce.EvalRes.HTTPStatus)
+		default:
+			v, err := ParseEvalVerdict(ce.EvalRes.RawBody)
+			if err != nil {
+				ev.EvalErr = err.Error()
+			} else {
+				ev.Verdict = &v
+			}
+		}
+	case "timer":
+		ev.Type = EventTimer
+		ev.TimerKind = ce.TimerKind
+		ev.Epoch = ce.Epoch
+		ev.BackgroundTasks = ce.BackgroundTasks
+	case "handoff_start":
+		ev.Type = EventStartHandoff
+		ev.ToPlane = Plane(ce.ToPlane)
+		if ev.ToPlane == "" {
+			ev.ToPlane = PlaneBunny
+			if st.Plane == PlaneBunny {
+				ev.ToPlane = PlaneRC
+			}
+		}
+		ev.DrainTimeout = 90 * time.Second
+	case "handoff_phase":
+		ev.Type = EventHandoffPhase
+		ev.HandoffPhase = ce.Reason
+	case "handoff_commit":
+		ev.Type = EventHandoffCommit
+		ev.ToPlane = Plane(ce.ToPlane)
+	case "handoff_complete":
+		ev.Type = EventHandoffComplete
+	case "handoff_rollback":
+		ev.Type = EventHandoffRollback
+		ev.Reason = ce.Reason
+	case "background_check":
+		ev.Type = EventBackgroundCheck
+		ev.BackgroundTasks = ce.BackgroundTasks
+	case "policy_blocked":
+		ev.Type = EventPolicyBlocked
+		ev.Reason = ce.Reason
+	case "controller_disabled":
+		ev.Type = EventControllerDisabled
+	default:
+		ev.Type = EventType(ce.Type)
+	}
+	return ev
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}

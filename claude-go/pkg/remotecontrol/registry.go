@@ -300,6 +300,8 @@ func (m *Manager) managerTurnDeps(sid string, store Store, bus Bus, broker Broke
 		Now:           m.nowFn,
 		Logf:          m.logf,
 		WorkersActive: m.managerWorkersActive,
+		OnTurnSettled: m.deps.OnTurnSettled,
+		OnUserMessage: m.deps.OnUserMessage,
 	}
 	return td
 }

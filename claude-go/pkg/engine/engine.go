@@ -1822,7 +1822,8 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 	goalContinuations := 0
 	goalRefusalSeen := false
 	goalSource := ""
-	if e.Config.GoalContinuation {
+	goalContinuationOn := e.Config.GoalContinuation && !GoalContinuationDisabledFromContext(ctx)
+	if goalContinuationOn {
 		goalSource = extractGoalSource(messages)
 	}
 	wsNeedsFull := true
@@ -1856,7 +1857,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 		if e.Config.RunawayGuard && runawayGuard != nil {
 			e.publishRunaway(observeRunawayStats(true, runawayGuard.Stats()))
 		}
-		if e.Config.GoalContinuation {
+		if goalContinuationOn {
 			openTodos := 0
 			e.obsMu.Lock()
 			led := e.workLedger
@@ -2236,7 +2237,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 				wsLastRev = rev
 			}
 		}
-		if e.Config.GoalContinuation && !goalKickoffInjected {
+		if goalContinuationOn && !goalKickoffInjected {
 			goalKickoffInjected = true
 			notice := goalKickoffNotice(goalSource)
 			goalKickoffBytes = len(notice.Content[0].Text)
@@ -3086,7 +3087,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			// 运行时续做: 重复最终回复 (runaway guard) 与未完成 todo (goal
 			// continuation) 只注入短提示并重入循环, 次数受上限约束; 拒绝文本优先,
 			// 不触发任何续做。finalTurn (收口/自动 handoff) 绝不续做。
-			if !finalTurn && (runawayGuard != nil || e.Config.GoalContinuation) {
+			if !finalTurn && (runawayGuard != nil || goalContinuationOn) {
 				assistantText := assistantTextOnly(assistantBlocks)
 				if runaway.IsRefusal(assistantText) {
 					goalRefusalSeen = true
@@ -3099,7 +3100,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 							continue
 						}
 					}
-					if e.Config.GoalContinuation && goalContinuations < e.goalContinuationMax() {
+					if goalContinuationOn && goalContinuations < e.goalContinuationMax() {
 						todos := e.workingStateLedger().OpenTodos()
 						if len(todos) > 0 {
 							goalContinuations++

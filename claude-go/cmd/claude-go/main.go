@@ -69,6 +69,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/evolution/skillaudit"
 	"github.com/anthropic/claude-go/pkg/evolution/tracestore"
 	"github.com/anthropic/claude-go/pkg/feishu"
+	"github.com/anthropic/claude-go/pkg/goal"
 	"github.com/anthropic/claude-go/pkg/hooks"
 	"github.com/anthropic/claude-go/pkg/hotreload"
 	"github.com/anthropic/claude-go/pkg/httpauth"
@@ -86,6 +87,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/search"
 	"github.com/anthropic/claude-go/pkg/session"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
+	"github.com/anthropic/claude-go/pkg/sessionworker"
 	"github.com/anthropic/claude-go/pkg/settings"
 	"github.com/anthropic/claude-go/pkg/skills"
 	"github.com/anthropic/claude-go/pkg/statestore"
@@ -2118,6 +2120,11 @@ JSON 配置文件示例:
 						fmt.Printf("[Sessions] 已挂载 /api/sessions 到 wiki API 端口 %d\n",
 							config.Wiki.APIPort)
 					},
+					// Goal v1 core RPC: stateless prepare-eval / decide for the webapp local RC bridge.
+					func(mux *http.ServeMux) {
+						goal.RegisterCoreRPC(mux, goalRuntimeConfig)
+						fmt.Printf("[Goal] 已挂载 /internal/goal/v1/{prepare-eval,decide}\n")
+					},
 					// Super Bot 决策台 (/api/bot/*, /api/desk/*): 自带 HMAC 鉴权与 MountLazy 失败可重试缓存，
 					// 此处只追加闭包；botRef 在闭包执行期早于赋值，故在 initFn 内请求/预热时才惰性解析。
 					func(mux *http.ServeMux) {
@@ -2351,6 +2358,7 @@ JSON 配置文件示例:
 							config.Wiki.APIPort, stateDir)
 					})
 			}
+			var goalManager *goal.Manager
 			// Remote Control (WP5/WP7/WP9): 显式 opt-in —— 仅当 JSON 含 remoteControl 段且未禁用时启用。
 			// 未配置 remoteControl 段的部署 (如历史 control 面) 行为完全不变。
 			var rcManager *remotecontrol.Manager
@@ -2444,9 +2452,159 @@ JSON 配置文件示例:
 					}); err != nil {
 						log.Printf("[RemoteControl] register rc_session_* tools failed: %v", err)
 					}
+					if goalManager != nil {
+						for _, t := range goal.NewTools(goalManager, goalManager.Config) {
+							reg.Register(t)
+						}
+					}
 				})
 				remotecontrol.RegisterRCDirectory(func() []string { return rcManager.SessionIDs() })
 				fmt.Printf("[RemoteControl] 已挂载 /api/sessions/{id}/rc/* (stateDir=%s, bridge=%s, officialEnvelope=%v)\n", rcStateDir, rcManager.BridgeURL(), rcSection.OfficialEnvelopeEnabled)
+			}
+
+			// Goal v1 Final controller (pkg/goal): RC + Bunny adapters, REST/SSE,
+			// core RPC bridge support, tools and restart reconciliation.
+			{
+				goalCfg := goalRuntimeConfig()
+				sm := bot.Sessions()
+				var ss statestore.StateStore
+				if sm != nil {
+					ss = sm.StateStore()
+				}
+				var goalStore goal.Store
+				if ss != nil {
+					goalStore = goal.NewKVStore(ss)
+				} else {
+					goalStore = goal.NewMemStore()
+				}
+				transcriptFn := func(ctx context.Context, sid string, opts goal.TranscriptOpts) ([]goal.Message, error) {
+					return goalTranscriptMessages(ss, sid, opts)
+				}
+				planeOf := func(sid string) goal.Plane {
+					if sm != nil {
+						if host := sm.SessionHost(); host != nil {
+							if sp, err := host.Get(sid); err == nil && strings.EqualFold(strings.TrimSpace(sp.ExecutionTrack), "bunny") {
+								return goal.PlaneBunny
+							}
+						}
+					}
+					return goal.PlaneRC
+				}
+				var rcAdapter *goal.RCAdapter
+				if rcManager != nil {
+					rcAdapter = goal.NewRCAdapter(goal.RCAdapterDeps{
+						RC:         rcManager,
+						Transcript: transcriptFn,
+						ActiveWorkers: func(sid string) int {
+							if sm == nil {
+								return 0
+							}
+							ws, err := sm.ListWorkers(sid)
+							if err != nil {
+								return 0
+							}
+							n := 0
+							for _, w := range ws {
+								if w.State != "stopped" {
+									n++
+								}
+							}
+							return n
+						},
+					})
+				}
+				var bunnyAdapter *goal.BunnyAdapter
+				if sm != nil {
+					bunnyAdapter = goal.NewBunnyAdapter(sm, transcriptFn, nil)
+				}
+				var goalAdapter goal.RuntimeAdapter
+				switch {
+				case rcAdapter != nil && bunnyAdapter != nil:
+					goalAdapter = &goal.MultiAdapter{RC: rcAdapter, Bunny: bunnyAdapter, PlaneOf: planeOf}
+				case rcAdapter != nil:
+					goalAdapter = rcAdapter
+				case bunnyAdapter != nil:
+					goalAdapter = bunnyAdapter
+				}
+				evalClient := &goal.APIClientEval{Client: bot.APIClient()}
+				goalManager = goal.NewManager(goal.ManagerDeps{
+					Store:         goalStore,
+					Adapter:       goalAdapter,
+					EvalFunc:      func() goal.EvalHTTPClient { return evalClient },
+					ConfigFn:      goalRuntimeConfig,
+					Now:           time.Now,
+					Logf:          log.Printf,
+					PlaneResolver: planeOf,
+				})
+				if rcManager != nil {
+					rcManager.SetTurnHooks(func(sum remotecontrol.TurnSettledSummary) {
+						ev := goal.TurnSettledEvent{
+							SessionID: sum.SessionID, TurnID: sum.TurnID, TurnKey: sum.TurnKey,
+							Outcome: goal.TurnOutcome(sum.Outcome), ModelCalls: sum.ModelCalls,
+							Tokens: int64(sum.InputTokens + sum.OutputTokens), Source: sum.Source,
+						}
+						if sum.Status == "failed" {
+							ev.Failure = goal.ClassifyTurnFailure(0, nil, sum.Error, nil)
+						}
+						goalManager.OnTurnSettled(context.Background(), ev)
+					}, func(sid string) {
+						goalManager.OnUserMessage(context.Background(), sid, true)
+					})
+				}
+				sessionworker.SetTurnSettledHook(func(ev sessionworker.WorkerTurnSettled) {
+					gev := goal.TurnSettledEvent{
+						SessionID: ev.SessionID, WorkerID: ev.WorkerID, TurnID: ev.MessageID,
+						TurnKey: ev.TurnKey, Outcome: goal.TurnOutcome(ev.Outcome),
+						ModelCalls: ev.ModelCalls, Tokens: ev.Tokens, Source: ev.Source,
+					}
+					if ev.Status == "failed" {
+						gev.Failure = goal.ClassifyTurnFailure(0, nil, ev.Error, nil)
+					}
+					goalManager.OnTurnSettled(context.Background(), gev)
+				})
+				feishu.SetClearSessionHook(func(chatID string) {
+					if goalManager != nil {
+						if err := goalManager.ClearForSession(context.Background(), chatID, "session_cleared"); err != nil {
+							log.Printf("[Goal] ClearForSession failed sid=%s: %v", chatID, err)
+						}
+					}
+				})
+				feishu.SetGoalWorkerPinProvider(func(sid string) (string, bool) {
+					if goalManager == nil {
+						return "", false
+					}
+					st, has, err := goalManager.GetGoal(context.Background(), sid)
+					if err != nil || !has || st.Status.Terminal() {
+						return "", false
+					}
+					if st.BindingWorkerID == "" {
+						return "", false
+					}
+					return st.BindingWorkerID, true
+				})
+				sessionapi.SetGoalRouter(goalManager.HTTPHandler)
+				feishu.SetSessionRCToolsHook(func(sm *feishu.SessionManager, chatID string, reg *tool.Registry) {
+					if rcManager != nil {
+						if err := remotecontrol.RegisterRCTools(reg, remotecontrol.RCToolsOptions{
+							BaseURL:               fmt.Sprintf("http://127.0.0.1:%d", config.Wiki.APIPort),
+							TokenFunc:             func() string { return config.Wiki.APISecret },
+							DefaultTimeoutSeconds: 300,
+							Now:                   time.Now,
+						}); err != nil {
+							log.Printf("[RemoteControl] register rc_session_* tools failed: %v", err)
+						}
+					}
+					if goalManager != nil && goalCfg.ControllerEnabled() {
+						for _, t := range goal.NewTools(goalManager, goalManager.Config) {
+							reg.Register(t)
+						}
+					}
+				})
+				restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 60*time.Second)
+				_ = goalManager.RestoreAll(restoreCtx)
+				restoreCancel()
+				fmt.Printf("[Goal] Goal v1 controller 已装配 (controller=%s, modelProposedGoals=%s, planes=%v)\n",
+					goalCfg.Controller, goalCfg.ModelProposedGoals, goalManager.Capabilities()["planes"])
 			}
 
 			// 真实 webapp Claude 会话节点接线：SessionBinding.Backend=webapp-claude 的
@@ -7635,4 +7793,72 @@ hit = sign(plurality) == sign(actual) 且 |plurality| >= 0.1。
 	cmd.AddCommand(historyCmd)
 	cmd.AddCommand(resolveCmd)
 	return cmd
+}
+
+// goalRuntimeConfig reads the Goal v1 tunables from environment variables with
+// the locked defaults (CLAUDE_GOAL_CONTROLLER=all etc.).
+func goalRuntimeConfig() goal.Config {
+	cfg := goal.DefaultConfig()
+	if v := strings.TrimSpace(os.Getenv("CLAUDE_GOAL_CONTROLLER")); v != "" {
+		cfg.Controller = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GOAL_MODEL_PROPOSED_GOALS")); v != "" {
+		cfg.ModelProposedGoals = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GOAL_STRICT_CAP8")); v == "1" || strings.EqualFold(v, "true") {
+		cfg.StrictCap8 = true
+	}
+	if v := strings.TrimSpace(os.Getenv("GOAL_KEEP_ON_FATAL_ERROR")); v == "0" || strings.EqualFold(v, "false") {
+		cfg.KeepOnFatalError = false
+	}
+	if v := strings.TrimSpace(os.Getenv("GOAL_EVAL_TIMEOUT_SEC")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
+			cfg.EvalTimeoutSec = n
+		}
+	}
+	return cfg
+}
+
+// goalTranscriptMessages converts stored session transcript messages into the
+// evaluator's role/content form.
+func goalTranscriptMessages(ss statestore.StateStore, sid string, opts goal.TranscriptOpts) ([]goal.Message, error) {
+	if ss == nil || sid == "" {
+		return nil, nil
+	}
+	msgs, err := session.NewStateStoreTranscript(ss, sid).Load()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]goal.Message, 0, len(msgs))
+	for _, m := range msgs {
+		role := string(m.Type)
+		if role != "user" && role != "assistant" {
+			continue
+		}
+		var sb strings.Builder
+		for _, b := range m.Content {
+			switch b.Type {
+			case types.ContentBlockText:
+				sb.WriteString(b.Text)
+			case types.ContentBlockToolUse:
+				sb.WriteString("[tool_use ")
+				sb.WriteString(b.Name)
+				sb.WriteString(" ")
+				if len(b.Input) > 0 {
+					sb.Write(b.Input)
+				}
+				sb.WriteString("]")
+			case types.ContentBlockToolResult:
+				sb.WriteString("[tool_result] ")
+				sb.WriteString(b.Content)
+			}
+		}
+		text := strings.TrimSpace(sb.String())
+		if text == "" {
+			continue
+		}
+		out = append(out, goal.Message{Role: role, Content: text})
+	}
+	return out, nil
 }

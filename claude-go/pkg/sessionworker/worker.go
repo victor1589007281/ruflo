@@ -44,7 +44,8 @@ type Worker struct {
 	broker     *interactionBroker
 
 	// 取消: cancel 取消当前 turn 的 ctx; 之后 loop 退出
-	turnCancel context.CancelFunc
+	turnCancel   context.CancelFunc
+	cancelSource string
 
 	// 回调 (构造时注入)
 	onEvent   func(ev SessionEvent)
@@ -174,13 +175,18 @@ func (w *Worker) RemoveFromInbox(messageID string) bool {
 }
 
 // Stop 停掉 worker: 取消当前 turn, 状态 stopped, loop 退出。
-func (w *Worker) Stop() {
+func (w *Worker) Stop() { w.StopWithSource("user_abort") }
+
+// StopWithSource stops the worker and records the cancellation source so the
+// settled callback can classify user_abort / goal_cancel / handoff_cancel.
+func (w *Worker) StopWithSource(source string) {
 	w.mu.Lock()
 	if w.stopped {
 		w.mu.Unlock()
 		return
 	}
 	w.stopped = true
+	w.cancelSource = source
 	cancel := w.turnCancel
 	w.mu.Unlock()
 	if cancel != nil {
@@ -190,6 +196,28 @@ func (w *Worker) Stop() {
 		w.broker.Close()
 	}
 	w.setState(StateStopped)
+}
+
+// CancelCurrentTurn cancels the in-flight turn without stopping the worker.
+func (w *Worker) CancelCurrentTurn(source string) bool {
+	w.mu.Lock()
+	cancel := w.turnCancel
+	if cancel == nil {
+		w.mu.Unlock()
+		return false
+	}
+	w.cancelSource = source
+	w.mu.Unlock()
+	cancel()
+	return true
+}
+
+func (w *Worker) takeCancelSource() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	src := w.cancelSource
+	w.cancelSource = ""
+	return src
 }
 
 // handoffActive 判断 worker 是否仍有在途工作（活跃 turn / 待消费 inbox /
@@ -312,27 +340,71 @@ type admitFunc func(ctx context.Context, workerID string) (release func(), queue
 
 // runTurn 一轮: 建 runtime → 等槽 → RunStream → 回收 steer 残余 → 收尾事件。
 func (w *Worker) runTurn(ctx context.Context, admit admitFunc, entry *LedgerEntry) {
+	settled := false
+	outcome := "error"
+	status := "failed"
+	errText := ""
+	modelCalls := 0
+	var tokens int64
+	var cancelSource string
+
+	finish := func() {
+		if settled {
+			return
+		}
+		settled = true
+		w.emit(SessionEvent{Kind: EvTurnEnded, WorkerID: w.ID, MessageID: entry.MessageID,
+			Status: status, Error: errText, At: time.Now()})
+		emitTurnSettled(WorkerTurnSettled{
+			SessionID: w.SessionID, WorkerID: w.ID, MessageID: entry.MessageID,
+			TurnKey: entry.TurnKey, Source: entry.Source, Outcome: outcome,
+			Status: status, Error: errText, CancelSource: cancelSource,
+			ModelCalls: modelCalls, Tokens: tokens, At: time.Now(),
+		})
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			errText = fmt.Sprintf("worker panic: %v", r)
+			outcome = "error"
+			status = "failed"
+			w.setEntryState(entry, MsgFailed)
+			w.emit(SessionEvent{Kind: EvError, WorkerID: w.ID, MessageID: entry.MessageID,
+				Error: errText, At: time.Now()})
+		}
+		finish()
+	}()
+
+	w.mu.Lock()
+	w.cancelSource = ""
+	w.mu.Unlock()
+
 	w.setState(StateWaitingResource)
 	rt, err := w.ensureRuntime(ctx)
 	if err != nil {
 		w.setEntryState(entry, MsgFailed)
+		errText = "建 runtime 失败: " + err.Error()
+		outcome = "admission_failed"
 		w.emit(SessionEvent{Kind: EvError, WorkerID: w.ID, MessageID: entry.MessageID,
-			Error: "建 runtime 失败: " + err.Error(), At: time.Now()})
+			Error: errText, At: time.Now()})
 		return
 	}
 	if w.onTurn != nil {
 		w.onTurn(w, entry)
 	}
 
-	// 等槽 (排队时 state=queued, 监控面可见; steer 在 queued 态会回落 inbox)。
 	w.setState(StateQueued)
 	release, _, err := admit(ctx, w.ID)
 	if err != nil {
 		w.setEntryState(entry, MsgFailed)
-		// 把消息塞回队首 —— 槽位取消不是消息失败, 下轮重试
-		w.Prepend([]*LedgerEntry{entry})
+		// Goal turns must not be auto-requeued: the goal controller retries with
+		// a new deterministic TurnKey; keeping the old entry would double-run.
+		if entry.Source != "goal" {
+			w.Prepend([]*LedgerEntry{entry})
+		}
+		errText = "等槽取消: " + err.Error()
+		outcome = "admission_failed"
 		w.emit(SessionEvent{Kind: EvError, WorkerID: w.ID, MessageID: entry.MessageID,
-			Error: "等槽取消: " + err.Error(), At: time.Now()})
+			Error: errText, At: time.Now()})
 		return
 	}
 	defer release()
@@ -351,6 +423,9 @@ func (w *Worker) runTurn(ctx context.Context, admit admitFunc, entry *LedgerEntr
 	w.mu.Unlock()
 
 	turnCtx, cancel := context.WithCancel(ctx)
+	turnCtx = WithTurnMeta(turnCtx, TurnMeta{
+		Source: entry.Source, TurnKey: entry.TurnKey, Budget: entry.ExplicitBudget, WorkerID: w.ID,
+	})
 	w.mu.Lock()
 	w.turnCancel = cancel
 	w.mu.Unlock()
@@ -397,28 +472,46 @@ func (w *Worker) runTurn(ctx context.Context, admit admitFunc, entry *LedgerEntr
 		reply, runErr = rt.RunStream(turnCtx, entry.Text, emit)
 	}
 	_ = reply
+	modelCalls = 1
 
-	// turn 收口: 正常工具路径不会遗留 pending; 防御性兜底释放所有还在等的人,
-	// 避免 turn 已结束但交互卡片还挂着。
 	if w.broker != nil {
 		w.broker.CancelAll("turn 已结束, 未决交互已取消", true)
 	}
 
-	// steer 回收: 没进模型眼睛的注入按原序塞回 inbox 头。
 	left := rt.ReclaimLeftovers()
 	if len(left) > 0 && w.onReclaim != nil {
 		w.onReclaim(w, left)
 	}
 
-	status := "completed"
-	if runErr != nil {
+	cancelSource = w.takeCancelSource()
+	cancelled := turnCtx.Err() != nil || cancelSource != ""
+	if cancelled {
+		status = "cancelled"
+		errText = errString(runErr)
+		switch cancelSource {
+		case "handoff":
+			outcome = "handoff_cancel"
+		case "goal":
+			outcome = "goal_cancel"
+		default:
+			outcome = "user_abort"
+			if cancelSource == "" {
+				cancelSource = "user_abort"
+			}
+		}
+	} else if runErr != nil {
 		status = "failed"
-		w.setEntryState(entry, MsgFailed)
+		outcome = "error"
+		errText = errString(runErr)
 	} else {
-		w.setEntryState(entry, MsgDone)
+		status = "completed"
+		outcome = "completed"
 	}
-	w.emit(SessionEvent{Kind: EvTurnEnded, WorkerID: w.ID, MessageID: entry.MessageID,
-		Status: status, Error: errString(runErr), At: time.Now()})
+	if status == "completed" || status == "cancelled" {
+		w.setEntryState(entry, MsgDone)
+	} else {
+		w.setEntryState(entry, MsgFailed)
+	}
 }
 
 // setEntryState 经回调上报账本; 无回调 (裸测) 时本 worker 独占总权, 直接改。

@@ -2221,6 +2221,9 @@ func (sm *SessionManager) evictOldest() {
 	var oldestTime time.Time
 
 	for id, s := range sm.sessions {
+		if parentID, workerID, ok := SessionAndWorker(id); ok && isGoalWorkerPinned(parentID, workerID) {
+			continue // active goal bound worker is pinned: never evict
+		}
 		s.mu.Lock()
 		if oldestID == "" || s.LastActive.Before(oldestTime) {
 			oldestID = id
@@ -2275,6 +2278,9 @@ func (sm *SessionManager) cleanup() {
 // 这是唯一允许删持久化快照的路径 (对比 evictOldest/cleanup 只卸内存): /clear 是
 // 用户显式"忘掉之前的对话", 若只删内存, 下一条消息重建会话时历史会从快照里复活。
 func (sm *SessionManager) ClearSession(chatID string) {
+	if hook := getClearSessionHook(); hook != nil {
+		hook(chatID)
+	}
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	s := sm.sessions[chatID]

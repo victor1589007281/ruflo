@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/sessionapi"
@@ -78,6 +79,12 @@ type IncomingMessage struct {
 	// Attachments 结构化附件 (图片/文本/引用)。带附件时 Router 不把它注入
 	// steer 通道, 而是独立排进 inbox 保留多模态块。
 	Attachments []sessionapi.Attachment
+	// Source 来源类别 ("interactive" | "goal" | "schedule")。
+	Source string
+	// TurnKey 幂等键（goal turn）。
+	TurnKey string
+	// ExplicitBudget 单回合显式预算覆盖。
+	ExplicitBudget *TurnBudget
 	// Delivery 已命中已有 worker 时的投递偏好 (可选):
 	// "" = 默认 (在跑 steer, 空闲 new_turn); "queue" = 粘住该 worker 但排进 inbox
 	// 作为独立下一轮执行 (有独立的 turn_started / turn_ended / messageId, 不与在跑回合混流);
@@ -140,17 +147,20 @@ const (
 
 // LedgerEntry 一条消息在账本里的记录 (持久状态机)。
 type LedgerEntry struct {
-	MessageID   string                  `json:"messageId"`
-	Text        string                  `json:"text,omitempty"`
-	From        string                  `json:"from,omitempty"`
-	WorkerID    string                  `json:"workerId"`
-	State       string                  `json:"state"` // pending | steered | inbox | delivered | running | done | failed | cancelled
-	Mode        string                  `json:"mode,omitempty"`
-	EnqueuedAt  time.Time               `json:"enqueuedAt"`
-	UpdatedAt   time.Time               `json:"updatedAt"`
-	ReplyTo     string                  `json:"replyTo,omitempty"`
-	ThreadID    string                  `json:"threadId,omitempty"`
-	Attachments []sessionapi.Attachment `json:"attachments,omitempty"`
+	MessageID      string                  `json:"messageId"`
+	Text           string                  `json:"text,omitempty"`
+	From           string                  `json:"from,omitempty"`
+	WorkerID       string                  `json:"workerId"`
+	State          string                  `json:"state"` // pending | steered | inbox | delivered | running | done | failed | cancelled
+	Mode           string                  `json:"mode,omitempty"`
+	EnqueuedAt     time.Time               `json:"enqueuedAt"`
+	UpdatedAt      time.Time               `json:"updatedAt"`
+	ReplyTo        string                  `json:"replyTo,omitempty"`
+	ThreadID       string                  `json:"threadId,omitempty"`
+	Attachments    []sessionapi.Attachment `json:"attachments,omitempty"`
+	Source         string                  `json:"source,omitempty"`
+	TurnKey        string                  `json:"turnKey,omitempty"`
+	ExplicitBudget *TurnBudget             `json:"explicitBudget,omitempty"`
 }
 
 // 消息状态常量。
@@ -335,4 +345,79 @@ func ensureID(id string, n uint64) string {
 		return id
 	}
 	return fmt.Sprintf("msg-%d", n)
+}
+
+// TurnBudget 是 sessionworker 层的单回合显式预算（不 import remotecontrol）。
+type TurnBudget struct {
+	MaxTurns       int `json:"maxTurns,omitempty"`
+	RunMaxTokens   int `json:"runMaxTokens,omitempty"`
+	WallTimeoutSec int `json:"wallTimeoutSec,omitempty"`
+}
+
+// TurnMeta 经 ctx 传给 Runtime，使 goal turn 可以关闭 AutoPlan/GoalContinuation
+// 并应用单回合显式预算。
+type TurnMeta struct {
+	Source   string
+	TurnKey  string
+	Budget   *TurnBudget
+	WorkerID string
+}
+
+type turnMetaKey struct{}
+
+// WithTurnMeta attaches turn metadata to ctx.
+func WithTurnMeta(ctx context.Context, meta TurnMeta) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, turnMetaKey{}, meta)
+}
+
+// TurnMetaFromContext extracts turn metadata (zero value when absent).
+func TurnMetaFromContext(ctx context.Context) TurnMeta {
+	if ctx == nil {
+		return TurnMeta{}
+	}
+	if v, ok := ctx.Value(turnMetaKey{}).(TurnMeta); ok {
+		return v
+	}
+	return TurnMeta{}
+}
+
+// WorkerTurnSettled is emitted exactly once for every worker turn exit
+// (ensureRuntime failure, admit failure, completion, cancel, panic).
+type WorkerTurnSettled struct {
+	SessionID    string
+	WorkerID     string
+	MessageID    string
+	TurnKey      string
+	Source       string
+	Outcome      string // completed | error | admission_failed | user_abort | goal_cancel | handoff_cancel
+	Status       string // completed | failed | cancelled
+	Error        string
+	CancelSource string
+	ModelCalls   int
+	Tokens       int64
+	At           time.Time
+}
+
+var (
+	turnSettledHookMu sync.RWMutex
+	turnSettledHookFn func(WorkerTurnSettled)
+)
+
+// SetTurnSettledHook registers the global worker turn settle callback.
+func SetTurnSettledHook(fn func(WorkerTurnSettled)) {
+	turnSettledHookMu.Lock()
+	turnSettledHookFn = fn
+	turnSettledHookMu.Unlock()
+}
+
+func emitTurnSettled(ev WorkerTurnSettled) {
+	turnSettledHookMu.RLock()
+	fn := turnSettledHookFn
+	turnSettledHookMu.RUnlock()
+	if fn != nil {
+		fn(ev)
+	}
 }
