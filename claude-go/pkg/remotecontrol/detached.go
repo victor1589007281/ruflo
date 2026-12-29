@@ -797,7 +797,7 @@ func (p *detachedProxy) SetBudgetLimits(maxTurns, maxTokens int) {
 // SetBudgetContract 热更新下发给 supervisor 的默认预算契约。
 func (p *detachedProxy) SetBudgetContract(b *budget.Contract) {
 	p.mu.Lock()
-	p.cfg.Budget = b
+	p.cfg.Budget = budget.SanitizeLegacyContract(b)
 	p.mu.Unlock()
 }
 

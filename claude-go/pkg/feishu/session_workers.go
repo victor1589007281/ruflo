@@ -104,8 +104,14 @@ func (rt *sessionWorkerRuntime) run(ctx context.Context, text string, attachment
 		old := sess.Engine.RunBudget
 		sess.Engine.RunBudget = internal_hook.NewRunBudgetGate(runMaxTokens)
 		restoreBudget = func() { sess.Engine.RunBudget = old }
+	} else if budget.Enabled() && turnBudget != nil {
+		// unlimited 或 inherit 的回合绝不能沿用上一回合残留的 token 闸门。
+		old := sess.Engine.RunBudget
+		sess.Engine.RunBudget = nil
+		restoreBudget = func() { sess.Engine.RunBudget = old }
 	}
 	defer restoreBudget()
+	runCtx = MarkTurnBudgetApplied(runCtx)
 
 	emitAdapter := func(ev types.StreamEvent) {
 		if emit == nil {
@@ -152,10 +158,10 @@ func resolveWorkerTurnBudget(sp sessionapi.Spec, has bool) (*budget.Contract, er
 		if sp.MaxTurnsUnlimited {
 			sessLegacy.MaxTurns = budget.Unlimited()
 		} else if sp.MaxTurns > 0 {
-			sessLegacy.MaxTurns = budget.Bounded(sp.MaxTurns)
+			sessLegacy.MaxTurns = budget.FromLegacyIntCompat(sp.MaxTurns, "maxTurns")
 		}
 		if sp.MaxTokens > 0 {
-			sessLegacy.MaxTokens = budget.Bounded(sp.MaxTokens)
+			sessLegacy.MaxTokens = budget.FromLegacyIntCompat(sp.MaxTokens, "maxTokens")
 		}
 	}
 	plat := budget.New(budget.SourcePlatformDefault)
@@ -163,14 +169,69 @@ func resolveWorkerTurnBudget(sp sessionapi.Spec, has bool) (*budget.Contract, er
 		plat.MaxTurns = budget.Unlimited()
 	}
 	var spBudget *budget.Contract
-	if has {
-		spBudget = sp.Budget
+	if has && sp.Budget != nil {
+		spBudget = budget.SanitizeLegacyContract(sp.Budget)
+		// 持久化/历史 spec 的非法 mode 或负数边界必须显式报错（含墙钟低于下界 5 秒等），
+		// 绝不静默回落成无限制。
+		if err := spBudget.Validate(); err != nil {
+			return nil, fmt.Errorf("feishu: invalid worker budget: %w", err)
+		}
 	}
 	merged, err := budget.MergePriority(nil, spBudget, sessLegacy, plat)
 	if err != nil {
-		return nil, fmt.Errorf("feishu: invalid worker budget: %w", err)
+		// 显式 spec.Budget 已严格校验；此处失败只可能来自旧平铺会话字段低于新契约下界
+		// （如历史 MaxTokens=1000 / MaxTurns 超上限），按旧平铺值宽松合并。
+		if spBudget != nil {
+			return nil, fmt.Errorf("feishu: invalid worker budget: %w", err)
+		}
+		merged = mergeWorkerBudgetLoose(spBudget, sessLegacy, plat)
 	}
 	return merged.FreezeEffective(), nil
+}
+
+func mergeWorkerBudgetLoose(layers ...*budget.Contract) *budget.Contract {
+	pick := func(f func(*budget.Contract) budget.Bound) budget.Bound {
+		for _, l := range layers {
+			if l == nil {
+				continue
+			}
+			b := f(l)
+			m := b.Mode
+			if m == "" {
+				m = budget.ModeInherit
+			}
+			if m != budget.ModeInherit {
+				if m != budget.ModeBounded {
+					b.Value = nil
+				}
+				return b
+			}
+		}
+		return budget.Inherit()
+	}
+	out := &budget.Contract{
+		SchemaVersion:  1,
+		WallTimeoutSec: pick(func(c *budget.Contract) budget.Bound { return c.WallTimeoutSec }),
+		MaxTurns:       pick(func(c *budget.Contract) budget.Bound { return c.MaxTurns }),
+		MaxTokens:      pick(func(c *budget.Contract) budget.Bound { return c.MaxTokens }),
+		Source:         budget.SourcePlatformDefault,
+	}
+	for _, l := range layers {
+		if l == nil {
+			continue
+		}
+		ni := func(b budget.Bound) bool { return b.Mode != "" && b.Mode != budget.ModeInherit }
+		if ni(l.WallTimeoutSec) || ni(l.MaxTurns) || ni(l.MaxTokens) {
+			if l.Source != "" {
+				out.Source = l.Source
+				out.SourceDetail = l.SourceDetail
+			}
+			break
+		}
+	}
+	eff := out.ComputeEffective()
+	out.Effective = &eff
+	return out.FreezeEffective()
 }
 
 func applyWorkerBudgetRunOverrides(ov *engine.RunOverrides, b *budget.Contract) {
@@ -218,7 +279,10 @@ func workerBudgetWallTimeout(b *budget.Contract) (time.Duration, *budget.Timeout
 //   - AllowSubagentInteractor 跟随 SubagentApproval (默认 true);
 //   - MaxTurns 走与 RC 一致的 BudgetContract 合并 / legacy 兜底。
 func (rt *sessionWorkerRuntime) withTurnOverrides(ctx context.Context, sp sessionapi.Spec, has bool, turnBudget *budget.Contract) context.Context {
-	ov := engine.RunOverrides{Interactor: rt.interactor, Confirmation: rt.confirmation}
+	// 合并调用方（如 botruntime 调度/定时）已注入的 ctx 覆盖，绝不整块覆盖丢失预算与权限档。
+	ov, _ := engine.RunOverridesFromContext(ctx)
+	ov.Interactor = rt.interactor
+	ov.Confirmation = rt.confirmation
 	if rt.interactor != nil {
 		ov.AllowSubagentInteractor = workerSubagentApprovalOn(sp, has)
 	}
@@ -228,10 +292,12 @@ func (rt *sessionWorkerRuntime) withTurnOverrides(ctx context.Context, sp sessio
 			ov.PermModeOverride = &pm
 		}
 	}
-	if has {
-		if budget.Enabled() && turnBudget != nil {
-			applyWorkerBudgetRunOverrides(&ov, turnBudget)
-		} else if sp.MaxTurnsUnlimited {
+	if budget.Enabled() && turnBudget != nil && ov.MaxTurnsOverride == nil {
+		applyWorkerBudgetRunOverrides(&ov, turnBudget)
+		// 绝不写 ov.Budget：Budget 在引擎里会映射为单次请求输出 maxTokens，
+		// 而 run 级 token 预算由 RunBudgetGate 执行。
+	} else if has {
+		if sp.MaxTurnsUnlimited {
 			z := 0
 			ov.MaxTurnsOverride = &z
 			ov.MaxTurns = 0
@@ -385,6 +451,9 @@ func (f *sessionWorkerRuntimeFactory) NewRuntime(ctx context.Context, meta sessi
 	}
 	if meta.ModelAlias != "" {
 		sp.ModelAlias = meta.ModelAlias
+	}
+	if norm, err := sanitizeSpecBudget(sp); err == nil {
+		sp = norm
 	}
 	f.sm.workerSpecs.Store(chatID, sp)
 	return &sessionWorkerRuntime{

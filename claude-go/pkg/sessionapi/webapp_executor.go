@@ -392,22 +392,37 @@ func (w *WebappExecutor) ensureRemote(ctx context.Context, spec Spec) error {
 	} else if et := strings.TrimSpace(spec.ExecutionTrack); et != "" {
 		body["executionTrack"] = et
 	}
+	var sanBudget *budget.Contract
 	if spec.Budget != nil {
-		spec.MaxTurns = spec.Budget.LegacyMaxTurns()
-		spec.MaxTokens = spec.Budget.LegacyMaxTokens()
+		sanBudget = budget.SanitizeLegacyContract(spec.Budget)
+		spec.Budget = sanBudget
+		spec.MaxTurns = sanBudget.LegacyMaxTurns()
+		spec.MaxTokens = sanBudget.LegacyMaxTokens()
+		if budget.Enabled() && sanBudget.MaxTurns.Mode == budget.ModeUnlimited {
+			spec.MaxTurnsUnlimited = true
+		}
 	}
-	if spec.MaxTurns > 0 {
-		body["maxTurns"] = spec.MaxTurns
-	}
-	if spec.MaxTurnsUnlimited {
-		body["maxTurnsUnlimited"] = true
+	if budget.Enabled() {
+		if spec.MaxTurns > 0 && !spec.MaxTurnsUnlimited {
+			body["maxTurns"] = spec.MaxTurns
+		}
+		if spec.MaxTurnsUnlimited {
+			body["maxTurnsUnlimited"] = true
+		}
+	} else {
+		if spec.MaxTurns > 0 {
+			body["maxTurns"] = spec.MaxTurns
+		}
+		if spec.MaxTurnsUnlimited {
+			body["maxTurnsUnlimited"] = true
+		}
 	}
 	if spec.MaxTokens > 0 {
 		body["maxTokens"] = spec.MaxTokens
 		body["maxRunTokens"] = spec.MaxTokens
 	}
-	if spec.Budget != nil && budget.Enabled() {
-		nb := normalizeBudgetCopy(spec.Budget)
+	if sanBudget != nil && budget.Enabled() {
+		nb := normalizeBudgetCopy(sanBudget)
 		body["budget"] = nb
 		body["budgetMode"] = true
 	}
@@ -481,7 +496,7 @@ func (w *WebappExecutor) storeSessionBudget(b *budget.Contract, keys ...string) 
 	if b == nil {
 		return
 	}
-	nb := cloneBudgetContract(b)
+	nb := normalizeBudgetCopy(b)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.sessionBudget == nil {
@@ -579,7 +594,7 @@ func (w *WebappExecutor) RunWithTurnKey(ctx context.Context, runID, turnKey, id,
 		body["clientRunId"] = runID
 	}
 	if b := w.sessionBudgetFor(id, bindingID); b != nil && budget.Enabled() {
-		body["budget"] = b
+		body["budget"] = normalizeBudgetCopy(b)
 	}
 	err := w.doJSON(ctx, http.MethodPost, "/internal/claude-agent-sessions/bindings/"+url.PathEscape(bindingID)+"/turns", body, &created)
 	if err != nil {

@@ -32,10 +32,10 @@ func budgetMaxTurnsUnlimitedDefault() bool {
 
 // resolveTurnBudget 在 BUDGET_CONTRACT_V1 开启时按 §3.2.3 字段级独立继承合并本回合生效预算：
 //
-//	1. itemBudget（/rc/messages body.budget 透传到 OutboxItem.Budget，最高优先级）
-//	2. cfg.Budget（会话级默认预算）
-//	3. legacySession（cfg.MaxTurns / cfg.MaxTokens 旧平铺正整数投影为 bounded）
-//	4. platformDefault（受 BUDGET_MAX_TURNS_UNLIMITED_DEFAULT 控制 maxTurns 平台默认）
+//  1. itemBudget（/rc/messages body.budget 透传到 OutboxItem.Budget，最高优先级）
+//  2. cfg.Budget（会话级默认预算）
+//  3. legacySession（cfg.MaxTurns / cfg.MaxTokens 旧平铺正整数投影为 bounded）
+//  4. platformDefault（受 BUDGET_MAX_TURNS_UNLIMITED_DEFAULT 控制 maxTurns 平台默认）
 //
 // 返回冻结 Effective 后的契约副本；flag 关闭时返回 (nil, nil)。
 func resolveTurnBudget(itemBudget *budget.Contract, cfg SessionConfig) (*budget.Contract, error) {
@@ -43,21 +43,69 @@ func resolveTurnBudget(itemBudget *budget.Contract, cfg SessionConfig) (*budget.
 		return nil, nil
 	}
 	sessLegacy := budget.New(budget.SourceSessionConfig)
-	if cfg.MaxTurns > 0 {
-		sessLegacy.MaxTurns = budget.Bounded(cfg.MaxTurns)
-	}
-	if cfg.MaxTokens > 0 {
-		sessLegacy.MaxTokens = budget.Bounded(cfg.MaxTokens)
-	}
+	sessLegacy.MaxTurns = budget.FromLegacyIntCompat(cfg.MaxTurns, "maxTurns")
+	sessLegacy.MaxTokens = budget.FromLegacyIntCompat(cfg.MaxTokens, "maxTokens")
 	plat := budget.New(budget.SourcePlatformDefault)
 	if budgetMaxTurnsUnlimitedDefault() {
 		plat.MaxTurns = budget.Unlimited()
 	}
-	merged, err := budget.MergePriority(itemBudget, cfg.Budget, sessLegacy, plat)
+	merged, err := budget.MergePriority(budget.SanitizeLegacyContract(itemBudget), budget.SanitizeLegacyContract(cfg.Budget), sessLegacy, plat)
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid budget: %v", ErrInvalidInput, err)
+		// 显式结构化入参（itemBudget / cfg.Budget）已在入口严格校验；此处失败只可能来自旧平铺
+		// cfg.MaxTurns / cfg.MaxTokens 正整数低于新契约下界（如历史 MaxTokens=1000），按旧平铺值宽松合并。
+		if itemBudget != nil || cfg.Budget != nil {
+			return nil, fmt.Errorf("%w: invalid budget: %v", ErrInvalidInput, err)
+		}
+		merged = mergeBudgetPriorityLoose(sessLegacy, plat)
 	}
 	return merged.FreezeEffective(), nil
+}
+
+// mergeBudgetPriorityLoose 仅用于旧平铺会话字段低于新契约下界时的兼容合并：逐字段取首个非 inherit，
+// 不施加范围校验。
+func mergeBudgetPriorityLoose(layers ...*budget.Contract) *budget.Contract {
+	pick := func(f func(*budget.Contract) budget.Bound) budget.Bound {
+		for _, l := range layers {
+			if l == nil {
+				continue
+			}
+			b := f(l)
+			m := b.Mode
+			if m == "" {
+				m = budget.ModeInherit
+			}
+			if m != budget.ModeInherit {
+				if m != budget.ModeBounded {
+					b.Value = nil
+				}
+				return b
+			}
+		}
+		return budget.Inherit()
+	}
+	out := &budget.Contract{
+		SchemaVersion:  1,
+		WallTimeoutSec: pick(func(c *budget.Contract) budget.Bound { return c.WallTimeoutSec }),
+		MaxTurns:       pick(func(c *budget.Contract) budget.Bound { return c.MaxTurns }),
+		MaxTokens:      pick(func(c *budget.Contract) budget.Bound { return c.MaxTokens }),
+		Source:         budget.SourcePlatformDefault,
+	}
+	for _, l := range layers {
+		if l == nil {
+			continue
+		}
+		nonInherit := func(b budget.Bound) bool { return b.Mode != "" && b.Mode != budget.ModeInherit }
+		if nonInherit(l.WallTimeoutSec) || nonInherit(l.MaxTurns) || nonInherit(l.MaxTokens) {
+			if l.Source != "" {
+				out.Source = l.Source
+				out.SourceDetail = l.SourceDetail
+			}
+			break
+		}
+	}
+	eff := out.ComputeEffective()
+	out.Effective = &eff
+	return out.FreezeEffective()
 }
 
 // applyBudgetRunOverrides 把已解析预算中的 maxTurns 映射到 RunOverrides 指针覆盖字段。

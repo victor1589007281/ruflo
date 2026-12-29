@@ -52,6 +52,11 @@ func (h *sessionHost) Ensure(sp sessionapi.Spec) error {
 	if !ValidSessionID(sp.ID) {
 		return fmt.Errorf("%w: 非法会话 id %q: 只允许字母数字与 _ . -, 2~64 字符, 且不以 . 开头", sessionapi.ErrInvalidSpec, sp.ID)
 	}
+	if norm, err := sanitizeSpecBudget(sp); err != nil {
+		return err
+	} else {
+		sp = norm
+	}
 	if sm.specs == nil {
 		return fmt.Errorf("会话声明存储未初始化")
 	}
@@ -142,6 +147,12 @@ func (sm *SessionManager) syncWorkerSpecsForParent(sp sessionapi.Spec, prev sess
 			return true
 		}
 		nw := sessionapi.CloneSpec(sp)
+		if norm, err := sanitizeSpecBudget(nw); err != nil {
+			log.Printf("[Session] worker %s spec 预算非法，跳过同步: %v", chatID, err)
+			return true
+		} else {
+			nw = norm
+		}
 		nw.ID = chatID
 		// worktree: 路由里记录的 worktree 路径优先; 拿不到但旧 cwd 与旧父 cwd 不同,
 		// 说明它本来就是独立工作目录, 保留旧值。
@@ -189,6 +200,11 @@ func (h *sessionHost) CreateIfAbsentWithResult(sp sessionapi.Spec, expectedHash 
 	sm := h.sm
 	if !ValidSessionID(sp.ID) {
 		return false, fmt.Errorf("%w: 非法会话 id %q: 只允许字母数字与 _ . -, 2~64 字符, 且不以 . 开头", sessionapi.ErrInvalidSpec, sp.ID)
+	}
+	if norm, err := sanitizeSpecBudget(sp); err != nil {
+		return false, err
+	} else {
+		sp = norm
 	}
 	if sm.specs == nil {
 		return false, fmt.Errorf("会话声明存储未初始化")

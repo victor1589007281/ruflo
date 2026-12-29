@@ -486,6 +486,9 @@ type InterruptRequest struct {
 	Source         string `json:"source,omitempty"`
 	TimeoutSec     int    `json:"timeoutSec,omitempty"`
 	ExpectedTurnID string `json:"expectedTurnId,omitempty"`
+	// Budget 是 interrupt-and-send 后新排队回合的预算契约（BUDGET_CONTRACT_V1 开启时生效，
+	// 替换被移到队首的旧 outbox 项所携带的预算；nil 保留旧值）。切换开关时仍严格校验。
+	Budget *budget.Contract `json:"budget,omitempty"`
 }
 
 // InterruptResult 是 /rc/interrupt 的结构化结果。

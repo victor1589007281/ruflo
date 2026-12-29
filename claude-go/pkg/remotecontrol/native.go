@@ -34,8 +34,8 @@ func installNativeRunBudget(eng *engine.QueryEngine, limit int) (restore func(),
 	if eng == nil || limit <= 0 {
 		return func() {}, nil
 	}
-	f := reflect.ValueOf(eng).Elem().FieldByName("RunBudget")
-	if !f.IsValid() || !f.CanSet() || !f.CanInterface() {
+	f, ok := nativeRunBudgetField(eng)
+	if !ok {
 		return func() {}, nil
 	}
 	old := reflect.New(f.Type()).Elem()
@@ -45,6 +45,52 @@ func installNativeRunBudget(eng *engine.QueryEngine, limit int) (restore func(),
 	f.Set(fresh)
 	p, _ := fresh.Interface().(runBudgetProbe)
 	return func() { f.Set(old) }, p
+}
+
+// clearNativeRunBudget 显式清空引擎上的 run 级 token 闸门（BUDGET_CONTRACT_V1 开启且本回合
+// maxTokens=unlimited 时必须做：仅“不安装新闸门”会让上一回合遗留的 RunBudget 继续生效），
+// 回合结束时由 restore 还原旧值。
+func clearNativeRunBudget(eng *engine.QueryEngine) (restore func(), cleared bool) {
+	if eng == nil {
+		return func() {}, false
+	}
+	f, ok := nativeRunBudgetField(eng)
+	if !ok {
+		return func() {}, false
+	}
+	old := reflect.New(f.Type()).Elem()
+	old.Set(f)
+	if old.IsNil() {
+		return func() {}, false
+	}
+	f.Set(reflect.Zero(f.Type()))
+	return func() { f.Set(old) }, true
+}
+
+func nativeRunBudgetField(eng *engine.QueryEngine) (reflect.Value, bool) {
+	if eng == nil || reflect.ValueOf(eng).Kind() != reflect.Ptr || reflect.ValueOf(eng).IsNil() {
+		return reflect.Value{}, false
+	}
+	f := reflect.ValueOf(eng).Elem().FieldByName("RunBudget")
+	if !f.IsValid() || !f.CanSet() || !f.CanInterface() {
+		return reflect.Value{}, false
+	}
+	return f, true
+}
+
+// replaceNativeRunBudget 按本回合生效 maxTokens 预算处理引擎上的 run 级 token 闸门：
+//   - limit > 0：安装新的 RunBudgetGate（替换任何旧闸门，回合结束还原）；
+//   - enforceUnlimited=true 且 limit <= 0：显式清空旧闸门（unlimited/inherit 不得继承旧上限）；
+//   - 其他：不触碰引擎闸门（flag 关闭时保持 legacy Config.MaxRunTokens/env 行为）。
+func replaceNativeRunBudget(eng *engine.QueryEngine, limit int, enforceUnlimited bool) (restore func(), probe runBudgetProbe) {
+	if limit > 0 {
+		return installNativeRunBudget(eng, limit)
+	}
+	if enforceUnlimited {
+		restoreClear, _ := clearNativeRunBudget(eng)
+		return restoreClear, nil
+	}
+	return func() {}, nil
 }
 
 // native.go — 进程内 NativeRunner（Executor="native", RunnerMode="inprocess"）。
@@ -210,12 +256,21 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	// 引擎在轮次边界耗尽时以 budget_exhausted 终态停止，绝不伪造 completed。
 	var budgetProbe runBudgetProbe
 	restoreBudget := func() {}
-	if runMaxTokens > 0 && r.deps.SM != nil {
+	if budget.Enabled() && turnBudget != nil && r.deps.SM != nil {
+		if sess := r.deps.SM.Get(r.deps.SessionID); sess != nil && sess.Engine != nil {
+			restoreBudget, budgetProbe = replaceNativeRunBudget(sess.Engine, runMaxTokens, true)
+		}
+	} else if runMaxTokens > 0 && r.deps.SM != nil {
 		if sess := r.deps.SM.Get(r.deps.SessionID); sess != nil && sess.Engine != nil {
 			restoreBudget, budgetProbe = installNativeRunBudget(sess.Engine, runMaxTokens)
 		}
 	}
 	defer restoreBudget()
+	// 本回合预算/墙钟/token 闸门已由 native runner 应用完毕，标记 ctx 避免
+	// ReserveAndRunStream 内层直接会话入口重复解析或覆盖覆盖项。
+	if budget.Enabled() && turnBudget != nil {
+		budgetCtx = feishu.MarkTurnBudgetApplied(budgetCtx)
+	}
 
 	// 2. 组装多模态附加块与提示词。SubmitStreamBlocks 会在 extraBlocks 之后自动追加
 	// userContent 文本块，因此这里 extraBlocks 只放图片等媒体块，文本类附件合并进 text，
@@ -472,7 +527,7 @@ func (r *NativeRunner) InterruptWithCause(ctx context.Context, cause *termreason
 func (r *NativeRunner) SetBudgetContract(b *budget.Contract) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.cfg.Budget = b
+	r.cfg.Budget = budget.SanitizeLegacyContract(b)
 }
 
 // SetBudgetLimits 热更新执行器的 maxTurns / maxTokens 上限（<=0 表示不限）。

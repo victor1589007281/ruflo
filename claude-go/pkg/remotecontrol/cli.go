@@ -15,12 +15,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/feishu"
+	"github.com/anthropic/claude-go/pkg/termreason"
 )
 
 // cli.go — Claude CLI 持久多轮 stream-json 子进程会话驱动（inprocess claude-cli 与
@@ -52,6 +55,7 @@ var (
 		"CLAUDE_CODE_MESSAGING_TOKEN":  true,
 		"CLAUDE_CODE_SESSION_ATTENDED": true,
 		"ANTHROPIC_MODEL":              true,
+		"CLAUDE_CODE_MAX_TURNS":        true,
 	}
 )
 
@@ -269,8 +273,32 @@ func cliCwdFor(cfg SessionConfig) string {
 	return cwd
 }
 
+// cliDesiredMaxTurns 按当前配置解析 Claude CLI 进程级 --max-turns：
+// BUDGET_CONTRACT_V1 开启时走预算契约（bounded 才传上限，unlimited/inherit 省略参数且剥离继承 env）；
+// 关闭时兼容旧平铺 cfg.MaxTurns。<=0 表示不传 --max-turns。
+func cliDesiredMaxTurns(cfg SessionConfig, itemBudget *budget.Contract) int {
+	if budget.Enabled() {
+		b, err := resolveTurnBudget(itemBudget, cfg)
+		if err != nil || b == nil {
+			return 0
+		}
+		if b.MaxTurns.Mode == budget.ModeBounded && b.MaxTurns.Value != nil && *b.MaxTurns.Value > 0 {
+			return *b.MaxTurns.Value
+		}
+		return 0
+	}
+	if cfg.MaxTurns > 0 {
+		return cfg.MaxTurns
+	}
+	return 0
+}
+
 // cliBuildArgs 构造 Claude CLI stream-json 持久会话命令行参数（对齐 webapp 配方）。
 func cliBuildArgs(cfg SessionConfig, cwd, sessionID, storeDir, mcpCfgPath string) ([]string, error) {
+	return cliBuildArgsWithMaxTurns(cfg, cwd, sessionID, storeDir, mcpCfgPath, cliDesiredMaxTurns(cfg, nil))
+}
+
+func cliBuildArgsWithMaxTurns(cfg SessionConfig, cwd, sessionID, storeDir, mcpCfgPath string, maxTurns int) ([]string, error) {
 	cwd = cliCwdFor(SessionConfig{Cwd: cwd})
 	// --setting-sources ""：不加载 user/project/local settings 文件，防止宿主 ~/.claude/settings.json
 	// 里的 permissions.allow（如 Bash）或 defaultMode=dontAsk 合并后绕过 RC 自己的权限档与 permission-prompt 工具。
@@ -294,6 +322,10 @@ func cliBuildArgs(cfg SessionConfig, cwd, sessionID, storeDir, mcpCfgPath string
 		args = append(args, "--permission-mode", "default", "--mcp-config", mcpCfgPath, "--strict-mcp-config", "--permission-prompt-tool", cliPermTool)
 	}
 	args = append(args, "--disallowedTools", "AskUserQuestion")
+	if maxTurns > 0 {
+		// Claude CLI 的 --max-turns 只接受正整数；unlimited/inherit 省略参数即不设上限。
+		args = append(args, "--max-turns", fmt.Sprintf("%d", maxTurns))
+	}
 
 	uuid := cliSessionUUID(storeDir, sessionID)
 	resumeUUID := cliResumeUUID(storeDir, sessionID)
@@ -409,6 +441,7 @@ type cliActiveTurn struct {
 	result      TurnRunResult
 	sawResult   bool
 	interrupted bool
+	maxTurns    int
 }
 
 // finish 必须在 curMu 持锁状态下调用（通过 sawResult 保证只 close 一次 doneCh）。
@@ -452,6 +485,8 @@ type cliSession struct {
 	mcpCfgPath       string
 	permMode         string
 	appliedPermMode  string
+	spawnMaxTurns    int
+	appliedMaxTurns  int
 	bridgeURL        string
 	spawnedBridgeURL string
 	model            string
@@ -482,10 +517,11 @@ func cliNewSession(opts cliSessionOpts) *cliSession {
 	}
 	opts.cfg.PermMode = pm
 	return &cliSession{
-		opts:        opts,
-		permMode:    pm,
-		bridgeURL:   strings.TrimRight(strings.TrimSpace(opts.bridgeURL), "/"),
-		ctrlWaiters: make(map[string]chan map[string]any),
+		opts:          opts,
+		permMode:      pm,
+		bridgeURL:     strings.TrimRight(strings.TrimSpace(opts.bridgeURL), "/"),
+		spawnMaxTurns: cliDesiredMaxTurns(opts.cfg, nil),
+		ctrlWaiters:   make(map[string]chan map[string]any),
 	}
 }
 
@@ -588,6 +624,7 @@ func (s *cliSession) spawnArgs() ([]string, string, error) {
 	bu := s.bridgeURL
 	mcpPath := s.mcpCfgPath
 	cfg := s.opts.cfg
+	maxTurns := s.spawnMaxTurns
 	s.mu.Unlock()
 	if mcpPath == "" {
 		mcpPath = filepath.Join(s.opts.storeDir, s.opts.sessionID+".mcp.json")
@@ -597,7 +634,7 @@ func (s *cliSession) spawnArgs() ([]string, string, error) {
 	if err := s.prepareMCPConfig(bu); err != nil {
 		return nil, cwd, err
 	}
-	args, err := cliBuildArgs(cfg, cwd, s.opts.sessionID, s.opts.storeDir, mcpPath)
+	args, err := cliBuildArgsWithMaxTurns(cfg, cwd, s.opts.sessionID, s.opts.storeDir, mcpPath, maxTurns)
 	return args, cwd, err
 }
 
@@ -607,11 +644,13 @@ func (s *cliSession) ensureProcess() error {
 	bu := s.bridgeURL
 	spawnedBU := s.spawnedBridgeURL
 	needsBridgeRestart := alive && bu != "" && spawnedBU != bu
+	needsBudgetRestart := alive && s.spawnMaxTurns != s.appliedMaxTurns
 	s.mu.Unlock()
-	if alive && !needsBridgeRestart {
+	if alive && !needsBridgeRestart && !needsBudgetRestart {
 		return nil
 	}
-	if alive && needsBridgeRestart {
+	if alive && (needsBridgeRestart || needsBudgetRestart) {
+		// 无论因 bridge 还是 --max-turns 预算签名变化，都只在空闲回合边界重启（带 --resume）。
 		s.stopProcess(2 * time.Second)
 	}
 	return s.spawnProcess()
@@ -683,6 +722,7 @@ func (s *cliSession) spawnProcess() error {
 	s.procDone = make(chan struct{})
 	s.spawnedBridgeURL = s.bridgeURL
 	s.appliedPermMode = s.permMode
+	s.appliedMaxTurns = s.spawnMaxTurns
 	s.mu.Unlock()
 
 	go s.drainStderr(stderrPipe, gen)
@@ -1074,11 +1114,45 @@ func cliNumTurns(v any) int {
 	return 0
 }
 
+func cliErrorsList(v any) []string {
+	raw, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, e := range raw {
+		if s, ok := e.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, strings.TrimSpace(s))
+		}
+	}
+	return out
+}
+
+var cliMaxTurnsLimitRe = regexp.MustCompile(`(?i)(?:reached\s+maximum\s+number\s+of\s+turns|max[_-]?turns)\D{0,12}(\d+)`)
+
+func cliMaxTurnsResult(subtype, resultText string, errs []string) (bool, int) {
+	joined := strings.ToLower(subtype + " " + resultText + " " + strings.Join(errs, " "))
+	if subtype != "error_max_turns" &&
+		!strings.Contains(joined, "max_turns") &&
+		!strings.Contains(joined, "maximum number of turns") {
+		return false, 0
+	}
+	for _, txt := range append([]string{resultText}, errs...) {
+		if m := cliMaxTurnsLimitRe.FindStringSubmatch(txt); len(m) >= 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+				return true, n
+			}
+		}
+	}
+	return true, 0
+}
+
 func (s *cliSession) handleResult(o map[string]any) {
 	isErr, _ := o["is_error"].(bool)
 	numTurns := cliNumTurns(o["num_turns"])
 	resultText, _ := o["result"].(string)
 	subtype, _ := o["subtype"].(string)
+	errs := cliErrorsList(o["errors"])
 	localCmd := cliTruthy(o["local_command"]) || cliTruthy(o["localCommand"])
 
 	if !isErr && numTurns == 0 && !localCmd && strings.TrimSpace(resultText) == "" {
@@ -1092,22 +1166,49 @@ func (s *cliSession) handleResult(o map[string]any) {
 		s.curMu.Unlock()
 		return
 	}
+	ctxTimedOut := t.ctx != nil && errors.Is(t.ctx.Err(), context.DeadlineExceeded)
 	interrupted := t.interrupted || (t.ctx != nil && t.ctx.Err() != nil)
 	res := TurnRunResult{}
 	if isErr {
-		if interrupted {
+		if interrupted && ctxTimedOut && (cancelReasonV1Enabled() || budget.Enabled()) {
+			st, code, src, msg := termreason.ClassifyTurnEnd(t.ctx, t.ctx.Err(), termreason.TerminalInfo{Status: "failed", ErrText: resultText})
+			if st == "" {
+				st = "failed"
+			}
+			res.Status = st
+			res.CancelReason = string(code)
+			res.CancelSource = src
+			res.ErrText = msg
+			res.TimedOut = code == termreason.TurnTimeout || code == termreason.WallTimeout
+		} else if interrupted {
 			res.Status = "cancelled"
 			res.ErrText = "interrupted by user"
 		} else {
 			res.Status = "failed"
 			et := strings.TrimSpace(resultText)
+			if et == "" && len(errs) > 0 {
+				et = strings.Join(errs, "; ")
+			}
 			if et == "" {
 				et = subtype
 			}
 			if et == "" {
 				et = "claude turn failed"
 			}
-			res.ErrText = cliSanitizeLogLine(et)
+			if isMax, limit := cliMaxTurnsResult(subtype, resultText, errs); isMax {
+				if limit <= 0 {
+					limit = t.maxTurns
+				}
+				res.CancelReason = string(termreason.MaxTurns)
+				res.CancelSource = termreason.DefaultSource(termreason.MaxTurns)
+				if limit > 0 {
+					res.ErrText = fmt.Sprintf("max_turns_exhausted:%d(limit=%d)", limit, limit)
+				} else {
+					res.ErrText = cliSanitizeLogLine(et)
+				}
+			} else {
+				res.ErrText = cliSanitizeLogLine(et)
+			}
 		}
 	} else {
 		res.Status = "completed"
@@ -1118,6 +1219,10 @@ func (s *cliSession) handleResult(o map[string]any) {
 		if reply == "" && len(t.replyParts) > 0 {
 			reply = strings.Join(t.replyParts, "\n")
 		}
+	}
+	if usage, ok := o["usage"].(map[string]any); ok {
+		res.InputTokens = cliNumTurns(usage["input_tokens"]) + cliNumTurns(usage["cache_read_input_tokens"]) + cliNumTurns(usage["cache_creation_input_tokens"])
+		res.OutputTokens = cliNumTurns(usage["output_tokens"])
 	}
 	res.Reply = reply
 	res.NumTurns = numTurns
@@ -1175,16 +1280,35 @@ func (s *cliSession) RunTurn(ctx context.Context, item OutboxItem) (TurnRunResul
 		s.mu.Unlock()
 		return TurnRunResult{Status: "failed", NumTurns: 0, ErrText: "claude session disposed"}, nil
 	}
+	cfgNow := s.opts.cfg
+	s.mu.Unlock()
+
+	turnBudget, berr := resolveTurnBudget(item.Budget, cfgNow)
+	if berr != nil {
+		return TurnRunResult{Status: "failed", NumTurns: 1, ErrText: cliSanitizeLogLine(berr.Error())}, nil
+	}
+	desiredMaxTurns := cliDesiredMaxTurns(cfgNow, item.Budget)
+	s.mu.Lock()
+	s.spawnMaxTurns = desiredMaxTurns
 	s.mu.Unlock()
 
 	if err := s.ensureProcess(); err != nil {
 		return TurnRunResult{Status: "failed", NumTurns: 0, ErrText: cliSanitizeLogLine("start claude: " + err.Error())}, nil
 	}
 
+	budgetCtx := ctx
+	cancelBudgetTimeout := func() {}
+	if dur, tc := nativeBudgetWallTimeout(turnBudget); dur > 0 {
+		budgetCtx, cancelBudgetTimeout = context.WithTimeoutCause(ctx, dur, tc)
+	}
+	defer cancelBudgetTimeout()
+	ctx = budgetCtx
+
 	t := &cliActiveTurn{
-		item:   item,
-		ctx:    ctx,
-		doneCh: make(chan struct{}),
+		item:     item,
+		ctx:      ctx,
+		doneCh:   make(chan struct{}),
+		maxTurns: desiredMaxTurns,
 	}
 	s.curMu.Lock()
 	if s.cur != nil {
@@ -1228,6 +1352,23 @@ func (s *cliSession) RunTurn(ctx context.Context, item OutboxItem) (TurnRunResul
 			s.cur = nil
 		}
 		s.curMu.Unlock()
+		timeout := errors.Is(ctx.Err(), context.DeadlineExceeded)
+		if cancelReasonV1Enabled() || timeout {
+			st, code, src, msg := termreason.ClassifyTurnEnd(ctx, ctx.Err(), termreason.TerminalInfo{Status: "cancelled"})
+			if st == "" {
+				st = "cancelled"
+			}
+			out := TurnRunResult{Status: st, NumTurns: 1, CancelReason: string(code), CancelSource: src, ErrText: msg}
+			if out.ErrText == "" {
+				out.ErrText = "interrupted by user"
+			}
+			out.TimedOut = code == termreason.TurnTimeout || code == termreason.WallTimeout
+			if timeout {
+				// 墙钟/超时结束必须停掉仍在跑的 CLI 子进程，避免下一回合复用被旧回合污染的 stdio。
+				s.stopProcess(1500 * time.Millisecond)
+			}
+			return out, nil
+		}
 		return TurnRunResult{Status: "cancelled", NumTurns: 1, ErrText: "interrupted by user"}, nil
 	}
 }

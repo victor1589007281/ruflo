@@ -100,20 +100,16 @@ func legacyPolicyBudget(p Policy, kind string) (*budget.Contract, error) {
 			src = budget.SourcePlatformDefault
 		}
 	} else {
-		w, err := budget.FromLegacyInt(p.TimeoutSec)
-		if err != nil {
-			return nil, badRequestf("timeoutSec: %v", err)
-		}
-		wall = w
+		wall = budget.FromLegacyIntCompat(p.TimeoutSec, "wallTimeoutSec")
 	}
-	mt, err := budget.FromLegacyInt(p.MaxTurns)
-	if err != nil {
-		return nil, badRequestf("maxTurns: %v", err)
+	if p.MaxTurns < 0 {
+		return nil, badRequestf("maxTurns: budget: 旧平铺字段不允许负数 %d（负数既不表示默认也不表示无限）", p.MaxTurns)
 	}
-	mk, err := budget.FromLegacyInt(p.MaxTokens)
-	if err != nil {
-		return nil, badRequestf("maxTokens: %v", err)
+	if p.MaxTokens < 0 {
+		return nil, badRequestf("maxTokens: budget: 旧平铺字段不允许负数 %d（负数既不表示默认也不表示无限）", p.MaxTokens)
 	}
+	mt := budget.FromLegacyIntCompat(p.MaxTurns, "maxTurns")
+	mk := budget.FromLegacyIntCompat(p.MaxTokens, "maxTokens")
 	b := &budget.Contract{
 		SchemaVersion:  1,
 		WallTimeoutSec: wall,
@@ -238,13 +234,13 @@ func buildRunBudgetAndProjection(p Policy, kind string, ovPolicy *Policy) (Polic
 		overrideLayer.Source = budget.SourceScheduleOverride
 		// 平铺 override（若给出正值）叠加在 override budget 之上，同样以 schedule_override 来源参与最高优先级合并。
 		if ovPolicy.MaxTurns > 0 {
-			overrideLayer.MaxTurns = budget.Bounded(ovPolicy.MaxTurns)
+			overrideLayer.MaxTurns = budget.FromLegacyIntCompat(ovPolicy.MaxTurns, "maxTurns")
 		}
 		if ovPolicy.MaxTokens > 0 {
-			overrideLayer.MaxTokens = budget.Bounded(ovPolicy.MaxTokens)
+			overrideLayer.MaxTokens = budget.FromLegacyIntCompat(ovPolicy.MaxTokens, "maxTokens")
 		}
 		if ovPolicy.TimeoutSec > 0 {
-			overrideLayer.WallTimeoutSec = budget.Bounded(ovPolicy.TimeoutSec)
+			overrideLayer.WallTimeoutSec = budget.FromLegacyIntCompat(ovPolicy.TimeoutSec, "wallTimeoutSec")
 		}
 	}
 

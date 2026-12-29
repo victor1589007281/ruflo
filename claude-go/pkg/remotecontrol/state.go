@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/anthropic/claude-go/pkg/budget"
 )
 
 const (
@@ -104,7 +106,41 @@ func (s *StateStore) loadLocked() (*PersistedState, error) {
 	if err := json.Unmarshal(b, &st); err != nil {
 		return nil, fmt.Errorf("remotecontrol: parse state.json: %w", err)
 	}
+	sanitizePersistedBudgets(&st)
 	return &st, nil
+}
+
+// sanitizeBudgetForPersisted 归一历史落盘预算（旧平铺越界值→unlimited、schema/source 补齐），
+// 绝不用于 HTTP/API 显式入参的严格校验路径。
+func sanitizeBudgetForPersisted(c *budget.Contract) *budget.Contract {
+	if c == nil {
+		return nil
+	}
+	s := budget.SanitizeLegacyContract(c)
+	if nb, err := budget.NormalizeAndValidate(s); err == nil {
+		return nb
+	}
+	return s
+}
+
+// sanitizePersistedBudgets 对 state.json 内所有历史预算字段做兼容归一。
+func sanitizePersistedBudgets(st *PersistedState) {
+	if st == nil {
+		return
+	}
+	st.Config.Budget = sanitizeBudgetForPersisted(st.Config.Budget)
+	if st.PendingConfig != nil {
+		st.PendingConfig.Budget = sanitizeBudgetForPersisted(st.PendingConfig.Budget)
+	}
+	for i := range st.Outbox {
+		st.Outbox[i].Budget = sanitizeBudgetForPersisted(st.Outbox[i].Budget)
+	}
+	if st.Turn != nil {
+		st.Turn.Budget = sanitizeBudgetForPersisted(st.Turn.Budget)
+	}
+	if st.LastTermination != nil {
+		st.LastTermination.Budget = sanitizeBudgetForPersisted(st.LastTermination.Budget)
+	}
 }
 
 // Save 原子写入 state.json。
@@ -126,6 +162,7 @@ func (s *StateStore) saveLocked(st *PersistedState) error {
 }
 
 func wp2StateNormalizePersisted(st *PersistedState, sessionID string) {
+	sanitizePersistedBudgets(st)
 	if st.Version == 0 {
 		st.Version = StateVersion
 	}

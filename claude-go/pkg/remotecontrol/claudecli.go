@@ -3,6 +3,8 @@ package remotecontrol
 import (
 	"context"
 	"path/filepath"
+
+	"github.com/anthropic/claude-go/pkg/budget"
 )
 
 // claudecli.go — inprocess claude-cli Runner 与 WP6 工厂/ingest 注册入口。
@@ -92,6 +94,28 @@ func (r *cliRunner) Inject(messageID, text string) bool {
 
 func (r *cliRunner) SetPermissionMode(mode string) error {
 	return r.sess.SetPermissionMode(mode)
+}
+
+// SetBudgetContract 实现 BudgetContractSetter：同步会话级默认三态预算契约（下一回合生效）。
+func (r *cliRunner) SetBudgetContract(b *budget.Contract) {
+	clean := budget.SanitizeLegacyContract(b)
+	r.sess.mu.Lock()
+	r.sess.opts.cfg.Budget = clean
+	r.sess.mu.Unlock()
+}
+
+// SetBudgetLimits 同步旧平铺 maxTurns / maxTokens（<=0 归零为不限/继承）。
+func (r *cliRunner) SetBudgetLimits(maxTurns, maxTokens int) {
+	if maxTurns < 0 {
+		maxTurns = 0
+	}
+	if maxTokens < 0 {
+		maxTokens = 0
+	}
+	r.sess.mu.Lock()
+	r.sess.opts.cfg.MaxTurns = maxTurns
+	r.sess.opts.cfg.MaxTokens = maxTokens
+	r.sess.mu.Unlock()
 }
 
 func (r *cliRunner) Dispose(ctx context.Context, kill bool) error {

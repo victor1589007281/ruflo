@@ -151,6 +151,7 @@ func NewTurnController(sessionID string, deps TurnDeps) (TurnEngine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("remotecontrol: load state: %w", err)
 	}
+	sanitizePersistedBudgets(st)
 	// 首次建状态视为全新会话（立即可泵）；若从磁盘恢复了未完成的 outbox / busy 现场，
 	// 先等 WP5 RestoreAll 完成三档判定（Ensure/PostMessage/Resume/Dismiss 会解锁泵），
 	// 避免中断会话的排队消息在 interrupted 落盘前抢跑。
@@ -283,6 +284,7 @@ func (t *TurnController) Snapshot() *PersistedState {
 			if cp.RCContractVersion < RCContractVersion {
 				cp.RCContractVersion = RCContractVersion
 			}
+			sanitizePersistedBudgets(cp)
 			return cp
 		}
 		if err != nil {
@@ -294,6 +296,7 @@ func (t *TurnController) Snapshot() *PersistedState {
 	if cp.RCContractVersion < RCContractVersion {
 		cp.RCContractVersion = RCContractVersion
 	}
+	sanitizePersistedBudgets(cp)
 	// A4：流式期间 /rc/state 重连需要当前已累计的增量正文（不必每个 delta 都落盘）。
 	if t.turnRunning && t.streamingText != "" {
 		cp.StreamingText = t.streamingText
@@ -577,7 +580,7 @@ func (t *TurnController) Interrupt(ctx context.Context, mode string, text string
 	if normMode == "interrupt-and-send" {
 		// interrupt-and-send：新消息移到 outbox 队首（同 turnKey 或同文本去重移动而非复制）。
 		if strings.TrimSpace(text) != "" || turnKey != "" {
-			return t.queueHeadInterruptSend(ctx, text, turnKey, running, turnID)
+			return t.queueHeadInterruptSend(ctx, text, turnKey, running, turnID, nil)
 		}
 	}
 
@@ -612,6 +615,11 @@ func (t *TurnController) InterruptWithReason(ctx context.Context, req InterruptR
 	if mode != "stop" && mode != "interrupt-and-send" {
 		return InterruptResult{}, fmt.Errorf("%w: invalid interrupt mode %q", ErrInvalidInput, mode)
 	}
+	if req.Budget != nil {
+		if berr := budget.Validate(req.Budget); berr != nil {
+			return InterruptResult{}, fmt.Errorf("%w: invalid budget: %v", ErrInvalidInput, berr)
+		}
+	}
 	code, source, err := normalizeInterruptReason(req)
 	if err != nil {
 		return InterruptResult{}, err
@@ -620,6 +628,15 @@ func (t *TurnController) InterruptWithReason(ctx context.Context, req InterruptR
 		return InterruptResult{}, fmt.Errorf("%w: interrupt-and-send requires user_cancel reason", ErrInvalidInput)
 	}
 	cause := causeForInterruptRequest(req, code, source)
+	// 只在 interrupt-and-send 且开关开启时归一替换预算；stop 忽略 budget，nil 保留旧 item 预算。
+	var sendBudget *budget.Contract
+	if mode == "interrupt-and-send" && budget.Enabled() && req.Budget != nil {
+		nb, nerr := budget.NormalizeAndValidate(req.Budget)
+		if nerr != nil {
+			return InterruptResult{}, fmt.Errorf("%w: invalid budget: %v", ErrInvalidInput, nerr)
+		}
+		sendBudget = nb.FreezeEffective()
+	}
 
 	t.mu.Lock()
 	busyNow := t.turnRunning
@@ -632,7 +649,7 @@ func (t *TurnController) InterruptWithReason(ctx context.Context, req InterruptR
 		t.mu.Unlock()
 		res := InterruptResult{Acked: true, AlreadyIdle: true, TurnID: currentID, Reason: string(code)}
 		if mode == "interrupt-and-send" && (strings.TrimSpace(req.Text) != "" || req.TurnKey != "") {
-			if qerr := t.queueHeadInterruptSend(ctx, req.Text, req.TurnKey, false, currentID); qerr != nil {
+			if qerr := t.queueHeadInterruptSend(ctx, req.Text, req.TurnKey, false, currentID, sendBudget); qerr != nil {
 				return InterruptResult{}, qerr
 			}
 		} else {
@@ -653,7 +670,7 @@ func (t *TurnController) InterruptWithReason(ctx context.Context, req InterruptR
 
 	if mode == "interrupt-and-send" {
 		if strings.TrimSpace(req.Text) != "" || req.TurnKey != "" {
-			if qerr := t.queueHeadInterruptSendWithCause(ctx, req.Text, req.TurnKey, true, currentID, cause); qerr != nil {
+			if qerr := t.queueHeadInterruptSendWithCause(ctx, req.Text, req.TurnKey, true, currentID, cause, sendBudget); qerr != nil {
 				return InterruptResult{}, qerr
 			}
 			return InterruptResult{Acked: true, TurnID: currentID, Reason: string(code)}, nil
@@ -675,13 +692,13 @@ func (t *TurnController) InterruptWithReason(ctx context.Context, req InterruptR
 	return InterruptResult{Acked: true, TurnID: currentID, Reason: string(code)}, nil
 }
 
-func (t *TurnController) queueHeadInterruptSend(ctx context.Context, text, turnKey string, running bool, ackTurnID string) error {
+func (t *TurnController) queueHeadInterruptSend(ctx context.Context, text, turnKey string, running bool, ackTurnID string, sendBudget *budget.Contract) error {
 	return t.queueHeadInterruptSendWithCause(ctx, text, turnKey, running, ackTurnID, &termreason.Cause{
 		Code: termreason.UserCancel, Source: termreason.DefaultSource(termreason.UserCancel),
-	})
+	}, sendBudget)
 }
 
-func (t *TurnController) queueHeadInterruptSendWithCause(ctx context.Context, text, turnKey string, running bool, ackTurnID string, cause *termreason.Cause) error {
+func (t *TurnController) queueHeadInterruptSendWithCause(ctx context.Context, text, turnKey string, running bool, ackTurnID string, cause *termreason.Cause, sendBudget *budget.Contract) error {
 	now := t.nowFn()
 	var item OutboxItem
 	moved := false
@@ -708,6 +725,10 @@ func (t *TurnController) queueHeadInterruptSendWithCause(ctx context.Context, te
 		if idx >= 0 {
 			item = s.Outbox[idx]
 			item.Status = "queued"
+			if sendBudget != nil {
+				// 显式下发的新预算替换旧排队项（定时/会话默认）预算，避免交互轮继承旧限制。
+				item.Budget = budget.SanitizeLegacyContract(sendBudget)
+			}
 			s.Outbox = append(s.Outbox[:idx], s.Outbox[idx+1:]...)
 			s.Outbox = append([]OutboxItem{item}, s.Outbox...)
 			moved = true
@@ -719,6 +740,7 @@ func (t *TurnController) queueHeadInterruptSendWithCause(ctx context.Context, te
 				TurnKey:    turnKey,
 				EnqueuedAt: now,
 				Status:     "queued",
+				Budget:     budget.SanitizeLegacyContract(sendBudget),
 			}
 			s.Outbox = append([]OutboxItem{item}, s.Outbox...)
 			moved = true
@@ -1388,7 +1410,7 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 	// 持久化已全部完成：下面才发布 canonical 帧。
 	if appliedCfg != nil {
 		t.applyRuntimeConfig(context.Background(), *appliedCfg, rebuildAfterPending)
-		if syncSpecAfterPending {
+		if syncSpecAfterPending || budget.Enabled() {
 			t.syncSpecConfig(*appliedCfg)
 		}
 		t.publish(MsgConfigApplied, map[string]any{

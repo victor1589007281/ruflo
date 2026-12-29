@@ -308,16 +308,24 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 			return
 		}
 		var body struct {
-			Mode           string `json:"mode"`
-			Text           string `json:"text"`
-			TurnKey        string `json:"turnKey"`
-			Reason         string `json:"reason"`
-			Source         string `json:"source"`
-			TimeoutSec     int    `json:"timeoutSec"`
-			ExpectedTurnID string `json:"expectedTurnId"`
+			Mode           string           `json:"mode"`
+			Text           string           `json:"text"`
+			TurnKey        string           `json:"turnKey"`
+			Reason         string           `json:"reason"`
+			Source         string           `json:"source"`
+			TimeoutSec     int              `json:"timeoutSec"`
+			ExpectedTurnID string           `json:"expectedTurnId"`
+			Budget         *budget.Contract `json:"budget"`
 		}
 		if !httpDecodeBody(w, r, &body, true) {
 			return
+		}
+		// 预算契约无论开关状态都先做强校验；非法一律 400。
+		if body.Budget != nil {
+			if berr := budget.Validate(body.Budget); berr != nil {
+				httpWriteErr(w, http.StatusBadRequest, "invalid budget: "+berr.Error(), "invalid_input")
+				return
+			}
 		}
 		mode := body.Mode
 		if mode == "" {
@@ -340,6 +348,9 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 			httpWriteErr(w, http.StatusBadRequest, "timeoutSec must be >= 0", "invalid_input")
 			return
 		}
+		if body.Budget != nil && !budget.Enabled() {
+			m.logf("remotecontrol: budget_ignored_by_flag session=%s", entry.sid)
+		}
 		// 浏览器刷新/导航/关闭页面断开连接时，取消请求必须仍然执行完成。
 		execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 		defer cancelExec()
@@ -353,6 +364,7 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 				Source:         body.Source,
 				TimeoutSec:     body.TimeoutSec,
 				ExpectedTurnID: body.ExpectedTurnID,
+				Budget:         body.Budget,
 			})
 			if ierr != nil {
 				switch {

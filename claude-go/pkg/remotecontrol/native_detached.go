@@ -268,6 +268,7 @@ func detachedLoadSessionStateFile(stateDir, sid string) (*PersistedState, error)
 	if err := json.Unmarshal(b, &st); err != nil {
 		return nil, err
 	}
+	sanitizePersistedBudgets(&st)
 	return &st, nil
 }
 
@@ -512,12 +513,21 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	// run 级累计 token 预算闸门（不写引擎单次输出 maxTokens）。
 	var budgetProbe runBudgetProbe
 	restoreBudget := func() {}
-	if runMaxTokens > 0 && sm != nil {
+	if budget.Enabled() && turnBudget != nil && sm != nil {
+		if sess := sm.Get(h.sessionID); sess != nil && sess.Engine != nil {
+			restoreBudget, budgetProbe = replaceNativeRunBudget(sess.Engine, runMaxTokens, true)
+		}
+	} else if runMaxTokens > 0 && sm != nil {
 		if sess := sm.Get(h.sessionID); sess != nil && sess.Engine != nil {
 			restoreBudget, budgetProbe = installNativeRunBudget(sess.Engine, runMaxTokens)
 		}
 	}
 	defer restoreBudget()
+	// 同 native.go：本回合预算/墙钟/token 闸门已由 detached runner 应用，标记 ctx
+	// 让 ReserveAndRunStream 不重复解析或覆盖本回合覆盖项。
+	if budget.Enabled() && turnBudget != nil {
+		budgetCtx = feishu.MarkTurnBudgetApplied(budgetCtx)
+	}
 
 	blocks, promptText := nativeBuildPromptBlocks(item)
 	var replyTextDelta strings.Builder

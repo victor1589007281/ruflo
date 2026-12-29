@@ -305,6 +305,89 @@ func MergePriority(layers ...*Contract) (*Contract, error) {
 	return out, nil
 }
 
+func isLegacyOverLimit(field string, v int) bool {
+	switch field {
+	case "wallTimeoutSec":
+		return v > MaxWallTimeoutSec
+	case "maxTurns":
+		return v > MaxMaxTurns
+	case "maxTokens":
+		return v > MaxMaxTokens
+	default:
+		return false
+	}
+}
+
+// SanitizeLegacyContract 深拷贝旧落盘/旧平铺预算并归一旧平铺越界/零值语义：
+// bound>max 转为 unlimited；bounded 且 value<=0 转为 inherit；inherit/unlimited 剥除 value。
+// 非法的 mode / 负数边界保持原样，交由 Validate 报错。绝不修改入参。
+func SanitizeLegacyContract(c *Contract) *Contract {
+	if c == nil {
+		return nil
+	}
+	out := *c
+	out.WallTimeoutSec = sanitizeLegacyBound(c.WallTimeoutSec, "wallTimeoutSec")
+	out.MaxTurns = sanitizeLegacyBound(c.MaxTurns, "maxTurns")
+	out.MaxTokens = sanitizeLegacyBound(c.MaxTokens, "maxTokens")
+	if c.Effective != nil {
+		eff := *c.Effective
+		if eff.WallTimeoutSec != nil {
+			v := *eff.WallTimeoutSec
+			eff.WallTimeoutSec = &v
+		}
+		if eff.MaxTurns != nil {
+			v := *eff.MaxTurns
+			eff.MaxTurns = &v
+		}
+		if eff.MaxTokens != nil {
+			v := *eff.MaxTokens
+			eff.MaxTokens = &v
+		}
+		out.Effective = &eff
+	}
+	if out.SchemaVersion == 0 {
+		out.SchemaVersion = 1
+	}
+	return &out
+}
+
+func sanitizeLegacyBound(b Bound, field string) Bound {
+	switch b.Mode {
+	case ModeInherit, ModeUnlimited:
+		return Bound{Mode: b.Mode}
+	case ModeBounded:
+		if b.Value == nil {
+			return Bound{Mode: ModeBounded}
+		}
+		v := *b.Value
+		if v <= 0 {
+			return Inherit()
+		}
+		if isLegacyOverLimit(field, v) {
+			return Unlimited()
+		}
+		return Bounded(v)
+	case "":
+		return Inherit()
+	default:
+		return b
+	}
+}
+
+// MergePriorityLegacy 与 MergePriority 相同，但先把各层视为旧落盘/旧平铺配置做兼容归一
+// （越界正整数 → unlimited、bounded<=0 → inherit），再严格校验合并。
+// 仅供历史持久化状态、旧平铺字段与内部默认层使用；显式 HTTP/API 入参仍走 MergePriority/Validate。
+func MergePriorityLegacy(layers ...*Contract) (*Contract, error) {
+	compat := make([]*Contract, 0, len(layers))
+	for _, l := range layers {
+		if l == nil {
+			continue
+		}
+		compat = append(compat, SanitizeLegacyContract(l))
+	}
+	return MergePriority(compat...)
+}
+
 // ComputeEffective 由契约自身的三态字段计算 Effective（inherit/unlimited 投影为 nil）。
 func (c *Contract) ComputeEffective() Effective {
 	var eff Effective
@@ -373,6 +456,18 @@ func FromLegacyInt(v int) (Bound, error) {
 	return Bounded(v), nil
 }
 
+// FromLegacyIntCompat 旧平铺整数兼容投影：0/负数 → inherit（负数不表示无限），
+// 正整数超过该字段契约上限时视为旧配置的「事实无限」并归一为 unlimited。
+func FromLegacyIntCompat(v int, field string) Bound {
+	if v <= 0 {
+		return Inherit()
+	}
+	if isLegacyOverLimit(field, v) {
+		return Unlimited()
+	}
+	return Bounded(v)
+}
+
 // LegacyFromInts 旧平铺字段转换为 Contract（§3.2.2/G1）。
 // 参数顺序 maxTurns, timeoutSec, maxTokens；source 为空时默认 SourceAPIRequest。
 // 0 投影为 inherit 而非 unlimited；任一参数为负数直接返回错误（API 层映射 400）。
@@ -383,21 +478,21 @@ func LegacyFromInts(maxTurns, timeoutSec, maxTokens int, source string) (*Contra
 // LegacyFromIntsWithUnlimited 同 LegacyFromInts，额外支持 §3.2.2 显式 maxTurnsUnlimited=true 便捷键：
 // 仅当 maxTurns == 0 且 maxTurnsUnlimited == true 时把 maxTurns 解释为显式 unlimited。
 func LegacyFromIntsWithUnlimited(maxTurns, timeoutSec, maxTokens int, maxTurnsUnlimited bool, source string) (*Contract, error) {
-	mt, err := FromLegacyInt(maxTurns)
-	if err != nil {
-		return nil, fmt.Errorf("maxTurns: %w", err)
+	if maxTurns < 0 {
+		return nil, fmt.Errorf("maxTurns: %w", fmt.Errorf("budget: 旧平铺字段不允许负数 %d（负数既不表示默认也不表示无限）", maxTurns))
 	}
+	if timeoutSec < 0 {
+		return nil, fmt.Errorf("timeoutSec: %w", fmt.Errorf("budget: 旧平铺字段不允许负数 %d（负数既不表示默认也不表示无限）", timeoutSec))
+	}
+	if maxTokens < 0 {
+		return nil, fmt.Errorf("maxTokens: %w", fmt.Errorf("budget: 旧平铺字段不允许负数 %d（负数既不表示默认也不表示无限）", maxTokens))
+	}
+	mt := FromLegacyIntCompat(maxTurns, "maxTurns")
 	if maxTurnsUnlimited && maxTurns == 0 {
 		mt = Unlimited()
 	}
-	to, err := FromLegacyInt(timeoutSec)
-	if err != nil {
-		return nil, fmt.Errorf("timeoutSec: %w", err)
-	}
-	mk, err := FromLegacyInt(maxTokens)
-	if err != nil {
-		return nil, fmt.Errorf("maxTokens: %w", err)
-	}
+	to := FromLegacyIntCompat(timeoutSec, "wallTimeoutSec")
+	mk := FromLegacyIntCompat(maxTokens, "maxTokens")
 	c := &Contract{
 		SchemaVersion:  1,
 		WallTimeoutSec: to,
@@ -489,24 +584,65 @@ func FormatBudgetError(effective *Effective, cause error) string {
 }
 
 // EffectiveBudgetText 渲染与真实生效预算一致的提示词文案（§3.2.5 第 3 条、§6.3.3 roleBudgetConstraintText 统一口径）。
-// 优先读取 c.Effective，未冻结时实时计算；source 缺省显示 platform_default。
+// 区分三态：unlimited 如实声明不设固定上限；inherit 如实说明继承上游/执行器默认（默认上限 40 轮），绝不冒充无限；
+// bounded 写明真实上限与来源。历史落盘越界值先做兼容归一；契约缺失或非法时如实说明走默认兜底而不是宣称无限。
 func EffectiveBudgetText(c *Contract) string {
-	var eff Effective
-	source := SourcePlatformDefault
-	if c != nil {
-		eff = c.ComputeEffective()
-		if c.Effective != nil {
-			eff = *c.Effective
+	if c == nil {
+		return "本轮未声明预算契约，模型轮数与资源预算继承上游或执行器默认兜底（默认上限 40 轮）；请合理规划并在接近上限前输出完整结论。"
+	}
+	base := SanitizeLegacyContract(c)
+	if err := base.Validate(); err != nil {
+		return "本轮预算契约无效，已按执行器默认兜底执行（默认上限 40 轮）；请合理规划并在接近上限前输出完整结论。"
+	}
+	source := base.Source
+	if source == "" {
+		source = SourcePlatformDefault
+	}
+	parts := make([]string, 0, 5)
+	switch base.MaxTurns.Mode {
+	case ModeUnlimited:
+		parts = append(parts, "本轮模型轮数不设固定上限")
+	case ModeBounded:
+		if base.MaxTurns.Value != nil {
+			parts = append(parts, fmt.Sprintf("本轮模型轮数预算上限为 %d 轮（来源：%s）", *base.MaxTurns.Value, source))
+		} else {
+			parts = append(parts, "本轮模型轮数预算继承上游或执行器默认（默认上限 40 轮）")
 		}
-		if c.Source != "" {
-			source = c.Source
+	default:
+		parts = append(parts, "本轮模型轮数预算继承上游或执行器默认（默认上限 40 轮）")
+	}
+	switch base.WallTimeoutSec.Mode {
+	case ModeUnlimited:
+		parts = append(parts, "本轮墙钟超时显式不设固定上限")
+	case ModeBounded:
+		sec := 0
+		if base.WallTimeoutSec.Value != nil {
+			sec = *base.WallTimeoutSec.Value
+		} else if base.Effective != nil && base.Effective.WallTimeoutSec != nil {
+			sec = int(*base.Effective.WallTimeoutSec)
+		}
+		if sec > 0 {
+			parts = append(parts, fmt.Sprintf("请在预算墙钟（约 %d 秒）内完成", sec))
+		}
+	default:
+		if base.Effective != nil && base.Effective.WallTimeoutSec != nil && *base.Effective.WallTimeoutSec > 0 {
+			parts = append(parts, fmt.Sprintf("请在继承的预算墙钟（约 %d 秒）内完成", *base.Effective.WallTimeoutSec))
+		} else {
+			parts = append(parts, "本轮墙钟超时继承上游或执行器默认")
 		}
 	}
-	if eff.MaxTurns == nil {
-		if eff.WallTimeoutSec != nil {
-			return fmt.Sprintf("本轮模型轮数不设固定上限；请在预算墙钟（约 %d 秒）内完成并输出完整结论，避免无意义重复调用工具。", *eff.WallTimeoutSec)
+	switch base.MaxTokens.Mode {
+	case ModeUnlimited:
+		parts = append(parts, "本轮单次运行 token 预算不设固定上限")
+	case ModeBounded:
+		if base.MaxTokens.Value != nil {
+			parts = append(parts, fmt.Sprintf("本轮单次运行 token 预算上限为 %d", *base.MaxTokens.Value))
+		} else {
+			parts = append(parts, "本轮单次运行 token 预算继承上游或执行器默认")
 		}
-		return "本轮模型轮数不设固定上限；请在预算墙钟内完成并输出完整结论，避免无意义重复调用工具。"
+	default:
+		parts = append(parts, "本轮单次运行 token 预算继承上游或执行器默认")
 	}
-	return fmt.Sprintf("本轮模型轮数预算上限为 %d 轮（来源：%s）；接近上限时请优先整理已有证据并输出完整报告，不要开启新的分支探索。", *eff.MaxTurns, source)
+	parts = append(parts, "请合理规划并在接近上限前整理已有证据输出完整结论，避免无意义重复调用工具")
+	return strings.Join(parts, "；") + "。"
 }

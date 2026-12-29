@@ -75,16 +75,18 @@ func cloneBudgetContract(c *budget.Contract) *budget.Contract {
 	return &out
 }
 
-// normalizeBudgetCopy 归一预算副本（剥离 inherit/unlimited 的 Value，补 SchemaVersion/Source），
-// 校验失败时退回深拷贝原值，绝不修改调用方传入的指针。
+// normalizeBudgetCopy 归一预算副本（先做旧落盘兼容归一：越界平铺值→unlimited、零值→inherit，
+// 再剥离 inherit/unlimited 的 Value 并补 SchemaVersion/Source）；校验失败时退回兼容归一后的深拷贝，
+// 绝不修改调用方传入的指针。
 func normalizeBudgetCopy(c *budget.Contract) *budget.Contract {
 	if c == nil {
 		return nil
 	}
-	if nb, err := budget.NormalizeAndValidate(c); err == nil {
+	san := budget.SanitizeLegacyContract(c)
+	if nb, err := budget.NormalizeAndValidate(san); err == nil {
 		return nb
 	}
-	return cloneBudgetContract(c)
+	return cloneBudgetContract(san)
 }
 
 // turnCancelReasonFields 从远端 turn 视图读取 camelCase / snake_case 别名。

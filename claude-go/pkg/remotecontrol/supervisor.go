@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/api"
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/termreason"
 )
 
@@ -881,8 +882,25 @@ func (r *supervisorRuntime) executeTurn(job supervisorTurnJob) {
 	r.activeTurnID = job.item.TurnID
 	r.mu.Unlock()
 
+	// BUDGET_CONTRACT_V1 开启时在回合边界解析并冻结本回合生效预算（claude-cli 同样遵守：
+	// bounded maxTurns→--max-turns，unlimited/inherit 省略参数；bounded wallTimeoutSec→WithTimeoutCause）。
+	var turnBudget *budget.Contract
+	var budgetErr error
+	if budget.Enabled() {
+		tb, berr := resolveTurnBudget(job.item.Budget, job.cfg)
+		if berr != nil {
+			budgetErr = berr
+		} else {
+			turnBudget = tb
+			job.item.Budget = tb
+		}
+	}
 	var res TurnRunResult
-	if r.opts.kind == "claude-cli" && r.cs != nil {
+	classifyCtx := turnCtx
+	cancelWall := func() {}
+	if budgetErr != nil {
+		res = TurnRunResult{Status: "failed", NumTurns: 1, ErrText: cliSanitizeLogLine(budgetErr.Error())}
+	} else if r.opts.kind == "claude-cli" && r.cs != nil {
 		cs := r.cs
 		cs.mu.Lock()
 		cs.opts.cfg = job.cfg
@@ -900,14 +918,25 @@ func (r *supervisorRuntime) executeTurn(job supervisorTurnJob) {
 		cs.setBridgeURL(bu)
 		// 确保 rc-mcp-server 的 token 文件已存在。
 		cs.ensureTokenFile()
+		runCtx := turnCtx
+		if dur, tc := nativeBudgetWallTimeout(turnBudget); dur > 0 {
+			runCtx, cancelWall = context.WithTimeoutCause(turnCtx, dur, tc)
+		}
 		var err error
-		res, err = cs.RunTurn(turnCtx, job.item)
+		res, err = cs.RunTurn(runCtx, job.item)
+		if runCtx.Err() != nil {
+			// 墙钟/预算超时已触发：保留带 cause 的 runCtx 供归类，释放推迟到归类之后。
+			classifyCtx = runCtx
+		} else {
+			cancelWall()
+		}
 		if err != nil && res.Status == "" {
 			res = TurnRunResult{Status: "failed", NumTurns: 0, ErrText: cliSanitizeLogLine(err.Error())}
 		}
 		if cancelReasonV1Enabled() && res.Status != "completed" {
 			// claude-cli 轨道同样走统一归因（itemCtx/turnCtx cause 优先于文本猜测）。
-			st, code, src, msg := termreason.ClassifyTurnEnd(turnCtx, err, termreason.TerminalInfo{
+			prevSource := res.CancelSource
+			st, code, src, msg := termreason.ClassifyTurnEnd(classifyCtx, err, termreason.TerminalInfo{
 				Status: res.Status, CancelReason: res.CancelReason, ErrText: res.ErrText,
 			})
 			if st != "" {
@@ -922,6 +951,10 @@ func (r *supervisorRuntime) executeTurn(job supervisorTurnJob) {
 			if msg != "" {
 				res.ErrText = cliSanitizeLogLine(msg)
 			}
+			// 保留 runner 已确定的具体预算来源与标准格式化文本（如 budget source=api_request）。
+			if prevSource != "" && res.CancelReason != "" && (turnCtx.Err() == nil || classifyCtx.Err() != nil) {
+				res.CancelSource = prevSource
+			}
 			res.TimedOut = code == termreason.TurnTimeout || code == termreason.WallTimeout
 		}
 	} else if r.nh != nil {
@@ -932,6 +965,7 @@ func (r *supervisorRuntime) executeTurn(job supervisorTurnJob) {
 	} else {
 		res = TurnRunResult{Status: "failed", NumTurns: 0, ErrText: "supervisor engine unavailable"}
 	}
+	cancelWall()
 
 	turnCancel(context.Canceled)
 	r.mu.Lock()

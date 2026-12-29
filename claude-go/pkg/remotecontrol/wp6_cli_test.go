@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/feishu"
+	"github.com/anthropic/claude-go/pkg/termreason"
 )
 
 // wp6_cli_test.go — Claude CLI stream-json 解析、argv/.mcp.json/resume 规则与离线假进程测试。
@@ -63,9 +65,10 @@ func wp6FakeClaudeMain(args []string) int {
 			meta := map[string]any{
 				"args": args,
 				"envFlags": map[string]bool{
-					"hasCLAUDECODE":        wp6EnvHas("CLAUDECODE"),
-					"hasCLAUDE_PID":        wp6EnvHas("CLAUDE_PID"),
-					"hasCLAUDE_SESSION_ID": wp6EnvHas("CLAUDE_CODE_SESSION_ID"),
+					"hasCLAUDECODE":            wp6EnvHas("CLAUDECODE"),
+					"hasCLAUDE_PID":            wp6EnvHas("CLAUDE_PID"),
+					"hasCLAUDE_SESSION_ID":     wp6EnvHas("CLAUDE_CODE_SESSION_ID"),
+					"hasCLAUDE_CODE_MAX_TURNS": wp6EnvHas("CLAUDE_CODE_MAX_TURNS"),
 				},
 			}
 			if b, err := json.Marshal(meta); err == nil {
@@ -157,6 +160,15 @@ func wp6FakeClaudeMain(args []string) int {
 				continue
 			}
 			switch {
+			case strings.HasPrefix(text, "MAXTURNS"):
+				writeObj(map[string]any{
+					"type":      "result",
+					"is_error":  true,
+					"subtype":   "error_max_turns",
+					"num_turns": 1,
+					"result":    "",
+					"errors":    []any{"Reached maximum number of turns (1)"},
+				})
 			case strings.HasPrefix(text, "HANG"):
 				hangActive = true
 				writeObj(map[string]any{
@@ -794,4 +806,146 @@ func TestWP6ClaudeCLISessionLiveHelper(t *testing.T) {
 	if err := cs.Dispose(ctx, true); err != nil {
 		t.Fatalf("second Dispose must be nil: %v", err)
 	}
+}
+
+func TestWP6ClaudeCLIBudgetContractArgsEnvAndResult(t *testing.T) {
+	r3SetFlags(t, true, true, false)
+	storeDir := t.TempDir()
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GO_WANT_HELPER_PROCESS", "1")
+	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("CLAUDE_CODE_MAX_TURNS", "99")
+	metaPath := filepath.Join(storeDir, "child-meta.json")
+	t.Setenv("WP6_FAKE_CLAUDE_META", metaPath)
+
+	sid := wp6TestSID("wp6bud")
+	cwd := t.TempDir()
+	tokenFile := filepath.Join(storeDir, sid+".bridge.token")
+	bu := "http://127.0.0.1:34567"
+	// 纯参数/环境判定：bounded 才传 --max-turns，unlimited/inherit 省略参数。
+	bounded := r3BoundedBudget(budget.SourceAPIRequest, 7, -1, -1)
+	unlim := r3BoundedBudget(budget.SourceAPIRequest, 0, -1, -1)
+	if got := cliDesiredMaxTurns(SessionConfig{}, bounded); got != 7 {
+		t.Fatalf("bounded desired max turns = %d want 7", got)
+	}
+	if got := cliDesiredMaxTurns(SessionConfig{}, unlim); got != 0 {
+		t.Fatalf("unlimited desired max turns = %d want 0", got)
+	}
+	if got := cliDesiredMaxTurns(SessionConfig{}, budget.New(budget.SourceAPIRequest)); got != 0 {
+		t.Fatalf("inherit desired max turns = %d want 0", got)
+	}
+	argsB, err := cliBuildArgsWithMaxTurns(SessionConfig{PermMode: "default", Model: "m"}, cwd, sid, storeDir, "/tmp/mcp.json", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := wp6FindArgValue(argsB, "--max-turns"); !ok || v != "7" {
+		t.Fatalf("bounded args missing --max-turns 7: %v", argsB)
+	}
+	argsU, _ := cliBuildArgsWithMaxTurns(SessionConfig{PermMode: "default", Model: "m"}, cwd, sid, storeDir, "/tmp/mcp.json", 0)
+	if wp6HasArg(argsU, "--max-turns") {
+		t.Fatalf("unlimited args must omit --max-turns: %v", argsU)
+	}
+	env := cliChildEnv()
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "CLAUDE_CODE_MAX_TURNS=") {
+			t.Fatalf("child env must strip inherited CLAUDE_CODE_MAX_TURNS: %q", kv)
+		}
+	}
+
+	cs := cliNewSession(cliSessionOpts{
+		sessionID:  sid,
+		storeDir:   storeDir,
+		cfg:        SessionConfig{PermMode: "default", Model: "wp6-budget-model", Cwd: cwd, Budget: bounded},
+		binPath:    os.Args[0],
+		extraArgs:  []string{"-test.run=TestWP6HelperProcess", "--", "fake-claude"},
+		tokenFile:  tokenFile,
+		bridgeURL:  bu,
+		mcpBinPath: "/tmp/wp6-fake-bin/claude-go",
+	})
+	defer func() { _ = cs.Dispose(context.Background(), true) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := cs.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	wp6WaitFor(t, 3*time.Second, func() bool { _, _, err := wp6ReadMetaArgs(metaPath); return err == nil }, "initial meta")
+	args1, envFlags1, err := wp6ReadMetaArgs(metaPath)
+	if err != nil || wp6FindArgValueValue(args1, "--max-turns") != "7" {
+		t.Fatalf("initial spawn args missing --max-turns 7: %v err=%v", args1, err)
+	}
+	if envFlags1["hasCLAUDE_CODE_MAX_TURNS"] {
+		t.Fatalf("initial spawn leaked CLAUDE_CODE_MAX_TURNS env: %v", envFlags1)
+	}
+	res1, err := cs.RunTurn(ctx, OutboxItem{TurnID: "tb-1", ItemID: "ib-1", Text: "hello bounded"})
+	if err != nil || res1.Status != "completed" {
+		t.Fatalf("bounded turn = %+v err=%v", res1, err)
+	}
+	pid1, _ := cs.HealthPid()
+
+	// 下一回合显式 unlimited：回合边界重启子进程，参数省略 --max-turns（并带 --resume）。
+	uuidForResume := cliResumeUUID(storeDir, sid)
+	bucketDir := filepath.Join(homeDir, ".claude", "projects", cliEscapeCwd(cwd))
+	if err := os.MkdirAll(bucketDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bucketDir, uuidForResume+".jsonl"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(metaPath)
+	resU, err := cs.RunTurn(ctx, OutboxItem{TurnID: "tb-2", ItemID: "ib-2", Text: "hello unlimited", Budget: unlim})
+	if err != nil || resU.Status != "completed" {
+		t.Fatalf("unlimited turn = %+v err=%v", resU, err)
+	}
+	pid2, alive := cs.HealthPid()
+	if !alive || pid2 == pid1 {
+		t.Fatalf("expected respawn on budget change: pid1=%d pid2=%d", pid1, pid2)
+	}
+	args2, _, err := wp6ReadMetaArgs(metaPath)
+	if err != nil {
+		t.Fatalf("meta after budget respawn: %v", err)
+	}
+	if wp6HasArg(args2, "--max-turns") {
+		t.Fatalf("unlimited respawn must omit --max-turns: %v", args2)
+	}
+	if len(args2) < 2 || args2[len(args2)-2] != "--resume" || args2[len(args2)-1] != uuidForResume {
+		t.Fatalf("respawn args tail wrong: %v", args2)
+	}
+
+	// CLI result subtype error_max_turns → failed + max_turns 归因。
+	oneTurn := r3BoundedBudget(budget.SourceAPIRequest, 1, -1, -1)
+	_ = os.Remove(metaPath)
+	resMax, err := cs.RunTurn(ctx, OutboxItem{TurnID: "tb-3", ItemID: "ib-3", Text: "MAXTURNS now", Budget: oneTurn})
+	if err != nil {
+		t.Fatalf("maxturns turn err: %v", err)
+	}
+	if resMax.Status != "failed" || resMax.CancelReason != string(termreason.MaxTurns) {
+		t.Fatalf("max_turns result = %+v want failed/max_turns", resMax)
+	}
+	if !strings.Contains(resMax.ErrText, "max_turns_exhausted:1") {
+		t.Fatalf("max_turns ErrText = %q", resMax.ErrText)
+	}
+	args3, _, _ := wp6ReadMetaArgs(metaPath)
+	if v, ok := wp6FindArgValue(args3, "--max-turns"); !ok || v != "1" {
+		t.Fatalf("bounded=1 respawn missing --max-turns 1: %v", args3)
+	}
+
+	// 回合 context 超时 → failed + turn_timeout + TimedOut，且停止仍运行的子进程。
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer shortCancel()
+	resTO, err := cs.RunTurn(shortCtx, OutboxItem{TurnID: "tb-4", ItemID: "ib-4", Text: "HANG timeout", Budget: unlim})
+	if err != nil {
+		t.Fatalf("timeout turn err: %v", err)
+	}
+	if resTO.Status != "failed" || resTO.CancelReason != string(termreason.TurnTimeout) || !resTO.TimedOut {
+		t.Fatalf("timeout result = %+v want failed/turn_timeout/timedOut", resTO)
+	}
+	if _, alive := cs.HealthPid(); alive {
+		t.Fatal("timeout turn should stop still-running claude process")
+	}
+}
+
+func wp6FindArgValueValue(args []string, flagName string) string {
+	v, _ := wp6FindArgValue(args, flagName)
+	return v
 }

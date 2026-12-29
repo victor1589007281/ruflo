@@ -2418,6 +2418,13 @@ func (sm *SessionManager) runSessionMessage(ctx context.Context, session *Sessio
 		sm.configureSessionTools(session, resolveSessionToolProfile(userText))
 	}
 
+	ctx, restoreBudget, berr := sm.applySessionTurnBudget(ctx, session)
+	if berr != nil {
+		runErr = berr
+		return "", berr
+	}
+	defer restoreBudget()
+
 	ch := session.Engine.SubmitMessage(ctx, userText)
 
 	var response string
@@ -2426,6 +2433,14 @@ func (sm *SessionManager) runSessionMessage(ctx context.Context, session *Sessio
 		if text != "" {
 			response += text
 		}
+	}
+	maxTurnsCfg := 0
+	if session.Engine.Config != nil {
+		maxTurnsCfg = session.Engine.Config.MaxTurns
+	}
+	if termErr := resolveStreamRunError(ctx.Err(), session.Engine.LastTerminal(), maxTurnsFallbackForRun(ctx, maxTurnsCfg), nil); termErr != nil {
+		runErr = termErr
+		return response, termErr
 	}
 
 	if response == "" {
@@ -2453,7 +2468,6 @@ func (sm *SessionManager) runSessionMessage(ctx context.Context, session *Sessio
 		sm.dreamer.AfterQuery(ctx)
 	}
 
-	_ = runErr // 走到这里就是成功, deferred endRun 会写 runSpanStatusOK
 	return response, nil
 }
 
@@ -2514,6 +2528,13 @@ func (sm *SessionManager) runSessionMessageStreamWithBlocks(ctx context.Context,
 		sm.configureSessionTools(session, resolveSessionToolProfile(userText))
 	}
 
+	ctx, restoreBudget, berr := sm.applySessionTurnBudget(ctx, session)
+	if berr != nil {
+		runErr = berr
+		return "", berr
+	}
+	defer restoreBudget()
+
 	var streamCh <-chan types.StreamEvent
 	if len(extraBlocks) > 0 {
 		streamCh = session.Engine.SubmitStreamBlocks(ctx, userText, extraBlocks)
@@ -2546,7 +2567,7 @@ func (sm *SessionManager) runSessionMessageStreamWithBlocks(ctx context.Context,
 	if session.Engine.Config != nil {
 		maxTurnsCfg = session.Engine.Config.MaxTurns
 	}
-	runErr = resolveStreamRunError(ctx.Err(), session.Engine.LastTerminal(), maxTurnsCfg, streamErr)
+	runErr = resolveStreamRunError(ctx.Err(), session.Engine.LastTerminal(), maxTurnsFallbackForRun(ctx, maxTurnsCfg), streamErr)
 	if runErr != nil {
 		// out 部分文本照常返回，让调用方保存部分回复并标记 failed。
 		return out, runErr
