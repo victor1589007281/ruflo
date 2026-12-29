@@ -308,14 +308,15 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 			return
 		}
 		var body struct {
-			Mode           string           `json:"mode"`
-			Text           string           `json:"text"`
-			TurnKey        string           `json:"turnKey"`
-			Reason         string           `json:"reason"`
-			Source         string           `json:"source"`
-			TimeoutSec     int              `json:"timeoutSec"`
-			ExpectedTurnID string           `json:"expectedTurnId"`
-			Budget         *budget.Contract `json:"budget"`
+			Mode           string              `json:"mode"`
+			Text           string              `json:"text"`
+			TurnKey        string              `json:"turnKey"`
+			Reason         string              `json:"reason"`
+			Source         string              `json:"source"`
+			TimeoutSec     int                 `json:"timeoutSec"`
+			ExpectedTurnID string              `json:"expectedTurnId"`
+			Budget         *budget.Contract    `json:"budget"`
+			ExplicitBudget *ExplicitTurnBudget `json:"explicitBudget"`
 		}
 		if !httpDecodeBody(w, r, &body, true) {
 			return
@@ -326,6 +327,10 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 				httpWriteErr(w, http.StatusBadRequest, "invalid budget: "+berr.Error(), "invalid_input")
 				return
 			}
+		}
+		if berr := validateExplicitTurnBudget(body.ExplicitBudget); berr != nil {
+			httpWriteSentinelErr(w, berr)
+			return
 		}
 		mode := body.Mode
 		if mode == "" {
@@ -365,6 +370,7 @@ func (m *Manager) HandleRC(w http.ResponseWriter, r *http.Request, sessionID str
 				TimeoutSec:     body.TimeoutSec,
 				ExpectedTurnID: body.ExpectedTurnID,
 				Budget:         body.Budget,
+				ExplicitBudget: body.ExplicitBudget,
 			})
 			if ierr != nil {
 				switch {
@@ -656,11 +662,13 @@ func httpHandleMessages(w http.ResponseWriter, r *http.Request, m *Manager, entr
 		return
 	}
 	var body struct {
-		Text        string           `json:"text"`
-		TurnKey     string           `json:"turnKey"`
-		Attachments []Attachment     `json:"attachments"`
-		PreApprove  []AllowRule      `json:"preApprove"`
-		Budget      *budget.Contract `json:"budget"`
+		Text           string              `json:"text"`
+		TurnKey        string              `json:"turnKey"`
+		Attachments    []Attachment        `json:"attachments"`
+		PreApprove     []AllowRule         `json:"preApprove"`
+		Budget         *budget.Contract    `json:"budget"`
+		Source         string              `json:"source,omitempty"`
+		ExplicitBudget *ExplicitTurnBudget `json:"explicitBudget,omitempty"`
 	}
 	if !httpDecodeBody(w, r, &body, false) {
 		return
@@ -680,11 +688,18 @@ func httpHandleMessages(w http.ResponseWriter, r *http.Request, m *Manager, entr
 			return
 		}
 	}
+	if berr := validateExplicitTurnBudget(body.ExplicitBudget); berr != nil {
+		httpWriteSentinelErr(w, berr)
+		return
+	}
 	var (
 		res *PostMessageResult
 		err error
 	)
-	if body.Budget != nil && budget.Enabled() {
+	opts := PostMessageOptions{Source: body.Source, ExplicitBudget: body.ExplicitBudget}
+	if ope, ok := entry.te.(OptionsPostMessageEngine); ok && (body.Source != "" || body.ExplicitBudget != nil || (body.Budget != nil && budget.Enabled())) {
+		res, err = ope.PostMessageWithOptions(r.Context(), body.Text, body.TurnKey, body.Attachments, body.PreApprove, body.Budget, opts)
+	} else if body.Budget != nil && budget.Enabled() {
 		if bpe, ok := entry.te.(BudgetPostMessageEngine); ok {
 			res, err = bpe.PostMessageWithBudget(r.Context(), body.Text, body.TurnKey, body.Attachments, body.PreApprove, body.Budget)
 		} else {

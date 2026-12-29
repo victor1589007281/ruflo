@@ -474,6 +474,10 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	if berr != nil {
 		return TurnRunResult{Status: "failed", NumTurns: 1, ErrText: cliSanitizeLogLine(berr.Error())}
 	}
+	eb := item.ExplicitBudget
+	if err := validateExplicitTurnBudget(eb); err != nil {
+		return TurnRunResult{Status: "failed", NumTurns: 1, ErrText: cliSanitizeLogLine(err.Error())}
+	}
 
 	ov := engine.RunOverrides{
 		Model:                   model,
@@ -490,6 +494,7 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	} else if cfg.MaxTurns > 0 {
 		ov.MaxTurns = cfg.MaxTurns
 	}
+	applyExplicitTurnBudgetRunOverrides(&ov, eb)
 	if interactor != nil {
 		ov.Interactor = interactor
 	}
@@ -505,7 +510,7 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	// 预算墙钟（wallTimeoutSec）通过 WithTimeoutCause 传导，归因 turn_timeout。
 	budgetCtx := runCtx
 	cancelBudgetTimeout := func() {}
-	if dur, tc := nativeBudgetWallTimeout(turnBudget); dur > 0 {
+	if dur, tc := nativeTurnWallTimeout(turnBudget, eb); dur > 0 {
 		budgetCtx, cancelBudgetTimeout = context.WithTimeoutCause(runCtx, dur, tc)
 	}
 	defer cancelBudgetTimeout()
@@ -513,7 +518,18 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	// run 级累计 token 预算闸门（不写引擎单次输出 maxTokens）。
 	var budgetProbe runBudgetProbe
 	restoreBudget := func() {}
-	if budget.Enabled() && turnBudget != nil && sm != nil {
+	if limit, clear, apply := nativeExplicitTokenGate(eb); apply {
+		if sm != nil {
+			if sess := sm.Get(h.sessionID); sess != nil && sess.Engine != nil {
+				restoreBudget, budgetProbe = replaceNativeRunBudget(sess.Engine, limit, clear)
+				if clear {
+					runMaxTokens = 0
+				} else {
+					runMaxTokens = limit
+				}
+			}
+		}
+	} else if budget.Enabled() && turnBudget != nil && sm != nil {
 		if sess := sm.Get(h.sessionID); sess != nil && sess.Engine != nil {
 			restoreBudget, budgetProbe = replaceNativeRunBudget(sess.Engine, runMaxTokens, true)
 		}
@@ -525,7 +541,7 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	defer restoreBudget()
 	// 同 native.go：本回合预算/墙钟/token 闸门已由 detached runner 应用，标记 ctx
 	// 让 ReserveAndRunStream 不重复解析或覆盖本回合覆盖项。
-	if budget.Enabled() && turnBudget != nil {
+	if eb != nil || (budget.Enabled() && turnBudget != nil) {
 		budgetCtx = feishu.MarkTurnBudgetApplied(budgetCtx)
 	}
 
@@ -619,7 +635,7 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 	if strings.TrimSpace(reply) == "" {
 		reply = replyTextDelta.String()
 	}
-	if cancelReasonV1Enabled() {
+	if cancelReasonV1Enabled() || eb != nil {
 		h.mu.Lock()
 		localReason := h.cancelLocalReason
 		h.mu.Unlock()
@@ -638,7 +654,7 @@ func (h *detachedNativeHost) RunTurn(ctx context.Context, item OutboxItem, cfg S
 		if err == nil {
 			baseStatus = "completed"
 		}
-		out := classifyNativeOutcomeV1(budgetCtx, runCtx, localReason, err, TurnRunResult{
+		out := classifyNativeExplicitOutcome(eb, budgetCtx, runCtx, localReason, err, TurnRunResult{
 			Reply:    reply,
 			NumTurns: numTurns,
 			Status:   baseStatus,

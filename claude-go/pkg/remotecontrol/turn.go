@@ -73,6 +73,7 @@ type TurnController struct {
 	currentItemID      string
 	turnStartedAt      time.Time
 	turnRunID          string
+	currentItemSource  string
 	interruptRequested bool
 	interruptMode      string
 	handingOff         bool
@@ -364,6 +365,14 @@ func (t *TurnController) PostMessage(ctx context.Context, text string, turnKey s
 
 // PostMessageWithBudget 与 PostMessage 相同，额外支持单回合三态预算覆盖（BUDGET_CONTRACT_V1 开启时生效）。
 func (t *TurnController) PostMessageWithBudget(ctx context.Context, text string, turnKey string, attachments []Attachment, preApprove []AllowRule, turnBudget *budget.Contract) (*PostMessageResult, error) {
+	return t.PostMessageWithOptions(ctx, text, turnKey, attachments, preApprove, turnBudget, PostMessageOptions{})
+}
+
+// PostMessageWithOptions 投递一条 outbox 消息：
+//   - opts.Source 标记来源（"interactive" | "schedule" | "goal"），空视为 interactive；泵选队时交互类优先于 schedule 类；
+//   - opts.ExplicitBudget 单回合显式预算覆盖：无论 BUDGET_CONTRACT_V1 开关状态都校验并落到 OutboxItem.ExplicitBudget；
+//   - turnBudget（legacy budget 契约）仍仅在 BUDGET_CONTRACT_V1 开启时写入 OutboxItem.Budget。
+func (t *TurnController) PostMessageWithOptions(ctx context.Context, text string, turnKey string, attachments []Attachment, preApprove []AllowRule, turnBudget *budget.Contract, opts PostMessageOptions) (*PostMessageResult, error) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" && len(attachments) == 0 {
 		return nil, fmt.Errorf("%w: empty message", ErrInvalidInput)
@@ -376,7 +385,11 @@ func (t *TurnController) PostMessageWithBudget(ctx context.Context, text string,
 			return nil, fmt.Errorf("%w: invalid budget: %v", ErrInvalidInput, err)
 		}
 	}
+	if err := validateExplicitTurnBudget(opts.ExplicitBudget); err != nil {
+		return nil, err
+	}
 	budgetOn := budget.Enabled() && turnBudget != nil
+	itemSource := normalizeItemSource(opts.Source)
 	if t.isDisposed() {
 		return nil, fmt.Errorf("%w: turn controller disposed", ErrConflict)
 	}
@@ -436,13 +449,15 @@ func (t *TurnController) PostMessageWithBudget(ctx context.Context, text string,
 		}
 
 		item := OutboxItem{
-			ItemID:      turnRandID("it"),
-			TurnID:      turnRandID("turn"),
-			Text:        text,
-			TurnKey:     turnKey,
-			Attachments: append([]Attachment(nil), attachments...),
-			EnqueuedAt:  now,
-			Status:      "queued",
+			ItemID:         turnRandID("it"),
+			TurnID:         turnRandID("turn"),
+			Text:           text,
+			TurnKey:        turnKey,
+			Attachments:    append([]Attachment(nil), attachments...),
+			EnqueuedAt:     now,
+			Status:         "queued",
+			Source:         itemSource,
+			ExplicitBudget: cloneExplicitTurnBudget(opts.ExplicitBudget),
 		}
 		if budgetOn {
 			norm, err := budget.NormalizeAndValidate(turnBudget)
@@ -512,8 +527,42 @@ func (t *TurnController) PostMessageWithBudget(ctx context.Context, text string,
 			"text":     turnPreviewText(text, 512),
 		})
 		t.wakePump()
+		// 非定时（交互/目标）消息到达且当前正在跑定时任务回合：优雅取消该定时回合 ctx（不杀进程、不写 Interrupted），
+		// 串行泵在本回合退出后自动先跑排队的交互消息。re-check 与上下文捕获均在锁内完成，绝不误取消后来的新交互回合。
+		if !isScheduleSource(itemSource) && rcInteractivePreemptScheduleEnabled() {
+			t.preemptScheduleTurnIfRunning()
+		}
 	}
 	return &res, nil
+}
+
+// preemptScheduleTurnIfRunning 若当前正在执行的回合来源为 schedule，则取消该回合自身的 itemCtx（优雅抢占）。
+// 绝不设置 t.interruptRequested，因此 finalizeTurn 不会写 s.Interrupted / PhaseInterrupted，串行泵可自动继续消费队列。
+func (t *TurnController) preemptScheduleTurnIfRunning() {
+	t.mu.Lock()
+	if t.disposed || t.handingOff || !t.turnRunning || t.turnCancel == nil || !isScheduleSource(t.currentItemSource) {
+		t.mu.Unlock()
+		return
+	}
+	cancel := t.turnCancel
+	runner := t.runner
+	t.mu.Unlock()
+
+	cancel(&termreason.Cause{
+		Code:   termreason.ParentCancel,
+		Source: "interactive_preempt",
+		Detail: "interactive message preempted running schedule turn",
+	})
+	// detached 轨道的子进程不共享本进程的 itemCtx：额外通知子 supervisor 停止当前定时回合，
+	// 避免泵开始下一条交互回合时子进程仍在跑被抢占的旧回合。
+	if dp, ok := runner.(*detachedProxy); ok {
+		_ = dp.writeCommandLine(map[string]any{
+			"cmd":    "interrupt",
+			"mode":   "stop",
+			"reason": string(termreason.ParentCancel),
+			"source": "interactive_preempt",
+		})
+	}
 }
 
 func (t *TurnController) Inject(ctx context.Context, text string, messageID string) (bool, string, error) {
@@ -580,7 +629,7 @@ func (t *TurnController) Interrupt(ctx context.Context, mode string, text string
 	if normMode == "interrupt-and-send" {
 		// interrupt-and-send：新消息移到 outbox 队首（同 turnKey 或同文本去重移动而非复制）。
 		if strings.TrimSpace(text) != "" || turnKey != "" {
-			return t.queueHeadInterruptSend(ctx, text, turnKey, running, turnID, nil)
+			return t.queueHeadInterruptSend(ctx, text, turnKey, running, turnID, nil, PostMessageOptions{})
 		}
 	}
 
@@ -620,6 +669,9 @@ func (t *TurnController) InterruptWithReason(ctx context.Context, req InterruptR
 			return InterruptResult{}, fmt.Errorf("%w: invalid budget: %v", ErrInvalidInput, berr)
 		}
 	}
+	if err := validateExplicitTurnBudget(req.ExplicitBudget); err != nil {
+		return InterruptResult{}, err
+	}
 	code, source, err := normalizeInterruptReason(req)
 	if err != nil {
 		return InterruptResult{}, err
@@ -649,7 +701,7 @@ func (t *TurnController) InterruptWithReason(ctx context.Context, req InterruptR
 		t.mu.Unlock()
 		res := InterruptResult{Acked: true, AlreadyIdle: true, TurnID: currentID, Reason: string(code)}
 		if mode == "interrupt-and-send" && (strings.TrimSpace(req.Text) != "" || req.TurnKey != "") {
-			if qerr := t.queueHeadInterruptSend(ctx, req.Text, req.TurnKey, false, currentID, sendBudget); qerr != nil {
+			if qerr := t.queueHeadInterruptSend(ctx, req.Text, req.TurnKey, false, currentID, sendBudget, PostMessageOptions{Source: req.Source, ExplicitBudget: req.ExplicitBudget}); qerr != nil {
 				return InterruptResult{}, qerr
 			}
 		} else {
@@ -670,7 +722,7 @@ func (t *TurnController) InterruptWithReason(ctx context.Context, req InterruptR
 
 	if mode == "interrupt-and-send" {
 		if strings.TrimSpace(req.Text) != "" || req.TurnKey != "" {
-			if qerr := t.queueHeadInterruptSendWithCause(ctx, req.Text, req.TurnKey, true, currentID, cause, sendBudget); qerr != nil {
+			if qerr := t.queueHeadInterruptSendWithCause(ctx, req.Text, req.TurnKey, true, currentID, cause, sendBudget, PostMessageOptions{Source: req.Source, ExplicitBudget: req.ExplicitBudget}); qerr != nil {
 				return InterruptResult{}, qerr
 			}
 			return InterruptResult{Acked: true, TurnID: currentID, Reason: string(code)}, nil
@@ -692,14 +744,15 @@ func (t *TurnController) InterruptWithReason(ctx context.Context, req InterruptR
 	return InterruptResult{Acked: true, TurnID: currentID, Reason: string(code)}, nil
 }
 
-func (t *TurnController) queueHeadInterruptSend(ctx context.Context, text, turnKey string, running bool, ackTurnID string, sendBudget *budget.Contract) error {
+func (t *TurnController) queueHeadInterruptSend(ctx context.Context, text, turnKey string, running bool, ackTurnID string, sendBudget *budget.Contract, opts PostMessageOptions) error {
 	return t.queueHeadInterruptSendWithCause(ctx, text, turnKey, running, ackTurnID, &termreason.Cause{
 		Code: termreason.UserCancel, Source: termreason.DefaultSource(termreason.UserCancel),
-	}, sendBudget)
+	}, sendBudget, opts)
 }
 
-func (t *TurnController) queueHeadInterruptSendWithCause(ctx context.Context, text, turnKey string, running bool, ackTurnID string, cause *termreason.Cause, sendBudget *budget.Contract) error {
+func (t *TurnController) queueHeadInterruptSendWithCause(ctx context.Context, text, turnKey string, running bool, ackTurnID string, cause *termreason.Cause, sendBudget *budget.Contract, opts PostMessageOptions) error {
 	now := t.nowFn()
+	itemSource := normalizeItemSource(opts.Source)
 	var item OutboxItem
 	moved := false
 
@@ -729,18 +782,32 @@ func (t *TurnController) queueHeadInterruptSendWithCause(ctx context.Context, te
 				// 显式下发的新预算替换旧排队项（定时/会话默认）预算，避免交互轮继承旧限制。
 				item.Budget = budget.SanitizeLegacyContract(sendBudget)
 			}
+			if opts.ExplicitBudget != nil {
+				item.ExplicitBudget = cloneExplicitTurnBudget(opts.ExplicitBudget)
+			}
+			if itemSource != "" {
+				item.Source = itemSource
+			} else if normalizeItemSource(item.Source) == "" {
+				item.Source = "interactive"
+			}
 			s.Outbox = append(s.Outbox[:idx], s.Outbox[idx+1:]...)
 			s.Outbox = append([]OutboxItem{item}, s.Outbox...)
 			moved = true
 		} else {
+			src := itemSource
+			if src == "" {
+				src = "interactive"
+			}
 			item = OutboxItem{
-				ItemID:     turnRandID("it"),
-				TurnID:     turnRandID("turn"),
-				Text:       text,
-				TurnKey:    turnKey,
-				EnqueuedAt: now,
-				Status:     "queued",
-				Budget:     budget.SanitizeLegacyContract(sendBudget),
+				ItemID:         turnRandID("it"),
+				TurnID:         turnRandID("turn"),
+				Text:           text,
+				TurnKey:        turnKey,
+				EnqueuedAt:     now,
+				Status:         "queued",
+				Source:         src,
+				Budget:         budget.SanitizeLegacyContract(sendBudget),
+				ExplicitBudget: cloneExplicitTurnBudget(opts.ExplicitBudget),
 			}
 			s.Outbox = append([]OutboxItem{item}, s.Outbox...)
 			moved = true
@@ -757,7 +824,12 @@ func (t *TurnController) queueHeadInterruptSendWithCause(ctx context.Context, te
 				UpdatedAt: now,
 			}
 		}
+		if s.Interrupted != nil && !isScheduleSource(effectiveItemSource(item)) {
+			s.Interrupted = nil
+		}
 		if !s.Busy && s.Phase != PhaseInterrupted {
+			s.Phase = PhaseQueued
+		} else if !s.Busy && s.Interrupted == nil {
 			s.Phase = PhaseQueued
 		}
 	})
@@ -768,6 +840,7 @@ func (t *TurnController) queueHeadInterruptSendWithCause(ctx context.Context, te
 	t.mu.Lock()
 	r := t.runner
 	cancel := t.turnCancel
+	t.pumpReady = true
 	if running {
 		t.interruptRequested = true
 		t.interruptMode = "interrupt-and-send"
@@ -891,13 +964,7 @@ func (t *TurnController) pumpOnce(pumpCtx context.Context) bool {
 			}
 		}
 	} else {
-		itemIdx := -1
-		for i, it := range st.Outbox {
-			if it.Status == "queued" {
-				itemIdx = i
-				break
-			}
-		}
+		itemIdx := nextQueuedOutboxIndex(st.Outbox)
 		if itemIdx >= 0 {
 			item = st.Outbox[itemIdx]
 		}
@@ -920,6 +987,25 @@ func (t *TurnController) pumpOnce(pumpCtx context.Context) bool {
 	return t.runClaimedItem(pumpCtx, item, isAdopt)
 }
 
+// nextQueuedOutboxIndex 在 queued 项中选择下一条执行者：交互/goal 等非 schedule 类优先于 schedule 类（同类内保持 FIFO）。
+// 只影响「哪一条先跑」，不改变单串行泵「同一时刻最多一个回合在跑」的不变量。
+func nextQueuedOutboxIndex(outbox []OutboxItem) int {
+	firstSchedule := -1
+	for i, it := range outbox {
+		if it.Status != "queued" {
+			continue
+		}
+		if isScheduleSource(effectiveItemSource(it)) {
+			if firstSchedule < 0 {
+				firstSchedule = i
+			}
+			continue
+		}
+		return i
+	}
+	return firstSchedule
+}
+
 func (t *TurnController) runClaimedItem(pumpCtx context.Context, item OutboxItem, isAdopt bool) bool {
 	itemCtx, cancel := context.WithCancelCause(pumpCtx)
 	startedAt := t.nowFn()
@@ -939,6 +1025,7 @@ func (t *TurnController) runClaimedItem(pumpCtx context.Context, item OutboxItem
 	t.turnCancel = cancel
 	t.currentTurnID = item.TurnID
 	t.currentItemID = item.ItemID
+	t.currentItemSource = effectiveItemSource(item)
 	t.turnStartedAt = startedAt
 	t.turnRunID = ""
 	t.interruptRequested = false
@@ -954,6 +1041,7 @@ func (t *TurnController) runClaimedItem(pumpCtx context.Context, item OutboxItem
 		t.turnCancel = nil
 		t.currentTurnID = ""
 		t.currentItemID = ""
+		t.currentItemSource = ""
 		t.turnRunID = ""
 		t.interruptRequested = false
 		t.interruptMode = ""

@@ -919,7 +919,7 @@ func (r *supervisorRuntime) executeTurn(job supervisorTurnJob) {
 		// 确保 rc-mcp-server 的 token 文件已存在。
 		cs.ensureTokenFile()
 		runCtx := turnCtx
-		if dur, tc := nativeBudgetWallTimeout(turnBudget); dur > 0 {
+		if dur, tc := nativeTurnWallTimeout(turnBudget, job.item.ExplicitBudget); dur > 0 {
 			runCtx, cancelWall = context.WithTimeoutCause(turnCtx, dur, tc)
 		}
 		var err error
@@ -933,7 +933,7 @@ func (r *supervisorRuntime) executeTurn(job supervisorTurnJob) {
 		if err != nil && res.Status == "" {
 			res = TurnRunResult{Status: "failed", NumTurns: 0, ErrText: cliSanitizeLogLine(err.Error())}
 		}
-		if cancelReasonV1Enabled() && res.Status != "completed" {
+		if (cancelReasonV1Enabled() || job.item.ExplicitBudget != nil) && res.Status != "completed" {
 			// claude-cli 轨道同样走统一归因（itemCtx/turnCtx cause 优先于文本猜测）。
 			prevSource := res.CancelSource
 			st, code, src, msg := termreason.ClassifyTurnEnd(classifyCtx, err, termreason.TerminalInfo{
@@ -999,7 +999,7 @@ func (r *supervisorRuntime) executeTurn(job supervisorTurnJob) {
 		"status":   res.Status,
 		"error":    res.ErrText,
 	}
-	supervisorAttachAttributionFields(frame, res, cancelReasonV1Enabled())
+	supervisorAttachAttributionFields(frame, res, cancelReasonV1Enabled() || job.item.ExplicitBudget != nil)
 	tk, ik := supervisorTurnKeys(job.item)
 	r.mu.Lock()
 	for _, k := range []string{tk, ik} {

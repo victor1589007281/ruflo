@@ -49,7 +49,7 @@ func resolveTurnBudget(itemBudget *budget.Contract, cfg SessionConfig) (*budget.
 	if budgetMaxTurnsUnlimitedDefault() {
 		plat.MaxTurns = budget.Unlimited()
 	}
-	merged, err := budget.MergePriority(budget.SanitizeLegacyContract(itemBudget), budget.SanitizeLegacyContract(cfg.Budget), sessLegacy, plat)
+	merged, err := budget.MergePriorityLegacy(itemBudget, cfg.Budget, sessLegacy, plat)
 	if err != nil {
 		// 显式结构化入参（itemBudget / cfg.Budget）已在入口严格校验；此处失败只可能来自旧平铺
 		// cfg.MaxTurns / cfg.MaxTokens 正整数低于新契约下界（如历史 MaxTokens=1000），按旧平铺值宽松合并。
@@ -154,6 +154,141 @@ func nativeBudgetWallTimeout(b *budget.Contract) (time.Duration, *budget.Timeout
 		LimitSec: float64(sec),
 		Source:   b.Source,
 	}
+}
+
+// validateExplicitTurnBudget 校验 ExplicitTurnBudget（无论 BUDGET_CONTRACT_V1 开关状态都调用）：
+// 所有数值字段必须 >=0；Unlimited 布尔与正数同给时 Unlimited 优先（文档化语义，不算冲突）。
+func validateExplicitTurnBudget(b *ExplicitTurnBudget) error {
+	if b == nil {
+		return nil
+	}
+	if b.MaxTurns < 0 {
+		return fmt.Errorf("%w: explicitBudget.maxTurns must be >= 0 (got %d; use maxTurnsUnlimited for unlimited)", ErrInvalidInput, b.MaxTurns)
+	}
+	if b.RunMaxTokens < 0 {
+		return fmt.Errorf("%w: explicitBudget.runMaxTokens must be >= 0 (got %d; use unlimitedRunTokens for unlimited)", ErrInvalidInput, b.RunMaxTokens)
+	}
+	if b.WallTimeoutSec < 0 {
+		return fmt.Errorf("%w: explicitBudget.wallTimeoutSec must be >= 0 (got %d; use unlimitedWallTimeout for unlimited)", ErrInvalidInput, b.WallTimeoutSec)
+	}
+	return nil
+}
+
+func cloneExplicitTurnBudget(b *ExplicitTurnBudget) *ExplicitTurnBudget {
+	if b == nil {
+		return nil
+	}
+	cp := *b
+	return &cp
+}
+
+func normalizeItemSource(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// effectiveItemSource 返回 OutboxItem 的来源类别：空值归为 "interactive"（历史调用方全部按交互类处理）。
+func effectiveItemSource(it OutboxItem) string {
+	s := normalizeItemSource(it.Source)
+	if s == "" {
+		return "interactive"
+	}
+	return s
+}
+
+// isScheduleSource 判断来源是否为定时任务来源（与交互类区分优先级与抢占）。
+func isScheduleSource(s string) bool {
+	switch normalizeItemSource(s) {
+	case "schedule", "schedule_policy":
+		return true
+	default:
+		return false
+	}
+}
+
+// rcInteractivePreemptScheduleEnabled 报告交互消息到达时是否优雅抢占正在跑的定时任务回合（默认开，RC_INTERACTIVE_PREEMPT_SCHEDULE="0"/"false" 关闭）。
+func rcInteractivePreemptScheduleEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("RC_INTERACTIVE_PREEMPT_SCHEDULE"))) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
+
+// applyExplicitTurnBudgetRunOverrides 把 item.ExplicitBudget 的轮数覆盖写到 RunOverrides（最高优先，不看 BUDGET_CONTRACT_V1）。
+// 绝不写 ov.MaxTokens / ov.MaxTokensOverride / ov.Budget（单次请求输出 token 上限），run 级 token 闸门另行安装/清空。
+func applyExplicitTurnBudgetRunOverrides(ov *engine.RunOverrides, eb *ExplicitTurnBudget) {
+	if ov == nil || eb == nil {
+		return
+	}
+	switch {
+	case eb.MaxTurnsUnlimited:
+		z := 0
+		ov.MaxTurnsOverride = &z
+		ov.MaxTurns = 0
+	case eb.MaxTurns > 0:
+		v := eb.MaxTurns
+		ov.MaxTurnsOverride = &v
+		ov.MaxTurns = v
+	}
+}
+
+// nativeTurnWallTimeout 计算本回合预算墙钟：ExplicitBudget 显式无限墙钟优先解除预算墙钟；
+// ExplicitBudget.WallTimeoutSec>0 用其秒数包 turn_timeout；否则回落 legacy nativeBudgetWallTimeout。
+func nativeTurnWallTimeout(turnBudget *budget.Contract, eb *ExplicitTurnBudget) (time.Duration, *budget.TimeoutCause) {
+	if eb != nil {
+		if eb.UnlimitedWallTimeout {
+			return 0, nil
+		}
+		if eb.WallTimeoutSec > 0 {
+			sec := int64(eb.WallTimeoutSec)
+			return time.Duration(sec) * time.Second, &budget.TimeoutCause{
+				Kind:     budget.TimeoutKindTurn,
+				LimitSec: float64(sec),
+				Source:   budget.SourceAPIRequest,
+			}
+		}
+	}
+	return nativeBudgetWallTimeout(turnBudget)
+}
+
+// nativeExplicitTokenGate 返回 ExplicitBudget 对 run 级 token 闸门的处置：
+// 第一个返回值 apply=false 表示本项未声明 run token 维度（沿用 legacy 分支）；
+// clear=true 表示需清空旧闸门（unlimited）；clear=false 且 limit>0 表示安装/替换为该上限。
+func nativeExplicitTokenGate(eb *ExplicitTurnBudget) (limit int, clear bool, apply bool) {
+	if eb == nil {
+		return 0, false, false
+	}
+	if eb.UnlimitedRunTokens || (eb.MaxTurnsUnlimited && eb.RunMaxTokens == 0) {
+		return 0, true, true
+	}
+	if eb.RunMaxTokens > 0 {
+		return eb.RunMaxTokens, false, true
+	}
+	return 0, false, false
+}
+
+// classifyNativeExplicitOutcome 在 ExplicitBudget 非空时统一终态归因（即便 CANCEL_REASON_V1 关闭），
+// 保证显式墙钟超时落 turn_timeout + TimedOut=true、run token 闸门耗尽落 max_tokens，绝不伪报 completed 或裸取消。
+// eb == nil 时仅在调用方已开启 CANCEL_REASON_V1 时进入，行为与 classifyNativeOutcomeV1 一致。
+func classifyNativeExplicitOutcome(eb *ExplicitTurnBudget, budgetCtx, runCtx context.Context, localReason string, err error, base TurnRunResult, budgetExceeded bool, budgetLimit, budgetSpent int) TurnRunResult {
+	out := classifyNativeOutcomeV1(budgetCtx, runCtx, localReason, err, base, budgetExceeded, budgetLimit, budgetSpent)
+	if eb == nil {
+		return out
+	}
+	// 防御：引擎吞掉 ctx 错误提前正常返回时，只要预算墙钟确实已到期，仍归因为超时失败。
+	if budgetCtx != nil && errors.Is(budgetCtx.Err(), context.DeadlineExceeded) && (out.Status == "completed" || out.CancelReason == "") {
+		code := termreason.TurnTimeout
+		out.Status = termreason.StatusFor(code)
+		out.CancelReason = string(code)
+		out.CancelSource = termreason.SourceOf(budgetCtx, runCtx, code)
+		if out.CancelSource == "" {
+			out.CancelSource = termreason.DefaultSource(code)
+		}
+		out.ErrText = (&termreason.Cause{Code: code, Source: out.CancelSource}).Error()
+		out.TimedOut = true
+	}
+	return out
 }
 
 // causeForInterruptRequest 由 InterruptRequest 构造标准 *termreason.Cause。

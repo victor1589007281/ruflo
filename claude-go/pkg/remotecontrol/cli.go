@@ -1288,6 +1288,19 @@ func (s *cliSession) RunTurn(ctx context.Context, item OutboxItem) (TurnRunResul
 		return TurnRunResult{Status: "failed", NumTurns: 1, ErrText: cliSanitizeLogLine(berr.Error())}, nil
 	}
 	desiredMaxTurns := cliDesiredMaxTurns(cfgNow, item.Budget)
+	eb := item.ExplicitBudget
+	if err := validateExplicitTurnBudget(eb); err != nil {
+		return TurnRunResult{Status: "failed", NumTurns: 1, ErrText: cliSanitizeLogLine(err.Error())}, nil
+	}
+	if eb != nil {
+		// ExplicitBudget 独立于 BUDGET_CONTRACT_V1 决定 --max-turns（unlimited→0 省略参数；MaxTurns>0→正整数）。
+		switch {
+		case eb.MaxTurnsUnlimited:
+			desiredMaxTurns = 0
+		case eb.MaxTurns > 0:
+			desiredMaxTurns = eb.MaxTurns
+		}
+	}
 	s.mu.Lock()
 	s.spawnMaxTurns = desiredMaxTurns
 	s.mu.Unlock()
@@ -1298,7 +1311,7 @@ func (s *cliSession) RunTurn(ctx context.Context, item OutboxItem) (TurnRunResul
 
 	budgetCtx := ctx
 	cancelBudgetTimeout := func() {}
-	if dur, tc := nativeBudgetWallTimeout(turnBudget); dur > 0 {
+	if dur, tc := nativeTurnWallTimeout(turnBudget, eb); dur > 0 {
 		budgetCtx, cancelBudgetTimeout = context.WithTimeoutCause(ctx, dur, tc)
 	}
 	defer cancelBudgetTimeout()
@@ -1363,12 +1376,11 @@ func (s *cliSession) RunTurn(ctx context.Context, item OutboxItem) (TurnRunResul
 				out.ErrText = "interrupted by user"
 			}
 			out.TimedOut = code == termreason.TurnTimeout || code == termreason.WallTimeout
-			if timeout {
-				// 墙钟/超时结束必须停掉仍在跑的 CLI 子进程，避免下一回合复用被旧回合污染的 stdio。
-				s.stopProcess(1500 * time.Millisecond)
-			}
+			// 墙钟超时或非优雅取消（抢占/parent_cancel）都必须停掉仍在跑的 CLI 子进程，避免下一回合复用被旧回合污染的 stdio。
+			s.stopProcess(1500 * time.Millisecond)
 			return out, nil
 		}
+		s.stopProcess(1500 * time.Millisecond)
 		return TurnRunResult{Status: "cancelled", NumTurns: 1, ErrText: "interrupted by user"}, nil
 	}
 }

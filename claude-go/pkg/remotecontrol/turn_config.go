@@ -218,13 +218,8 @@ func turnApplyPatch(base SessionConfig, patch ConfigPatch) (SessionConfig, bool)
 		if v < 0 {
 			v = 0
 		}
-		proj := v
-		if budget.Enabled() && v > budget.MaxMaxTurns {
-			// 旧平铺越界正整数在契约开启时归一为 unlimited，平铺投影落 0。
-			proj = 0
-		}
-		if proj != out.MaxTurns {
-			out.MaxTurns = proj
+		if v != out.MaxTurns {
+			out.MaxTurns = v
 			changed = true
 		}
 	}
@@ -233,18 +228,14 @@ func turnApplyPatch(base SessionConfig, patch ConfigPatch) (SessionConfig, bool)
 		if v < 0 {
 			v = 0
 		}
-		proj := v
-		if budget.Enabled() && v > budget.MaxMaxTokens {
-			proj = 0
-		}
-		if proj != out.MaxTokens {
-			out.MaxTokens = proj
+		if v != out.MaxTokens {
+			out.MaxTokens = v
 			changed = true
 		}
 	}
 	// BUDGET_CONTRACT_V1 开启时支持三态预算契约：更新会话默认 Budget，并同步平铺 legacy 投影。
 	// 单独传平铺 maxTurns/maxTokens 时也同步回 Budget.Bound（>0→bounded，0→inherit 清值语义）；
-	// 旧平铺越界正整数（如 maxTurns=1000000）归一为 unlimited。显式 patch.Budget 与冲突平铺字段
+	// 旧平铺超过新契约上界的正整数（如 maxTurns=1000000）保留 bounded 真实上限。显式 patch.Budget 与冲突平铺字段
 	// 已由 turnValidatePatch 拒绝，因此这里可视为字段投影（无冲突）。
 	if budget.Enabled() {
 		if patch.Budget != nil {
@@ -318,7 +309,7 @@ func turnApplyPatch(base SessionConfig, patch ConfigPatch) (SessionConfig, bool)
 					out.Budget = frozen
 					changed = true
 				}
-				// 归一后同步平铺投影（overcap → 0，bounded → value，inherit/unlimited → 0）。
+				// 归一后同步平铺投影（bounded → value 含旧大值上限，inherit/unlimited → 0）。
 				if proj := frozen.LegacyMaxTurns(); proj != out.MaxTurns {
 					out.MaxTurns = proj
 					changed = true

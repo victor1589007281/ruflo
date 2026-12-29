@@ -228,16 +228,39 @@ type Attachment struct {
 	Text     string `json:"text,omitempty"`
 }
 
+// ExplicitTurnBudget 单回合显式预算覆盖：独立于 BUDGET_CONTRACT_V1 开关生效，且只作用于当前回合，
+// 绝不写回 SessionConfig 或污染后续回合（定时任务用自己的预算，用户聊天轮用 MaxTurnsUnlimited/UnlimitedRunTokens）。
+// 三态映射：数值 >0 → 该回合 bounded 上限；显式 Unlimited 布尔 → 该回合解除对应上限；
+// 未指定的维度（数值 0 且 Unlimited=false）沿用该回合原有预算来源。
+// 冲突规则：MaxTurnsUnlimited=true 优先于 MaxTurns>0；UnlimitedRunTokens=true 优先于 RunMaxTokens>0；
+// UnlimitedWallTimeout=true 优先于 WallTimeoutSec>0。任何负数一律拒绝（HTTP 400 invalid_input）。
+type ExplicitTurnBudget struct {
+	MaxTurns             int  `json:"maxTurns,omitempty"`
+	MaxTurnsUnlimited    bool `json:"maxTurnsUnlimited,omitempty"`
+	RunMaxTokens         int  `json:"runMaxTokens,omitempty"`
+	UnlimitedRunTokens   bool `json:"unlimitedRunTokens,omitempty"`
+	WallTimeoutSec       int  `json:"wallTimeoutSec,omitempty"`
+	UnlimitedWallTimeout bool `json:"unlimitedWallTimeout,omitempty"`
+}
+
 type OutboxItem struct {
-	ItemID      string           `json:"itemId"`
-	TurnID      string           `json:"turnId"`
-	Text        string           `json:"text"`
-	TurnKey     string           `json:"turnKey,omitempty"`
-	MessageID   string           `json:"messageId,omitempty"` // steer 回收幂等键
-	Attachments []Attachment     `json:"attachments,omitempty"`
-	EnqueuedAt  time.Time        `json:"enqueuedAt"`
-	Status      string           `json:"status"`           // queued|running|done|cancelled
-	Budget      *budget.Contract `json:"budget,omitempty"` // 本回合显式预算覆盖（随 detached 命令透传）
+	ItemID         string              `json:"itemId"`
+	TurnID         string              `json:"turnId"`
+	Text           string              `json:"text"`
+	TurnKey        string              `json:"turnKey,omitempty"`
+	MessageID      string              `json:"messageId,omitempty"` // steer 回收幂等键
+	Attachments    []Attachment        `json:"attachments,omitempty"`
+	EnqueuedAt     time.Time           `json:"enqueuedAt"`
+	Status         string              `json:"status"`                   // queued|running|done|cancelled
+	Source         string              `json:"source,omitempty"`         // "interactive" | "schedule" | "goal"（空视为 interactive）
+	Budget         *budget.Contract    `json:"budget,omitempty"`         // 本回合显式预算覆盖（随 detached 命令透传；受 BUDGET_CONTRACT_V1 门控）
+	ExplicitBudget *ExplicitTurnBudget `json:"explicitBudget,omitempty"` // 本回合显式预算覆盖（不受 BUDGET_CONTRACT_V1 门控，优先于 Budget/cfg.MaxTurns）
+}
+
+// PostMessageOptions 携带单回合非 legacy 门控的扩展投递选项（来源类别 + 显式单回合预算）。
+type PostMessageOptions struct {
+	Source         string
+	ExplicitBudget *ExplicitTurnBudget
 }
 
 type TurnKeyRecord struct {
@@ -489,6 +512,9 @@ type InterruptRequest struct {
 	// Budget 是 interrupt-and-send 后新排队回合的预算契约（BUDGET_CONTRACT_V1 开启时生效，
 	// 替换被移到队首的旧 outbox 项所携带的预算；nil 保留旧值）。切换开关时仍严格校验。
 	Budget *budget.Contract `json:"budget,omitempty"`
+	// ExplicitBudget 是 interrupt-and-send 后新排队回合的单回合显式预算（不受 BUDGET_CONTRACT_V1 门控，
+	// 优先级高于 Budget 与 cfg.MaxTurns；nil 保留被移动项原有 ExplicitBudget）。
+	ExplicitBudget *ExplicitTurnBudget `json:"explicitBudget,omitempty"`
 }
 
 // InterruptResult 是 /rc/interrupt 的结构化结果。
@@ -718,6 +744,11 @@ type InterruptReasonEngine interface {
 // BudgetPostMessageEngine 是 TurnEngine 的可选扩展接口：支持携带单回合 BudgetContract 的 PostMessage。
 type BudgetPostMessageEngine interface {
 	PostMessageWithBudget(ctx context.Context, text, turnKey string, attachments []Attachment, preApprove []AllowRule, turnBudget *budget.Contract) (*PostMessageResult, error)
+}
+
+// OptionsPostMessageEngine 是 TurnEngine 的可选扩展接口：支持 Source / ExplicitTurnBudget（不受 BUDGET_CONTRACT_V1 门控）。
+type OptionsPostMessageEngine interface {
+	PostMessageWithOptions(ctx context.Context, text, turnKey string, attachments []Attachment, preApprove []AllowRule, turnBudget *budget.Contract, opts PostMessageOptions) (*PostMessageResult, error)
 }
 
 // InterruptCauseRunner 是 Runner 的可选扩展接口：以 *termreason.Cause 取消底层执行。

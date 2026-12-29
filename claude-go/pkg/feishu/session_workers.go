@@ -171,16 +171,14 @@ func resolveWorkerTurnBudget(sp sessionapi.Spec, has bool) (*budget.Contract, er
 	var spBudget *budget.Contract
 	if has && sp.Budget != nil {
 		spBudget = budget.SanitizeLegacyContract(sp.Budget)
-		// 持久化/历史 spec 的非法 mode 或负数边界必须显式报错（含墙钟低于下界 5 秒等），
-		// 绝不静默回落成无限制。
-		if err := spBudget.Validate(); err != nil {
+		// 持久化/历史 spec 的非法 mode 或低于下界值必须显式报错（如墙钟低于 5 秒）；
+		// 超过新契约上界的旧正整数（如 maxTurns=1000000）保留为 bounded 真实上限。
+		if err := budget.ValidateLegacyContract(spBudget); err != nil {
 			return nil, fmt.Errorf("feishu: invalid worker budget: %w", err)
 		}
 	}
-	merged, err := budget.MergePriority(nil, spBudget, sessLegacy, plat)
+	merged, err := budget.MergePriorityLegacy(spBudget, sessLegacy, plat)
 	if err != nil {
-		// 显式 spec.Budget 已严格校验；此处失败只可能来自旧平铺会话字段低于新契约下界
-		// （如历史 MaxTokens=1000 / MaxTurns 超上限），按旧平铺值宽松合并。
 		if spBudget != nil {
 			return nil, fmt.Errorf("feishu: invalid worker budget: %w", err)
 		}

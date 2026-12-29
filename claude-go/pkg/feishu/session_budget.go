@@ -109,20 +109,16 @@ func maxTurnsFallbackForRun(ctx context.Context, cfgMaxTurns int) int {
 	return cfgMaxTurns
 }
 
-// sanitizeSpecBudget 对持久化/legacy spec.Budget 做兼容归一（越界平铺值→unlimited、零值/inherit
-// 剥除 value）并严格校验；非法 mode / 负数边界 / 低于下界的显式值仍报错（HTTP 映射 400）。
+// sanitizeSpecBudget 对持久化/legacy spec.Budget 做兼容归一（超过新契约上界的旧正整数保留 bounded 真实上限、
+// 零值/inherit 剥除 value）并做兼容校验；非法 mode / 低于下界的显式值仍报错（HTTP 映射 400）。
 func sanitizeSpecBudget(sp sessionapi.Spec) (sessionapi.Spec, error) {
 	if sp.Budget == nil {
 		return sp, nil
 	}
 	san := budget.SanitizeLegacyContract(sp.Budget)
-	if err := san.Validate(); err != nil {
+	if err := budget.ValidateLegacyContract(san); err != nil {
 		return sp, fmt.Errorf("%w: invalid budget: %v", sessionapi.ErrInvalidSpec, err)
 	}
-	if nb, err := budget.NormalizeAndValidate(san); err == nil {
-		sp.Budget = nb
-	} else {
-		sp.Budget = san
-	}
+	sp.Budget = san
 	return sp, nil
 }

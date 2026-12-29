@@ -207,6 +207,10 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	if berr != nil {
 		return TurnRunResult{Status: "failed", NumTurns: 1, ErrText: berr.Error()}, nil
 	}
+	eb := item.ExplicitBudget
+	if err := validateExplicitTurnBudget(eb); err != nil {
+		return TurnRunResult{Status: "failed", NumTurns: 1, ErrText: err.Error()}, nil
+	}
 
 	// 1. RunOverrides：在已有覆盖基础上填 Interactor / Confirmation / 子代理审批 / 模型覆盖。
 	ov, _ := engine.RunOverridesFromContext(runCtx)
@@ -228,6 +232,8 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	} else if cfg.MaxTurns > 0 {
 		ov.MaxTurns = cfg.MaxTurns
 	}
+	// 单回合显式覆盖（ExplicitBudget）最后应用，独立于 BUDGET_CONTRACT_V1：不污染会话 cfg，也不影响下一回合。
+	applyExplicitTurnBudgetRunOverrides(&ov, eb)
 	if cfg.Model != "" {
 		ov.Model = cfg.Model
 	}
@@ -247,7 +253,7 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	// 预算墙钟：基于本回合生效预算 wallTimeoutSec 包 WithTimeoutCause（Kind=turn_timeout）。
 	budgetCtx := runCtx
 	cancelBudgetTimeout := func() {}
-	if dur, tc := nativeBudgetWallTimeout(turnBudget); dur > 0 {
+	if dur, tc := nativeTurnWallTimeout(turnBudget, eb); dur > 0 {
 		budgetCtx, cancelBudgetTimeout = context.WithTimeoutCause(runCtx, dur, tc)
 	}
 	defer cancelBudgetTimeout()
@@ -256,7 +262,18 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	// 引擎在轮次边界耗尽时以 budget_exhausted 终态停止，绝不伪造 completed。
 	var budgetProbe runBudgetProbe
 	restoreBudget := func() {}
-	if budget.Enabled() && turnBudget != nil && r.deps.SM != nil {
+	if limit, clear, apply := nativeExplicitTokenGate(eb); apply {
+		if r.deps.SM != nil {
+			if sess := r.deps.SM.Get(r.deps.SessionID); sess != nil && sess.Engine != nil {
+				restoreBudget, budgetProbe = replaceNativeRunBudget(sess.Engine, limit, clear)
+				if clear {
+					runMaxTokens = 0
+				} else {
+					runMaxTokens = limit
+				}
+			}
+		}
+	} else if budget.Enabled() && turnBudget != nil && r.deps.SM != nil {
 		if sess := r.deps.SM.Get(r.deps.SessionID); sess != nil && sess.Engine != nil {
 			restoreBudget, budgetProbe = replaceNativeRunBudget(sess.Engine, runMaxTokens, true)
 		}
@@ -268,7 +285,7 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	defer restoreBudget()
 	// 本回合预算/墙钟/token 闸门已由 native runner 应用完毕，标记 ctx 避免
 	// ReserveAndRunStream 内层直接会话入口重复解析或覆盖覆盖项。
-	if budget.Enabled() && turnBudget != nil {
+	if eb != nil || (budget.Enabled() && turnBudget != nil) {
 		budgetCtx = feishu.MarkTurnBudgetApplied(budgetCtx)
 	}
 
@@ -361,12 +378,12 @@ func (r *NativeRunner) RunTurn(ctx context.Context, item OutboxItem) (TurnRunRes
 	if budgetProbe != nil {
 		budgetLimit = budgetProbe.Limit()
 	}
-	if cancelReasonV1Enabled() {
+	if cancelReasonV1Enabled() || eb != nil {
 		baseStatus := ""
 		if err == nil {
 			baseStatus = "completed"
 		}
-		out := classifyNativeOutcomeV1(budgetCtx, runCtx, localReason, err, TurnRunResult{
+		out := classifyNativeExplicitOutcome(eb, budgetCtx, runCtx, localReason, err, TurnRunResult{
 			Reply:        reply,
 			NumTurns:     numTurns,
 			Status:       baseStatus,
