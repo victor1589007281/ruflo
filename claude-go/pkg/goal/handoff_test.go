@@ -147,3 +147,30 @@ func TestMultiAdapterCancelUsesSessionTurnCanceler(t *testing.T) {
 		t.Fatalf("cancel did not pass session and turn key: %+v %+v", rc.session, rc.turn)
 	}
 }
+
+func TestManagerColdSessionGates(t *testing.T) {
+	ctx := context.Background()
+	mk := func(gate func(string) (string, string, bool, bool, error)) *Manager {
+		return NewManager(ManagerDeps{Store: NewMemStore(), Adapter: newFakeAdapter(), Eval: &fakeEval{}, Config: Config{Controller: "all"}, SessionGate: gate})
+	}
+	m := mk(func(string) (string, string, bool, bool, error) { return "/x", "", true, false, nil })
+	if _, err := m.SetGoal(ctx, "cold1", SetGoalInput{Condition: "c"}); !errors.Is(err, ErrGateUntrusted) {
+		t.Fatalf("cold untrusted gate lost: %v", err)
+	}
+	m.Shutdown()
+	m = mk(func(string) (string, string, bool, bool, error) { return "", "plan", false, false, nil })
+	if _, err := m.SetGoal(ctx, "cold2", SetGoalInput{Condition: "c"}); !errors.Is(err, ErrPlanMode) {
+		t.Fatalf("cold plan gate lost: %v", err)
+	}
+	m.Shutdown()
+	m = mk(func(string) (string, string, bool, bool, error) { return "", "", false, true, nil })
+	if _, err := m.SetGoal(ctx, "cold3", SetGoalInput{Condition: "c"}); !errors.Is(err, ErrGateHooksRestricted) {
+		t.Fatalf("cold hooks gate lost: %v", err)
+	}
+	m.Shutdown()
+	m = mk(func(string) (string, string, bool, bool, error) { return "", "", false, false, nil })
+	if _, err := m.SetGoal(ctx, "cold4", SetGoalInput{Condition: "c"}); err != nil {
+		t.Fatalf("cold normal session rejected: %v", err)
+	}
+	m.Shutdown()
+}

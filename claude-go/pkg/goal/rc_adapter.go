@@ -254,11 +254,13 @@ func (a *RCAdapter) Inspect(ctx context.Context, sessionID string) (SessionSnaps
 	snap.Model = st.Config.Model
 	snap.Cwd = st.Config.Cwd
 	snap.PermMode = st.Config.PermMode
-	if a.trusted != nil {
-		snap.Untrusted = !a.trusted(snap.Cwd)
-	}
-	if a.hooksRestrict != nil {
-		snap.HooksRestricted = a.hooksRestrict(snap.Cwd)
+	if strings.TrimSpace(snap.Cwd) != "" {
+		if a.trusted != nil {
+			snap.Untrusted = !a.trusted(snap.Cwd)
+		}
+		if a.hooksRestrict != nil {
+			snap.HooksRestricted = a.hooksRestrict(snap.Cwd)
+		}
 	}
 	if a.activeWorkers != nil {
 		snap.ActiveWorkers = a.activeWorkers(sessionID)
