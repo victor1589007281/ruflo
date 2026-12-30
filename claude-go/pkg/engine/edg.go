@@ -728,7 +728,7 @@ func (e *QueryEngine) edgRunChainWithRuntime(ctx context.Context, st *edg.RunSta
 				ToolUseID: id, ToolInput: inputSummary, ToolArgsHash: canonicalArgsHash8(args)}
 		}
 		start := time.Now()
-		tctx := e.newToolContext(ctx, *messages, rt.model, rt.overrides, e.edgPermissionMode(rt.runAllow))
+		tctx := e.newToolContext(withToolTurnNo(ctx, rt.turnCount), *messages, rt.model, rt.overrides, e.edgPermissionMode(rt.runAllow))
 		if rt.decorate != nil {
 			rt.decorate(tctx)
 		}
@@ -919,6 +919,35 @@ func (e *QueryEngine) edgCert(ctx context.Context, st *edg.RunState, n *edg.Node
 	return cert
 }
 
+type toolRunTokenKey struct{}
+type toolTurnNoKey struct{}
+
+// withToolRunToken stamps a per-run identity used to build per-turn ToolContext.TurnID.
+func withToolRunToken(ctx context.Context, token string) context.Context {
+	if token == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, toolRunTokenKey{}, token)
+}
+
+// withToolTurnNo stamps the current turn number inside the run.
+func withToolTurnNo(ctx context.Context, turn int) context.Context {
+	return context.WithValue(ctx, toolTurnNoKey{}, turn)
+}
+
+// toolTurnIDFromContext returns a stable per-turn identifier unique across runs.
+func toolTurnIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	token, _ := ctx.Value(toolRunTokenKey{}).(string)
+	turn, ok := ctx.Value(toolTurnNoKey{}).(int)
+	if token != "" && ok {
+		return fmt.Sprintf("%s#t%d", token, turn)
+	}
+	return ""
+}
+
 // newToolContext 是原生工具回合与 EDG 快速链的唯一 ToolContext 来源。新增
 // 字段只在这里接一次，避免两条路径再次出现"原生有确认/截断，EDG 没有"的漂移。
 func (e *QueryEngine) newToolContext(ctx context.Context, messages []types.Message, currentModel string, ov RunOverrides, perm types.PermissionMode) *tool.ToolContext {
@@ -929,7 +958,8 @@ func (e *QueryEngine) newToolContext(ctx context.Context, messages []types.Messa
 		perm = *ov.PermModeOverride
 	}
 	tctx := &tool.ToolContext{
-		Cwd: e.Config.Cwd, PermissionMode: perm, MainLoopModel: currentModel,
+		TurnID: toolTurnIDFromContext(ctx),
+		Cwd:    e.Config.Cwd, PermissionMode: perm, MainLoopModel: currentModel,
 		ExecutionModel: e.Config.ExecutionModel, IsNonInteractive: e.Config.IsNonInteractive,
 		Debug: e.Config.Debug, Messages: messages, MaxToolResultChars: e.maxToolResultChars(),
 		WeakResultPostprocess: e.Config.WeakModel.Enabled && e.Config.WeakModel.ResultPostprocess,

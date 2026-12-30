@@ -124,7 +124,7 @@ func Step(st GoalState, ev Event, cfg Config) (GoalState, []Effect) {
 			if reason == "" {
 				reason = "manual"
 			}
-			if kind == PauseModelPause && ev.TurnID != "" && st.SetTurnID != "" && ev.TurnID == st.SetTurnID && st.LastCompletedSeq == 0 {
+			if kind == PauseModelPause && ev.TurnID != "" && st.SetTurnID != "" && ev.TurnID == st.SetTurnID {
 				return st, nil
 			}
 			st, effects = stepPause(st, kind, reason, now, cfg)

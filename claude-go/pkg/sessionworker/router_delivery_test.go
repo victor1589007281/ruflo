@@ -132,16 +132,25 @@ func TestRouterDeliveryQueueRunsOwnTurnOnSameWorker(t *testing.T) {
 	if got[0] != "慢任务 T1" || got[1] != "T1 的后续追问" {
 		t.Fatalf("轮次顺序异常: %v", got)
 	}
-	// 相关追问完成时应有各自 turn_ended 事件 (messageId 各自独立)
-	events, _, _, _, _ := r.StreamSnapshot("s-queue", 0)
+	// 相关追问完成时应有各自 turn_ended 事件 (messageId 各自独立)。
+	// RunStream 的 done 信号先于 worker.finish() 写 EvTurnEnded，-race 下必须等事件真正落盘再断言。
+	endDeadline := time.Now().Add(2 * time.Second)
 	ended := map[string]bool{}
-	for _, ev := range events {
-		if ev.Kind == EvTurnEnded {
-			ended[ev.MessageID] = true
+	for {
+		events, _, _, _, _ := r.StreamSnapshot("s-queue", 0)
+		ended = map[string]bool{}
+		for _, ev := range events {
+			if ev.Kind == EvTurnEnded {
+				ended[ev.MessageID] = true
+			}
 		}
-	}
-	if !ended["m1"] || !ended["m2"] {
-		t.Fatalf("缺少独立 turn_ended 事件: %+v", ended)
+		if ended["m1"] && ended["m2"] {
+			break
+		}
+		if time.Now().After(endDeadline) {
+			t.Fatalf("缺少独立 turn_ended 事件: %+v", ended)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

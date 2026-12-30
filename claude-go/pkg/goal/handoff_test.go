@@ -174,3 +174,66 @@ func TestManagerColdSessionGates(t *testing.T) {
 	}
 	m.Shutdown()
 }
+
+type slowMigAdapter struct {
+	*migAdapter
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *slowMigAdapter) MigratePlane(ctx context.Context, sessionID string, fromPlane, toPlane Plane, targetWorkerID string) (string, error) {
+	if fromPlane == PlaneBunny && toPlane == PlaneRC {
+		close(s.entered)
+		<-s.release
+	}
+	return s.migAdapter.MigratePlane(ctx, sessionID, fromPlane, toPlane, targetWorkerID)
+}
+
+func TestHandoffAbortDuringMigrationCompensatesBack(t *testing.T) {
+	bunny := &slowMigAdapter{migAdapter: newMigAdapter(PlaneBunny), entered: make(chan struct{}), release: make(chan struct{})}
+	rc := newMigAdapter(PlaneRC)
+	multi := &MultiAdapter{RC: rc, Bunny: bunny, PlaneOf: func(string) Plane { return PlaneBunny }}
+	m := NewManager(ManagerDeps{Store: NewMemStore(), Adapter: multi, Eval: &fakeEval{}, Config: Config{Controller: "all"}})
+	defer m.Shutdown()
+	ctx := context.Background()
+	if _, err := m.SetGoal(ctx, "h-slow", SetGoalInput{Condition: "c", Plane: PlaneBunny}); err != nil {
+		t.Fatal(err)
+	}
+	waitTurn(t, bunny.fakeAdapter)
+	// Pause first puts the goal in paused state; handoff then migrates immediately.
+	if _, err := m.Pause(ctx, "h-slow", "p", PauseManual); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Handoff(ctx, "h-slow", HandoffInput{ToPlane: PlaneRC, DrainTimeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-bunny.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("migration did not start")
+	}
+	// Abort handoff (clear) while MigratePlane is blocked.
+	if _, err := m.Clear(ctx, "h-slow", nil); err != nil {
+		t.Fatalf("clear during migrate: %v", err)
+	}
+	close(bunny.release)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rc.mu.Lock()
+		n := len(rc.migrates)
+		var from, to Plane
+		if len(rc.migrateTo) > 0 {
+			from = rc.migrates[len(rc.migrates)-1]
+			to = rc.migrateTo[len(rc.migrateTo)-1]
+		}
+		rc.mu.Unlock()
+		if n > 0 {
+			if from != PlaneRC || to != PlaneBunny {
+				t.Fatalf("compensation went wrong direction: %s -> %s", from, to)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("no compensating migration after handoff aborted during MigratePlane")
+}

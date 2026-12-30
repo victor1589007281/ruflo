@@ -347,7 +347,7 @@ func TestGoalAbnormalMatrix(t *testing.T) {
 				t.Fatal("no state")
 			}
 		}},
-		{"pause_tool_same_turn", func() GoalState { st := base(); st.SetTurnID = "run-1"; return st }(), Event{Type: EventPause, PauseKind: PauseModelPause, TurnID: "run-1"}, func(t *testing.T, st GoalState, eff []Effect) {
+		{"pause_tool_same_turn", func() GoalState { st := base(); st.SetTurnID = "run-1"; st.LastCompletedSeq = 3; return st }(), Event{Type: EventPause, PauseKind: PauseModelPause, TurnID: "run-1"}, func(t *testing.T, st GoalState, eff []Effect) {
 			if st.Status != StatusActive {
 				t.Fatal("same-turn pause applied")
 			}

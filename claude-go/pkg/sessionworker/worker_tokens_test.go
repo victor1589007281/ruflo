@@ -43,12 +43,19 @@ func TestWorkerReportsRuntimeTokens(t *testing.T) {
 	if _, err := r.Submit(context.Background(), "s-tok", IncomingMessage{ID: "m1", Text: "hi", Source: "goal", TurnKey: "goal:g:1:e1"}); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case ev := <-ch:
-		if ev.Tokens != 1234 {
-			t.Fatalf("worker tokens not reported from runtime: %+v", ev)
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.SessionID != "s-tok" {
+				continue // global hook may observe concurrently finishing workers from other tests
+			}
+			if ev.MessageID != "m1" || ev.Tokens != 1234 {
+				t.Fatalf("worker tokens not reported from runtime: %+v", ev)
+			}
+			return
+		case <-deadline:
+			t.Fatal("settle hook not called for s-tok")
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("settle hook not called")
 	}
 }

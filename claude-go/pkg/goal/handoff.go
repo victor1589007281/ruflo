@@ -93,8 +93,20 @@ func (m *Manager) runHandoffMigrate(a *actor, toPlane Plane, epoch int64) {
 		_, _ = a.call(ctx, Event{Type: EventHandoffRollback, Now: m.now(), Reason: mErr.Error()})
 		return
 	}
-	if _, err := a.call(ctx, Event{Type: EventHandoffCommit, Now: m.now(), ToPlane: toPlane, WorkerID: newWorkerID, Epoch: epoch}); err != nil {
+	after, err := a.call(ctx, Event{Type: EventHandoffCommit, Now: m.now(), ToPlane: toPlane, WorkerID: newWorkerID, Epoch: epoch})
+	if err != nil {
 		_, _ = a.call(ctx, Event{Type: EventHandoffRollback, Now: m.now(), Reason: err.Error()})
+		return
+	}
+	if after.PendingHandoff == nil || after.Plane != toPlane {
+		// Pause/clear aborted the handoff while MigratePlane was in flight: the
+		// underlying session has already moved, so compensate back to the source plane.
+		m.logf("goal: handoff aborted during migration sid=%s -> compensating back to %s", a.sid, plan.FromPlane)
+		if pm, ok := m.adapter.(PlaneMigrator); ok {
+			if _, cerr := pm.MigratePlane(ctx, a.sid, toPlane, plan.FromPlane, plan.FromWorkerID); cerr != nil {
+				m.logf("goal: handoff compensation failed sid=%s: %v", a.sid, cerr)
+			}
+		}
 		return
 	}
 	if _, err := a.call(ctx, Event{Type: EventHandoffComplete, Now: m.now()}); err != nil {

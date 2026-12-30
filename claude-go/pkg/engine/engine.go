@@ -609,6 +609,11 @@ func (c *Config) toolExposedWith(allow map[string]bool, name string) bool {
 	if c.DisabledTools != nil && c.DisabledTools[name] {
 		return false
 	}
+	// bot 桥接工具在桥未装配时不可见也不允许执行：否则模型会按描述调「汇报结果卡」
+	// 然后吃到 "bot 桥接未装配" 的无谓工具错误。桥可在运行期挂载，故按当前状态动态判定。
+	if builtin.IsBotBridgeTool(name) && !builtin.HasBotBridge() {
+		return false
+	}
 	// nil = 无白名单; 非 nil (含空集) = 仅名单内放行, 空集拒绝一切。
 	if allow != nil && !allow[name] {
 		return false
@@ -626,7 +631,7 @@ func (c *Config) toolExposedWith(allow map[string]bool, name string) bool {
 // 入口, 不参与 AllowedTools 的能力收窄 —— 图里每个节点的 action 在提交时才
 // 逐个过白名单 (edgPlanResult), 所以广告面放宽不扩大执行面。
 func (e *QueryEngine) exposedAPITools(allTools []types.APITool, runAllow map[string]bool, runHasToolFilter, planNextOK bool) []types.APITool {
-	if !runHasToolFilter {
+	if !runHasToolFilter && builtin.HasBotBridge() {
 		return allTools
 	}
 	apiTools := make([]types.APITool, 0, len(allTools))
@@ -637,6 +642,8 @@ func (e *QueryEngine) exposedAPITools(allTools []types.APITool, runAllow map[str
 			}
 			continue
 		}
+		// 无白名单收窄时 runAllow 仍沿用入参（toolExposedWith 对 nil allow 仅判黑名单与桥可用性），
+		// 保证桥未挂载的 bot_* 工具即便在无白名单分支也不会被广告出去。
 		if e.Config.toolExposedWith(runAllow, t.Name) {
 			apiTools = append(apiTools, t)
 		}
@@ -1777,6 +1784,11 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 	ctx = withEDGRunID(ctx)
 	transcriptSink, _ := e.SessionStore.(transcriptMetaSink)
 
+	toolRunToken := trace.From(ctx).RunID
+	if toolRunToken == "" {
+		toolRunToken = fmt.Sprintf("run-%d", time.Now().UnixNano())
+	}
+	ctx = withToolRunToken(ctx, toolRunToken)
 	turnCount := 0
 	e.noteTurnCount(0)
 	// toolCallsUsed 是本 run 已**执行**的工具调用数（Moqi R-H10 的工具预算口径）。
@@ -3427,7 +3439,7 @@ func (e *QueryEngine) queryLoop(ctx context.Context, messages []types.Message, c
 			}
 		}
 
-		tctx := e.newToolContext(ctx, messages, currentModel, ov, effectivePerm)
+		tctx := e.newToolContext(withToolTurnNo(ctx, turnCount), messages, currentModel, ov, effectivePerm)
 
 		toolExecStart := time.Now()
 		toolResults := tool.RunTools(ctx, toolUseBlocks, e.Tools, tctx, e.HookRunner)
