@@ -201,27 +201,28 @@ var (
 	// --system-prompt-only: 显式声明"只注入 agent/--system-prompt 这一段"，不再追加
 	// 全局 config 的 systemPrompt 与 MCP 指引。给窄工具面的只读 agent 用，避免提示词
 	// 声称有 Bash/Write 而实际工具面没有它们。
-	flagSystemPromptOnly bool
-	flagPrint            bool
-	flagVerify           string
-	flagBestOf           int
-	flagDebug            bool
-	flagMCPConfig        string
-	flagConfig           string
-	flagResume           string // --resume <sessionID>
-	flagContinue         bool   // --continue / -c
-	flagAdvisor          string // --advisor <provider:model|off>
-	flagAutoPlan         string // --auto-plan on|off (空=读配置, 默认开)
-	flagComplexityMode   string // --complexity-mode heuristic|llm|hybrid
-	flagAllowedTools     string // --allowed-tools t1,t2 (whitelist; non-empty = only these)
-	flagNoPlanNext       bool   // --no-plan-next (显式不暴露决策图入口; EDG 开启时默认暴露)
-	flagEDGRole          string // --edg-role 审计凭据的归因名 (无 --agent 时使用; 如 test/cli)
-	flagEDGWorkflow      string // --edg-workflow 审计凭据的工作流归因名 (固定功能的产品名)
-	flagEDGTeam          string // --edg-team 审计凭据的 team 归因名 (只进审计, 不改池身份)
-	flagOutputFormat     string // --output-format text|json
-	flagEventFormat      string // --event-format text|ndjson (ndjson: stdout 只出 NDJSON 运行事件行, 见 run_events.go)
-	flagRunID            string // --run-id <id> 调用方传入的 run 身份 (缺省内部发号 run-<sid>-<n>)
-	flagNoInject         bool   // --no-inject 禁记忆/召回注入 (评测对照组, P1; 见 engine.Config.DisableMemoryInject)
+	flagSystemPromptOnly  bool
+	flagPrint             bool
+	flagNonInteractiveRun bool // run 子命令一次性执行：非交互语义（不设 -p 也成立）
+	flagVerify            string
+	flagBestOf            int
+	flagDebug             bool
+	flagMCPConfig         string
+	flagConfig            string
+	flagResume            string // --resume <sessionID>
+	flagContinue          bool   // --continue / -c
+	flagAdvisor           string // --advisor <provider:model|off>
+	flagAutoPlan          string // --auto-plan on|off (空=读配置, 默认开)
+	flagComplexityMode    string // --complexity-mode heuristic|llm|hybrid
+	flagAllowedTools      string // --allowed-tools t1,t2 (whitelist; non-empty = only these)
+	flagNoPlanNext        bool   // --no-plan-next (显式不暴露决策图入口; EDG 开启时默认暴露)
+	flagEDGRole           string // --edg-role 审计凭据的归因名 (无 --agent 时使用; 如 test/cli)
+	flagEDGWorkflow       string // --edg-workflow 审计凭据的工作流归因名 (固定功能的产品名)
+	flagEDGTeam           string // --edg-team 审计凭据的 team 归因名 (只进审计, 不改池身份)
+	flagOutputFormat      string // --output-format text|json
+	flagEventFormat       string // --event-format text|ndjson (ndjson: stdout 只出 NDJSON 运行事件行, 见 run_events.go)
+	flagRunID             string // --run-id <id> 调用方传入的 run 身份 (缺省内部发号 run-<sid>-<n>)
+	flagNoInject          bool   // --no-inject 禁记忆/召回注入 (评测对照组, P1; 见 engine.Config.DisableMemoryInject)
 	// agentDB 语义增强面 (规划 14.1.4.3): --agentdb-url <serve 地址> 装配
 	// AgentDBSemanticInjectHook, 使真实引擎经 serve /v1/memory|retrieve|files
 	// 跨源检索并注入 system prompt。nil = 不装配 (默认)。
@@ -359,17 +360,17 @@ func main() {
 	rootCmd.PersistentFlags().StringVar(&flagVerify, "verify", "", "任务验收命令 (方案三 L6a): run 结束后在 cwd 执行, 非零即未过; 配 --best-of 启用择优")
 	rootCmd.PersistentFlags().IntVar(&flagBestOf, "best-of", 1, "任务级 best-of-N 尝试次数 (1=关; 2-4, 需配 --verify; 每次全新会话)")
 	rootCmd.PersistentFlags().StringVar(&flagAdvisor, "advisor", "", "启用 advisor 顾问工具并指定模型别名 (provider:model); \"off\" 强制关闭 (覆盖配置文件)")
-	rootCmd.PersistentFlags().StringVar(&flagAutoPlan, "auto-plan", "", "引擎级复杂任务自判断 → 自动 Plan Mode (on|off); 空=读配置, 默认开")
+	rootCmd.PersistentFlags().StringVar(&flagAutoPlan, "auto-plan", "", "引擎级复杂任务自判断 → 自动 Plan Mode (on|off); 空=读配置, chat 默认开, run/非交互默认关")
 	rootCmd.PersistentFlags().StringVar(&flagComplexityMode, "complexity-mode", "", "复杂度判定模式: heuristic|llm|hybrid (空=读配置, 默认 heuristic)")
-	rootCmd.PersistentFlags().StringVar(&flagAllowedTools, "allowed-tools", "", "工具白名单 (逗号分隔); 非空时仅这些工具可见且可执行, 其余硬拒 (用于受限托管 agent)。EDG 开启时 plan_next 默认不受此名单限制 (图内每个动作仍逐个校验); 要连入口一起关, 用 --no-plan-next")
-	rootCmd.PersistentFlags().BoolVar(&flagNoPlanNext, "no-plan-next", false, "不向模型暴露 plan_next (即使 EDG 已开启); 仅用于明确不允许交图的会话。注意: --allowed-tools 里不写 plan_next 已不再等于关闭入口")
+	rootCmd.PersistentFlags().StringVar(&flagAllowedTools, "allowed-tools", "", "工具白名单 (逗号分隔); 非空时仅这些工具可见且可执行, 其余硬拒。CLI 显式白名单不含 plan_next 时默认一并关闭 plan_next 入口 (引擎内部 Config.AllowedTools 的 EDG 豁免契约不变); 需要交图请显式把 plan_next 写进白名单")
+	rootCmd.PersistentFlags().BoolVar(&flagNoPlanNext, "no-plan-next", false, "不向模型暴露 plan_next (即使 EDG 已开启)。CLI 显式 --allowed-tools 不含 plan_next 时效果相同")
 	rootCmd.PersistentFlags().StringVar(&flagEDGRole, "edg-role", "", "EDG 审计凭据的归因名 (无 --agent 时使用)。固定功能应传产品名; 临时验证/测试传 test; 不传则依次回落到 CLAUDE_GO_EDG_ROLE / CLAUDE_GO_PROCESS / cli")
 	rootCmd.PersistentFlags().StringVar(&flagEDGWorkflow, "edg-workflow", "", "EDG 审计凭据的工作流归因名 (如 webapp-chat / deck-ticket); 只影响审计与指标标签")
 	rootCmd.PersistentFlags().StringVar(&flagEDGTeam, "edg-team", "", "EDG 审计凭据的 team 归因名; 只写审计, 不参与池身份 (不改变 pool_search 结果)")
 	rootCmd.PersistentFlags().StringVar(&flagOutputFormat, "output-format", "text", "输出格式: text (默认) | json (final/is_error/error_kind/session_id 顶层 envelope, 供程序化调用; token 用量见 metrics JSONL)")
 	rootCmd.PersistentFlags().StringVar(&flagEventFormat, "event-format", "text", "运行事件输出格式: text (默认, 原行为) | ndjson (stdout 只出一行一个 JSON 的运行事件 started/session/heartbeat/progress/result, 启动横幅与普通日志改走 stderr; result 事件取代 --output-format json 的 envelope)")
 	rootCmd.PersistentFlags().StringVar(&flagRunID, "run-id", "", "本次 run 的身份 ID, 原样写进每条 NDJSON 事件的 run_id 字段 (缺省内部生成 run-<sid>-<n>, 无会话 store 时 run-anon-<unixnano>)")
-	rootCmd.PersistentFlags().BoolVar(&flagNoInject, "no-inject", false, "禁记忆/召回注入 (MemoryInject + agentDB 语义注入 + 经验卡注入全关) —— 评测对照组用: 上下文组装 A/B 的对照组必须真的没有注入, 靠'记忆库恰好为空'是假对照")
+	rootCmd.PersistentFlags().BoolVar(&flagNoInject, "no-inject", false, "禁记忆/召回与目录注入 (MemoryInject + agentDB 语义注入 + 经验卡注入 + 技能清单全关) —— 评测对照组用: 上下文组装 A/B 的对照组必须真的没有注入, 靠'记忆库恰好为空'是假对照")
 	rootCmd.PersistentFlags().StringVar(&flagAgentDBURL, "agentdb-url", "", "agentDB serve 地址 (如 http://127.0.0.1:8787); 设置后装配层2语义增强注入 (AgentDBSemanticInjectHook)")
 	rootCmd.PersistentFlags().IntVar(&flagAgentDBTopK, "agentdb-topk", 5, "agentDB 每源检索条数")
 	rootCmd.PersistentFlags().IntVar(&flagAgentDBBudget, "agentdb-budget", 600, "agentDB 注入上下文 token 预算")
@@ -880,6 +881,7 @@ func runCmd() *cobra.Command {
   claude-go run "/go trading-v2 分析英伟达"
   claude-go run "/team create trading-v2 分析英伟达" --permission-mode bypass`,
 		RunE: func(cmd *cobra.Command, args []string) (retErr error) {
+			flagNonInteractiveRun = true
 			// --event-format 值校验放在最前面: 非法值必须在任何副作用之前失败退出
 			// (与未知 flag 走 cobra 非零退出同理, 调度方依赖非零退出识别坏调用)。
 			if flagEventFormat != "text" && flagEventFormat != "ndjson" {
@@ -1420,7 +1422,15 @@ func runCmd() *cobra.Command {
 				return nil
 			}
 			if jsonMode {
-				return emitRunEnvelope(final, sessionID, errKind, cliAssembly, cliAssemblyReconcile, envelopeUsage(eng))
+				if eerr := emitRunEnvelope(final, sessionID, errKind, cliAssembly, cliAssemblyReconcile, envelopeUsage(eng)); eerr != nil {
+					return eerr
+				}
+				// 与 ndjson/text 分支契约一致：信封照常交付，但出错（errKind 非空）必须非零退出，
+				// 供程序化调用方靠 $? 识别失败（此前提前 return emitRunEnvelope 的 nil 导致退出码恒 0）。
+				if errKind != "" {
+					return fmt.Errorf("run error: %s", errKind)
+				}
+				return nil
 			}
 			if flagEmitSession && store != nil {
 				fmt.Printf("\n__CLAUDE_GO_SESSION__=%s\n", sessionID)
@@ -4975,11 +4985,11 @@ func buildEngine() (*engine.QueryEngine, error) {
 	if effectiveExecutionModel == "" && jsonCfg != nil && jsonCfg.AI != nil && jsonCfg.AI.ExecutionModel != "" {
 		effectiveExecutionModel = jsonCfg.AI.ExecutionModel
 	}
-	// AutoMode 有效配置: flag > jsonCfg.ai.autoPlan > 默认 (开 + heuristic)。
-	// 仅当已处于显式 plan 权限时禁用 (自动规划本身即会强制只读, 尊重已规划意图);
-	// bypass 权限下保持开启 —— 规划阶段的只读强制由 DynamicPlanCheck 独立生效,
-	// 与 CLI/飞书入口无关, 这是"引擎自带能力"的默认形态。
-	autoPlanMode := true
+	// AutoMode 有效配置: flag > jsonCfg.ai.autoPlan > 默认 (交互式 chat 开, run/-p 非交互默认关)。
+	// 非交互一次性 run 若被启发式误判进只读 Plan Mode，会直接拦截 Bash/Edit 且无人确认 ExitPlanMode，
+	// 故非交互默认关（仍可用 --auto-plan on 或 config ai.autoPlan.enabled=true 显式开启）。
+	nonInteractiveCLI := flagPrint || flagNonInteractiveRun
+	autoPlanMode := !nonInteractiveCLI
 	complexityMode := "heuristic"
 	if jsonCfg != nil && jsonCfg.AI != nil && jsonCfg.AI.AutoPlan != nil {
 		if jsonCfg.AI.AutoPlan.Enabled != nil {
@@ -5057,10 +5067,10 @@ func buildEngine() (*engine.QueryEngine, error) {
 		ContextWindow:    contextWindow,
 		Cwd:              cwd,
 		PermissionMode:   permMode,
-		IsNonInteractive: flagPrint,
+		IsNonInteractive: nonInteractiveCLI,
 		Debug:            flagDebug,
 		AllowedTools:     effectiveAllowedTools(flagAllowedTools, jsonCfg),
-		DisablePlanNext:  flagNoPlanNext,
+		DisablePlanNext:  effectiveCLIDisablePlanNext(flagNoPlanNext, effectiveAllowedTools(flagAllowedTools, jsonCfg)),
 		SessionID:        "_global",   // EnterPlanMode/ExitPlanMode 写全局会话 plan flag
 		Role:             flagAgent,   // --agent: 决策图按角色灰度时用得上
 		EDGRole:          flagEDGRole, // 仅审计归因: 无 --agent 的固定/临时入口也要有名字
@@ -5365,6 +5375,16 @@ func buildEngine() (*engine.QueryEngine, error) {
 	// registerInternalHooks 按当时的 Config 决定注不注册 MemoryInject /
 	// AgentDBSemanticInject, 之后改字段不会补票 (与下面前沿组件同一时序纪律)。
 	eng.Config.DisableMemoryInject = flagNoInject
+	if promptMgr != nil {
+		// 评测干净对照：技能目录清单同样是召回/目录注入（非人设基础指令），--no-inject 一并关闭，
+		// 避免 ~5KB 的 <available_skills> 进入「无注入对照组」。
+		promptMgr.DisableSkillListing = flagNoInject
+	}
+	if promptMgr != nil {
+		// 评测干净对照：技能目录清单同样是召回/目录注入（非人设基础指令），--no-inject 一并关闭，
+		// 避免 ~5KB 的 <available_skills> 进入「无注入对照组」。
+		promptMgr.DisableSkillListing = flagNoInject
+	}
 
 	// 组件是在 NewQueryEngine **之后**赋的, 必须重建一次 HookChain。
 	// 带 nil 守卫的 hook (MemoryInject 要 MemoryStore/FactStore、TraceCapture 要
@@ -6878,6 +6898,28 @@ func parseAllowedTools(csv string) map[string]bool {
 // 最后一行的区分是**实质**的: 前两种是"有人声明了白名单" (哪怕声明成空), 第三种是
 // "没人声明"。把第三种也当成拒绝一切, 会让每一次没配白名单的交互式运行一个工具都
 // 调不动 —— fail-closed 要防的是"岗位模板渲染成空却当成全放行", 不是"本来就没设限"。
+// effectiveCLIDisablePlanNext 让 CLI 显式白名单对 plan_next 入口同样生效。
+//
+// 引擎层 Config.AllowedTools 默认豁免 plan_next 是留给托管 agent 的 EDG 契约；
+// 但用户在 CLI 上显式写 --allowed-tools Read,Bash 时，合理预期是「只有这些工具可见」。
+// 这里在 CLI 装配层把「非 nil 白名单且不含 plan_next」翻译成 DisablePlanNext=true，
+// 既不改引擎默认契约，也能让 runner/engine 同步裁掉 plan_next 使用说明段。
+func effectiveCLIDisablePlanNext(noPlanNext bool, allow map[string]bool) bool {
+	if noPlanNext {
+		return true
+	}
+	if allow != nil {
+		for name := range allow {
+			if name == "plan_next" {
+				return false
+			}
+		}
+		// 非 nil 但不含 plan_next（含空集 fail-closed）→ 关闭入口。
+		return true
+	}
+	return false
+}
+
 func effectiveAllowedTools(flagCSV string, jsonCfg *feishu.JSONConfig) map[string]bool {
 	if strings.TrimSpace(flagCSV) != "" {
 		return parseAllowedTools(flagCSV)

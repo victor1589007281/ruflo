@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -77,6 +78,8 @@ type CommandSpec struct {
 	KeepSandboxOnFailure  bool
 	DisableDockerAutoPull bool
 	Limits                ResourceLimits
+	// LogRoot 沙箱 stdout/stderr 日志根目录；默认放用户缓存目录而非 <cwd>/.claude-go，避免污染 git 工作区。
+	LogRoot string
 }
 
 type CommandResult struct {
@@ -147,6 +150,14 @@ type Runner interface {
 
 // normalized 把 CommandSpec 的零值字段补成自洽的默认值 (ID/Purpose/超时/各类限额/镜像/网络开关/工作目录),
 // 使各 runner 拿到 spec 后不必再各自兜底。
+// DefaultSandboxLogRoot 返回工作区之外的沙箱日志目录（优先用户缓存目录，其次系统临时目录）。
+func DefaultSandboxLogRoot() string {
+	if base, err := os.UserCacheDir(); err == nil && strings.TrimSpace(base) != "" {
+		return filepath.Join(base, "claude-go", "sandbox-logs")
+	}
+	return filepath.Join(os.TempDir(), "claude-go-sandbox-logs")
+}
+
 func (s CommandSpec) normalized() CommandSpec {
 	cfg := CurrentConfig()
 	if s.ID == "" {
@@ -161,6 +172,9 @@ func (s CommandSpec) normalized() CommandSpec {
 	}
 	if s.Limits.PidsMax <= 0 {
 		s.Limits.PidsMax = cfg.PidsMax
+	}
+	if s.LogRoot == "" {
+		s.LogRoot = DefaultSandboxLogRoot()
 	}
 	// 输出三档限额可由环境变量覆盖配置默认值, 便于在部署侧调参而不改配置文件。
 	if s.Limits.OutputMaxBytes <= 0 {

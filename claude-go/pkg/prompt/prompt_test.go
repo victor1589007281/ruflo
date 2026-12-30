@@ -100,11 +100,12 @@ func Test系统提示_自定义提示仍带技能清单(t *testing.T) {
 	}
 }
 
-// 没有清单时不多出空段。
-func Test系统提示_自定义提示无技能清单不追加空段(t *testing.T) {
+// 自定义分支固定附带非空 <environment> 段（让模型首轮就知道 cwd），无技能清单时不追加空技能段。
+func Test系统提示_自定义提示环境段与空技能清单(t *testing.T) {
 	m := NewManager("/tmp")
 	m.CustomPrompt = "只有人设。"
-	if segs := m.BuildEffectiveSystemPrompt(tool.NewRegistry()); len(segs) != 1 {
-		t.Fatalf("没有清单/追加提示时应只有 1 段, got %d: %#v", len(segs), segs)
+	segs := m.BuildEffectiveSystemPrompt(tool.NewRegistry())
+	if len(segs) != 2 || !strings.Contains(segs[1], "Working Directory: /tmp") {
+		t.Fatalf("应为 [人设, 环境段] 两段且环境段含 cwd, got %d: %#v", len(segs), segs)
 	}
 }

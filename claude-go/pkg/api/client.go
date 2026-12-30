@@ -273,6 +273,9 @@ type Client struct {
 
 	// 首token超时分离 (模型级可配置; 0 = 使用全局默认 60s, <0 = 显式关闭首字节超时)
 	FirstTokenTimeout time.Duration // 首token等待时间, 默认 60s (P1-5 收紧, 原 180s)
+	// StreamIdleTimeout 流式首字节之后的分块间静默超时 (0 = 默认 90s, <0 = 关闭)。
+	// 每次从响应体读到任意字节（含 SSE 心跳/注释行）都会重置计时。
+	StreamIdleTimeout time.Duration
 	CallTimeout       time.Duration // 整体调用超时, 默认 600s
 	DeadlineRetryBase time.Duration // deadline exceeded 退避基数, 默认 10s
 
@@ -1675,6 +1678,21 @@ func IsLocalEndpoint(baseURL string) bool {
 //  2. 发送 POST 请求
 //  3. 逐行读取 SSE 流
 //  4. 解析事件并通过 channel 发送
+//
+// streamIdleReader 在每次读到非空字节后回调 onBytes，用于重置流式 idle 定时器。
+type streamIdleReader struct {
+	r       io.Reader
+	onBytes func()
+}
+
+func (s *streamIdleReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if n > 0 && s.onBytes != nil {
+		s.onBytes()
+	}
+	return n, err
+}
+
 func (c *Client) StreamMessage(
 	ctx context.Context,
 	messages []types.APIMessage,
@@ -2288,7 +2306,22 @@ func (c *Client) StreamMessage(
 		if scanSource != nil {
 			scanBody = scanSource
 		}
-		scanner := bufio.NewScanner(scanBody)
+		// 流式分块间静默看门狗：首字节之后的挂起不再无界。每次读到数据都重置计时；
+		// 超时触发时置标志并关闭 resp.Body 唤醒阻塞的 scanner.Scan()。
+		var scanner *bufio.Scanner
+		idleBudget := c.effectiveStreamIdleTimeout()
+		var idleTimedOut atomic.Bool
+		if idleBudget > 0 {
+			idleTimer := time.AfterFunc(idleBudget, func() {
+				idleTimedOut.Store(true)
+				_ = resp.Body.Close()
+			})
+			defer idleTimer.Stop()
+			scanBody = &streamIdleReader{r: scanBody, onBytes: func() { idleTimer.Reset(idleBudget) }}
+			scanner = bufio.NewScanner(scanBody)
+		} else {
+			scanner = bufio.NewScanner(scanBody)
+		}
 		scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
 
 		// 收尾判据的两个记分牌 (2026-10-28)。
@@ -2527,6 +2560,14 @@ func (c *Client) StreamMessage(
 		// 正常助手消息。用假上游实测: 0 个事件 / err=nil / completed。
 		//
 		// ctx 已取消时不算上游故障: 是调用方主动放弃, 引擎那边会报 cancelled。
+		if idleTimedOut.Load() {
+			// 超时看门狗主动断流时 ctx 未取消，scanner.Err() 是 "http: read on closed body"。
+			// 必须在通用读失败/断流分支之前优先判成 idle 超时，错误语义明确且可重试。
+			streamErrMsg = fmt.Sprintf("上游流式分块间静默超过 %s (无心跳空闲超时)", idleBudget.Round(time.Millisecond))
+			streamRec.ErrorKind = "timeout"
+			errCh <- fmt.Errorf("%w: 分块间静默超过 %s", ErrStreamIdleTimeout, idleBudget.Round(time.Millisecond))
+			return
+		}
 		if ctx.Err() == nil {
 			switch {
 			case scanner.Err() != nil:

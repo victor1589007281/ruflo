@@ -44,6 +44,23 @@ func SetBotBridgeHandler(h BotBridgeHandler) {
 	botBridgeMu.Unlock()
 }
 
+// HasBotBridge 报告当前是否挂载了 bot 桥接处理器。
+func HasBotBridge() bool { return getBotBridgeHandler() != nil }
+
+// IsBotBridgeTool 报告工具名是否属于依赖 bot 桥的桥接工具。
+func IsBotBridgeTool(name string) bool {
+	_, ok := botBridgeToolNameSet[name]
+	return ok
+}
+
+var botBridgeToolNameSet = func() map[string]bool {
+	m := make(map[string]bool)
+	for _, t := range botBridgeToolDefs() {
+		m[t.Name()] = true
+	}
+	return m
+}()
+
 func getBotBridgeHandler() BotBridgeHandler {
 	botBridgeMu.RLock()
 	defer botBridgeMu.RUnlock()

@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -89,7 +88,10 @@ func runLocalProcess(ctx context.Context, spec CommandSpec, runtimeName string, 
 		cmd.Stdin = bytes.NewReader(spec.Stdin)
 	}
 
-	logRoot := filepath.Join(spec.Cwd, ".claude-go", "sandboxes")
+	logRoot := spec.LogRoot
+	if logRoot == "" {
+		logRoot = DefaultSandboxLogRoot()
+	}
 	var limiter *OutputLimiter
 	var processStarted bool
 	limiter, err := NewOutputLimiter(OutputOptions{

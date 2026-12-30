@@ -53,6 +53,8 @@ type Manager struct {
 	Model string
 	// SkillListing 可选的技能清单，通常来自 skills.Registry.FormatListing()。
 	SkillListing string
+	// DisableSkillListing 为 true 时不注入技能目录清单（供 --no-inject 评测对照组使用）。
+	DisableSkillListing bool
 	// ProductName 产品显示名 (空则默认 "Claude Code (Go)")
 	ProductName string
 	// FastMode 是否启用快速/精简模式 (环境块展示)
@@ -94,8 +96,11 @@ func (m *Manager) BuildEffectiveSystemPrompt(tools *tool.Registry) []string {
 		return []string{m.OverridePrompt}
 	}
 
+	// 环境段（含 Working Directory 绝对路径）在自定义/Agent 分支同样不可缺省：
+	// 否则模型不知道 cwd 在哪里，只能靠额外 Bash pwd 试探或猜绝对路径。
+	// 放在 prompt 之后、技能/MCP/append 之前，cwd 在会话内稳定且默认不含日期，不破坏前缀缓存。
 	if m.CoordinatorPrompt != "" {
-		result := []string{m.CoordinatorPrompt}
+		result := []string{m.CoordinatorPrompt, buildEnvironmentSection(m)}
 		if m.AppendPrompt != "" {
 			result = append(result, m.AppendPrompt)
 		}
@@ -103,7 +108,7 @@ func (m *Manager) BuildEffectiveSystemPrompt(tools *tool.Registry) []string {
 	}
 
 	if m.AgentPrompt != "" {
-		result := []string{m.AgentPrompt}
+		result := []string{m.AgentPrompt, buildEnvironmentSection(m)}
 		if m.AppendPrompt != "" {
 			result = append(result, m.AppendPrompt)
 		}
@@ -111,7 +116,7 @@ func (m *Manager) BuildEffectiveSystemPrompt(tools *tool.Registry) []string {
 	}
 
 	if m.CustomPrompt != "" {
-		result := []string{m.CustomPrompt}
+		result := []string{m.CustomPrompt, buildEnvironmentSection(m)}
 		mcpGuidance := m.buildMCPGuidance(tools)
 		if mcpGuidance != "" {
 			result = append(result, mcpGuidance)
@@ -122,7 +127,7 @@ func (m *Manager) BuildEffectiveSystemPrompt(tools *tool.Registry) []string {
 		// 实测 (2026-11-28): 全局 config.json 配了 365 字符的 systemPrompt, CLI 路径的
 		// system 便只剩这一段, 6 个用户级技能从未进入任何一次请求, Skill 路由基准
 		// 100% 必错 —— 而日志、工具面、装配自报看起来全都正常。
-		if m.SkillListing != "" {
+		if m.SkillListing != "" && !m.DisableSkillListing {
 			result = append(result, m.SkillListing)
 		}
 		if m.AppendPrompt != "" {
@@ -183,7 +188,7 @@ func (m *Manager) buildDefaultSystemPrompt(tools *tool.Registry) string {
 	}
 	sb.WriteString("</available_tools>\n\n")
 
-	if m.SkillListing != "" {
+	if m.SkillListing != "" && !m.DisableSkillListing {
 		sb.WriteString(m.SkillListing)
 		sb.WriteString("\n")
 	}

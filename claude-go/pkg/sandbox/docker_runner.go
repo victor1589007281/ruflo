@@ -75,7 +75,10 @@ func (r *DockerRunner) Run(ctx context.Context, spec CommandSpec) (*CommandResul
 	cmd := exec.CommandContext(runCtx, "docker", dockerArgs...)
 	setProcessGroup(cmd)
 
-	logRoot := filepath.Join(spec.Cwd, ".claude-go", "sandboxes")
+	logRoot := spec.LogRoot
+	if logRoot == "" {
+		logRoot = DefaultSandboxLogRoot()
+	}
 	var limiter *OutputLimiter
 	var started bool
 	killContainer := func() {

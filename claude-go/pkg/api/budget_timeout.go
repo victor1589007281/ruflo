@@ -28,6 +28,10 @@ import (
 const (
 	// DefaultFirstTokenTimeout 默认首字节超时 (P1-5 建议 45–60s 取上限 60s)。
 	DefaultFirstTokenTimeout = 60 * time.Second
+	// DefaultStreamIdleTimeout 默认流式分块间静默超时：拿到首字节后若连续 90s 没有任何字节
+	// （含 SSE 心跳帧）到达，则主动断开并按流式错误上抛（SSE keepalive 会不断重置该计时器，
+	// 不会误杀正常的长思考流）。原实现首字节后所有超时预算即失效，半死流可挂住数百秒。
+	DefaultStreamIdleTimeout = 90 * time.Second
 	// DefaultMinRetryBudget 共享重试预算下限 (P1-5: max(120s, ...))。
 	DefaultMinRetryBudget = 120 * time.Second
 	// DefaultRetryBudgetRatio 剩余会话预算的提取比例 (P1-5: 0.15)。
@@ -38,6 +42,19 @@ const (
 
 // ErrFirstTokenTimeout 标识一次上游首字节等待超时 (含响应头等待与 200 后首行等待)。
 var ErrFirstTokenTimeout = errors.New("upstream_first_byte_timeout")
+
+// ErrStreamIdleTimeout 标识流式响应在首字节之后发生分块间静默超时。
+var ErrStreamIdleTimeout = errors.New("upstream_stream_idle_timeout")
+
+func (c *Client) effectiveStreamIdleTimeout() time.Duration {
+	if c == nil || c.StreamIdleTimeout < 0 {
+		return 0
+	}
+	if c.StreamIdleTimeout == 0 {
+		return DefaultStreamIdleTimeout
+	}
+	return c.StreamIdleTimeout
+}
 
 // ErrRetryBudgetExhausted 标识一次逻辑 LLM 调用的共享重试预算已耗尽。
 var ErrRetryBudgetExhausted = errors.New("llm_retry_budget_exhausted")

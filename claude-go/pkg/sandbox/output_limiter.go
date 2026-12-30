@@ -56,7 +56,7 @@ func NewOutputLimiter(opts OutputOptions) (*OutputLimiter, error) {
 	}
 	logRoot := opts.LogRoot
 	if logRoot == "" {
-		logRoot = filepath.Join(".", ".claude-go", "sandboxes")
+		logRoot = DefaultSandboxLogRoot()
 	}
 	logDir := filepath.Join(logRoot, opts.ID)
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
