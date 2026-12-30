@@ -91,12 +91,13 @@ func (a *BunnyAdapter) SubmitGoalTurn(ctx context.Context, req SubmitTurnRequest
 	}
 	workerID := a.pickWorker(req.SessionID, req.WorkerID)
 	httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/internal/goal/workers", nil)
-	var wb *sessionapi.WorkerTurnBudget
-	if req.Budget != nil {
-		wb = &sessionapi.WorkerTurnBudget{
-			MaxTurns: req.Budget.MaxTurns, RunMaxTokens: int(req.Budget.MaxTokens),
-			WallTimeoutSec: req.Budget.WallTimeoutSec,
-		}
+	budget := req.Budget
+	if budget == nil {
+		budget = &Budget{MaxTurns: 20, WallTimeoutSec: 1800}
+	}
+	wb := &sessionapi.WorkerTurnBudget{
+		MaxTurns: budget.MaxTurns, RunMaxTokens: int(budget.MaxTokens),
+		WallTimeoutSec: budget.WallTimeoutSec,
 	}
 	res, err := a.workers.SubmitWorkerMessage(httpReq, req.SessionID, sessionapi.WorkerIncoming{
 		ID: req.TurnKey, TurnKey: req.TurnKey, GoalID: req.GoalID, Text: req.Content,
@@ -172,6 +173,7 @@ func (a *BunnyAdapter) Inspect(ctx context.Context, sessionID string) (SessionSn
 			if bound != "" && w.WorkerID == bound {
 				snap.TurnRunning = true
 				snap.RunningTurnID = w.CurrentMessageID
+				snap.RunningTurnKey = w.CurrentMessageID
 			} else {
 				snap.BackgroundTasks++
 			}
@@ -233,7 +235,7 @@ func (a *BunnyAdapter) EmitNotice(ctx context.Context, sessionID, text string) e
 	httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/internal/goal/notice", nil)
 	_, err := a.workers.SubmitWorkerMessage(httpReq, sessionID, sessionapi.WorkerIncoming{
 		ID: fmt.Sprintf("goal-notice-%d", time.Now().UnixNano()), Text: text,
-		WorkerID: workerID, Delivery: "queue", Source: "interactive", From: "goal",
+		WorkerID: workerID, Delivery: "queue", Source: "goal_notice", From: "goal",
 	})
 	return err
 }

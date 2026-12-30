@@ -277,12 +277,15 @@ func TestMachineProposalAndModelPauseUserMessage(t *testing.T) {
 		t.Fatal("proposal expiry timer missing")
 	}
 	// decline leaves goal untouched
-	stpa, _ := Step(stp, Event{Type: EventProposalDecision, Now: now, Decision: "decline"}, DefaultConfig())
+	stpa, _ := Step(stp, Event{Type: EventProposalDecision, Now: now, ProposalID: stp.PendingProposal.ProposalID, Decision: "decline"}, DefaultConfig())
 	if stpa.PendingProposal != nil || stpa.GoalID != "g1" {
 		t.Fatalf("decline wrong: %+v", stpa)
 	}
 	// approve replaces goal
-	stp2, _ := Step(stp, Event{Type: EventProposalDecision, Now: now, Decision: "approve", GoalID: "g2"}, DefaultConfig())
+	if stpBad, _ := Step(stp, Event{Type: EventProposalDecision, Now: now, Decision: "approve", GoalID: "g2"}, DefaultConfig()); stpBad.PendingProposal == nil || stpBad.GoalID != "g1" {
+		t.Fatalf("empty proposal id must be rejected: %+v", stpBad)
+	}
+	stp2, _ := Step(stp, Event{Type: EventProposalDecision, Now: now, ProposalID: stp.PendingProposal.ProposalID, Decision: "approve", GoalID: "g2"}, DefaultConfig())
 	if stp2.PendingProposal != nil || stp2.GoalID != "g2" || stp2.Condition != "Ship release" || stp2.Status != StatusActive {
 		t.Fatalf("approve wrong: %+v", stp2)
 	}
@@ -626,7 +629,17 @@ func TestManagerToolsAndProposal(t *testing.T) {
 	if !strings.Contains(js, `"condition":"Direct goal"`) || !strings.Contains(js, `"paused":false`) {
 		t.Fatalf("getgoal after direct set wrong: %s", js)
 	}
-	pr, err := m.PauseGoalFromTool(ctx, "s3", "", "need password")
+	// Same-turn self-pause right after SetGoal must be refused (C4).
+	pr, err := m.PauseGoalFromTool(ctx, "s3", req.TurnKey, "need password")
+	if err == nil || pr != PauseGoalResultSetTurn {
+		t.Fatalf("same-turn pause must be refused: %q err=%v", pr, err)
+	}
+	// After a fresh goal/turn, tool pause works and records pending model pause.
+	if _, err := m.SetGoal(ctx, "s3", SetGoalInput{Condition: "Pause later"}); err != nil {
+		t.Fatal(err)
+	}
+	waitTurn(t, ad)
+	pr, err = m.PauseGoalFromTool(ctx, "s3", "", "need password")
 	if err != nil || pr != PauseGoalResultOK {
 		t.Fatalf("pause tool failed: %q err=%v", pr, err)
 	}
@@ -896,4 +909,73 @@ func TestCoreDecideDeterministicGoalIDAndVersion(t *testing.T) {
 
 func emptyGoalStateForCore(sid string) GoalState {
 	return GoalState{SessionID: sid, Plane: PlaneLocalCLI, Version: 7}
+}
+
+func TestHandoffInFlightNaturalSettleMigrates(t *testing.T) {
+	now := t0
+	st := baseState(now)
+	st, _ = Step(st, Event{Type: EventDispatch, Now: now}, DefaultConfig())
+	tk := st.ActiveTurnKey
+	oldEpoch := st.Epoch
+	st, eff := Step(st, Event{Type: EventStartHandoff, Now: now, ToPlane: PlaneBunny, DrainTimeout: 90 * time.Second}, DefaultConfig())
+	if st.PendingHandoff == nil || st.PendingHandoff.Phase != "draining" || st.Epoch == oldEpoch {
+		t.Fatalf("handoff not draining: %+v", st)
+	}
+	_ = eff
+	// Natural completion of the in-flight turn carries the pre-handoff epoch.
+	st2, eff2 := Step(st, Event{Type: EventTurnSettled, Now: now.Add(time.Second), TurnKey: tk, Epoch: oldEpoch, Outcome: OutcomeCompleted, ModelCalls: 1}, DefaultConfig())
+	if st2.PendingHandoff == nil || st2.PendingHandoff.Phase != "migrating" {
+		t.Fatalf("handoff drain did not migrate: %+v", st2)
+	}
+	if st2.ActiveTurnKey != "" {
+		t.Fatalf("active turn must clear: %q", st2.ActiveTurnKey)
+	}
+	foundMigrate := false
+	for _, e := range eff2 {
+		if e.Type == EffectHandoffMigrate && e.ToPlane == PlaneBunny {
+			foundMigrate = true
+		}
+	}
+	if !foundMigrate {
+		t.Fatalf("missing handoff migrate effect: %+v", eff2)
+	}
+}
+
+func TestHandoffRollbackClearsActiveTurn(t *testing.T) {
+	now := t0
+	st := baseState(now)
+	st, _ = Step(st, Event{Type: EventDispatch, Now: now}, DefaultConfig())
+	st, _ = Step(st, Event{Type: EventStartHandoff, Now: now, ToPlane: PlaneBunny, DrainTimeout: 90 * time.Second}, DefaultConfig())
+	st2, eff := Step(st, Event{Type: EventHandoffRollback, Now: now.Add(time.Second), Reason: "migrate failed"}, DefaultConfig())
+	if st2.PendingHandoff != nil || st2.ActiveTurnKey != "" || st2.ActiveTurnID != "" || st2.Phase != PhaseIdleReady {
+		t.Fatalf("rollback did not clear turn state: %+v", st2)
+	}
+	for _, e := range eff {
+		if e.Type == EffectDispatchNow {
+			t.Fatalf("rollback with live turn must defer dispatch: %+v", eff)
+		}
+	}
+}
+
+func TestBindTurnRejectedAfterPauseAndCoreTokensVersion(t *testing.T) {
+	now := t0
+	st := baseState(now)
+	st, _ = Step(st, Event{Type: EventDispatch, Now: now}, DefaultConfig())
+	paused, _ := Step(st, Event{Type: EventPause, Now: now, PauseKind: PauseManual, Reason: "manual"}, DefaultConfig())
+	got, _ := Step(paused, Event{Type: EventBindTurn, Now: now, TurnID: "turn-late", TurnKey: st.ActiveTurnKey, Epoch: st.Epoch}, DefaultConfig())
+	if got.ActiveTurnID != "" {
+		t.Fatalf("late bind must be ignored after pause: %+v", got)
+	}
+	// Core RPC maps Tokens and turnKey epoch fallback.
+	resp := CoreDecide(DecideRequest{
+		State: st,
+		Event: CoreEvent{Type: "turn_settled", TurnKey: st.ActiveTurnKey, Outcome: string(OutcomeCompleted), ModelCalls: 1, Tokens: 321},
+		Now:   &now,
+	})
+	if resp.NextState.TotalTokensUsed != 321 {
+		t.Fatalf("core tokens dropped: %+v", resp.NextState.TotalTokensUsed)
+	}
+	if resp.NextState.Version <= st.Version {
+		t.Fatalf("version must increase on state change: %d -> %d", st.Version, resp.NextState.Version)
+	}
 }

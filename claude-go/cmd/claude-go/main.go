@@ -2513,9 +2513,11 @@ JSON 配置文件示例:
 				var rcAdapter *goal.RCAdapter
 				if rcManager != nil {
 					rcAdapter = goal.NewRCAdapter(goal.RCAdapterDeps{
-						RC:         rcManager,
-						Transcript: transcriptFn,
-						StatusSink: statusSink,
+						RC:            rcManager,
+						Transcript:    transcriptFn,
+						StatusSink:    statusSink,
+						Trusted:       goalWorkspaceTrusted,
+						HooksRestrict: goalHooksRestrictedForCwd,
 						ActiveWorkers: func(sid string) int {
 							if sm == nil {
 								return 0
@@ -2631,7 +2633,7 @@ JSON 配置文件示例:
 					}
 				})
 				feishu.SetGoalWorkerRemovedHook(func(sid, wid string) {
-					if bunnyAdapter != nil {
+					if bunnyAdapter != nil && (wid == "" || bunnyAdapter.BoundWorker(sid) == wid) {
 						bunnyAdapter.BindWorker(sid, "")
 					}
 					if goalManager != nil {
@@ -7955,6 +7957,70 @@ func goalTranscriptMessages(ss statestore.StateStore, sid string, opts goal.Tran
 		out = append(out, goal.Message{Role: role, Content: text})
 	}
 	return out, nil
+}
+
+// goalWorkspaceTrusted mirrors the CLI trust gate: explicit env override wins;
+// otherwise ~/.claude.json projects[cwd].hasTrustDialogAccepted=false means untrusted.
+func goalWorkspaceTrusted(cwd string) bool {
+	if v := strings.TrimSpace(os.Getenv("GOAL_WORKSPACE_TRUSTED")); v == "1" || strings.EqualFold(v, "true") {
+		return true
+	}
+	if v := strings.TrimSpace(os.Getenv("GOAL_WORKSPACE_TRUSTED")); v == "0" || strings.EqualFold(v, "false") {
+		return false
+	}
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return true
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return true
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".claude.json"))
+	if err != nil {
+		return true
+	}
+	var doc struct {
+		Projects map[string]struct {
+			HasTrustDialogAccepted *bool `json:"hasTrustDialogAccepted"`
+		} `json:"projects"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return true
+	}
+	if p, ok := doc.Projects[cwd]; ok && p.HasTrustDialogAccepted != nil {
+		return *p.HasTrustDialogAccepted
+	}
+	return true
+}
+
+// goalHooksRestrictedForCwd checks real settings (env, project/user .claude/settings*.json)
+// for disableAllHooks / allowManagedHooksOnly flags.
+func goalHooksRestrictedForCwd(cwd string) bool {
+	if goalRuntimeConfig().HooksRestricted {
+		return true
+	}
+	var paths []string
+	if strings.TrimSpace(cwd) != "" {
+		paths = append(paths, filepath.Join(cwd, ".claude", "settings.json"), filepath.Join(cwd, ".claude", "settings.local.json"))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		paths = append(paths, filepath.Join(home, ".claude", "settings.json"), filepath.Join(home, ".claude", "settings.local.json"))
+	}
+	for _, p := range paths {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			DisableAllHooks       bool `json:"disableAllHooks"`
+			AllowManagedHooksOnly bool `json:"allowManagedHooksOnly"`
+		}
+		if json.Unmarshal(raw, &doc) == nil && (doc.DisableAllHooks || doc.AllowManagedHooksOnly) {
+			return true
+		}
+	}
+	return false
 }
 
 // goalTranscriptStatusSink appends goal_status attachment records to the

@@ -505,7 +505,9 @@ func (w *Worker) runTurn(ctx context.Context, admit admitFunc, entry *LedgerEntr
 		errText = errString(runErr)
 		lowerErr := strings.ToLower(errText)
 		if strings.Contains(lowerErr, "max_turns") || strings.Contains(lowerErr, "max tokens") ||
-			strings.Contains(lowerErr, "max_tokens") || strings.Contains(lowerErr, "budget_exhausted") {
+			strings.Contains(lowerErr, "max_tokens") || strings.Contains(lowerErr, "budget_exhausted") ||
+			strings.Contains(lowerErr, "wall_timeout") || strings.Contains(lowerErr, "wall timeout") ||
+			strings.Contains(lowerErr, "turn_timeout") || strings.Contains(lowerErr, "turn timeout") {
 			outcome = "slice_budget_exhausted"
 			status = "completed"
 		}

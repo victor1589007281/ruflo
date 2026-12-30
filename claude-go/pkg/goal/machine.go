@@ -71,10 +71,45 @@ func Step(st GoalState, ev Event, cfg Config) (GoalState, []Effect) {
 		}
 		return st, nil
 	case EventBindTurn:
+		if st.Status != StatusActive || st.Phase != PhaseTurnRunning {
+			return st, nil
+		}
+		if ev.Epoch != 0 && ev.Epoch != st.Epoch {
+			return st, nil
+		}
+		if ev.TurnKey != "" && ev.TurnKey != st.ActiveTurnKey {
+			return st, nil
+		}
 		if ev.TurnID != "" && st.ActiveTurnID != ev.TurnID {
 			st.ActiveTurnID = ev.TurnID
 		}
 		return st, nil
+	case EventUpdateBudget:
+		if st.GoalID == "" || st.Status.Terminal() {
+			return st, nil
+		}
+		if ev.SliceBudget != nil {
+			st.SliceBudget = ev.SliceBudget
+		}
+		if ev.TotalBudget != nil {
+			if st.TotalBudget == nil {
+				st.TotalBudget = &GoalBudget{}
+			}
+			if ev.TotalBudget.MaxTurns > 0 {
+				st.TotalBudget.MaxTurns = ev.TotalBudget.MaxTurns
+			}
+			if ev.TotalBudget.MaxTokens > 0 {
+				st.TotalBudget.MaxTokens = ev.TotalBudget.MaxTokens
+			}
+			if ev.TotalBudget.MaxWallTimeSec > 0 {
+				st.TotalBudget.MaxWallTimeSec = ev.TotalBudget.MaxWallTimeSec
+			}
+			if ev.TotalBudget.DeadlineAt != nil {
+				st.TotalBudget.DeadlineAt = ev.TotalBudget.DeadlineAt
+			}
+		}
+		st.UpdatedAt = now
+		return st, statusEffects(st, now)
 	case EventEvalResult:
 		return stepEvalResult(st, ev, cfg, now)
 	case EventTimer:
@@ -200,14 +235,25 @@ func Step(st GoalState, ev Event, cfg Config) (GoalState, []Effect) {
 			return st, nil
 		}
 		plan := st.PendingHandoff
+		hadTurn := st.ActiveTurnKey != "" || st.ActiveTurnID != "" || st.Phase == PhaseTurnRunning
 		st.Epoch++
 		st.PendingHandoff = nil
 		st.Plane = plan.FromPlane
 		st.BindingWorkerID = plan.FromWorkerID
 		st.HandoffError = ev.Reason
+		st.ActiveTurnKey = ""
+		st.ActiveTurnID = ""
+		st.TurnStartedAt = nil
 		if st.Status == StatusActive {
 			st.Phase = PhaseIdleReady
-			effects = append(effects, Effect{Type: EffectDispatchNow, Epoch: st.Epoch})
+			if hadTurn {
+				// The old plane's turn may still be settling; let the dispatch
+				// precheck absorb it on a short timer instead of double-running.
+				at := now.Add(5 * time.Second)
+				effects = append(effects, Effect{Type: EffectScheduleTimer, TimerKind: "dispatch", At: at, Epoch: st.Epoch})
+			} else {
+				effects = append(effects, Effect{Type: EffectDispatchNow, Epoch: st.Epoch})
+			}
 		}
 		effects = append(effects, statusEffects(st, now)...)
 		return st, effects
@@ -331,7 +377,7 @@ func stepProposalDecision(st GoalState, ev Event, cfg Config, now time.Time) (Go
 	if prop == nil {
 		return st, nil
 	}
-	if ev.ProposalID != "" && ev.ProposalID != prop.ProposalID {
+	if ev.ProposalID == "" || ev.ProposalID != prop.ProposalID {
 		return st, nil
 	}
 	expired := now.After(prop.ExpiresAt)
@@ -404,7 +450,8 @@ func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalSta
 		}
 		return st, nil
 	}
-	if ev.Epoch != st.Epoch {
+	handoffDrain := st.PendingHandoff != nil && st.ActiveTurnKey != "" && ev.TurnKey == st.ActiveTurnKey
+	if ev.Epoch != st.Epoch && !handoffDrain {
 		return st, nil
 	}
 	seq := ev.Seq
@@ -443,6 +490,7 @@ func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalSta
 			st.RetryKind = ""
 			st.QuotaWaits = 0
 			st.TimeoutRetries = 0
+			st.RestartRecoveries = 0
 		}
 		st.TotalTokensUsed += uint64(maxInt64(ev.Tokens, 0))
 		if st.PendingModelPause {
@@ -491,18 +539,8 @@ func handleTurnFailure(st GoalState, f *UpstreamFailure, cfg Config, now time.Ti
 		f = &UpstreamFailure{Kind: FailureUnknown, IsTransient: false}
 	}
 	if kind, fatal := f.FatalPauseKind(); fatal && cfg.KeepOnFatalError {
-		if kind == PauseContextLimit && !st.CompactAttempted {
-			st.CompactAttempted = true
-			st.RetryKind = "turn"
-			at := now.Add(5 * time.Second)
-			st.RetryAt = &at
-			st.Phase = PhaseRetryBackoff
-			return st, []Effect{
-				{Type: EffectCompact, Epoch: st.Epoch},
-				{Type: EffectScheduleTimer, TimerKind: "retry", At: at, Epoch: st.Epoch},
-				{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)},
-			}
-		}
+		// PTL surfaced after the engine's own reactive compact failed/declined;
+		// never send a literal "/compact" message to the model.
 		n, pe := stepPause(st, kind, f.Message, now, cfg)
 		return n, append(pe, statusEffects(n, now)...)
 	}
@@ -971,6 +1009,10 @@ func stepTurnRejected(st GoalState, ev Event, cfg Config, now time.Time) (GoalSt
 			n, pe := stepPause(st, PauseTurnError, "repeated crashes during goal turn", now, cfg)
 			return n, append(pe, statusEffects(n, now)...)
 		}
+		st.Phase = PhaseIdleReady
+		st.ActiveTurnID = ""
+		at := now.Add(5 * time.Second)
+		return st, append([]Effect{{Type: EffectScheduleTimer, TimerKind: "dispatch", At: at, Epoch: st.Epoch}}, statusEffects(st, now)...)
 	}
 	st.Phase = PhaseIdleReady
 	st.ConflictAttempts = 0

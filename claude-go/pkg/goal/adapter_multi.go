@@ -128,6 +128,13 @@ func (m *MultiAdapter) MigratePlane(ctx context.Context, sessionID string, fromP
 	return "", fmt.Errorf("goal: adapter for %s cannot migrate", toPlane)
 }
 
+// BindWorker delegates binding restoration to the Bunny plane adapter.
+func (m *MultiAdapter) BindWorker(sessionID, workerID string) {
+	if b, ok := m.Bunny.(interface{ BindWorker(string, string) }); ok {
+		b.BindWorker(sessionID, workerID)
+	}
+}
+
 func (m *MultiAdapter) BoundWorker(sessionID string) string {
 	a := m.adapterFor(m.plane(sessionID))
 	if b, ok := a.(interface{ BoundWorker(string) string }); ok {

@@ -112,6 +112,8 @@ func (m *Manager) writeGoalError(w http.ResponseWriter, err error, st GoalState)
 		writeGoalErr(w, http.StatusForbidden, "untrusted_workspace", GoalGateUntrusted, nil)
 	case errors.Is(err, ErrGateHooksRestricted):
 		writeGoalErr(w, http.StatusForbidden, "hooks_restricted", GoalGateHooksRestricted, nil)
+	case errors.Is(err, ErrMemStore):
+		writeGoalErr(w, http.StatusConflict, "memstore_rejected", err.Error(), nil)
 	case errors.Is(err, ErrGoalPlaneConflict):
 		writeGoalErr(w, http.StatusConflict, "goal_plane_conflict", err.Error(), map[string]any{"plane": st.Plane})
 	case errors.Is(err, ErrStaleEpoch):
@@ -168,6 +170,40 @@ func (m *Manager) handleGoalRoot(w http.ResponseWriter, r *http.Request, session
 			if ba, ok := m.adapter.(interface{ BindWorker(string, string) }); ok {
 				ba.BindWorker(sessionID, in.BindingWorkerID)
 			}
+		}
+		writeGoalJSON(w, http.StatusOK, map[string]any{"goal": st})
+	case http.MethodPatch:
+		var in struct {
+			MaxIter     int         `json:"max_iter"`
+			DeadlineSec int64       `json:"deadline_sec"`
+			SliceBudget *Budget     `json:"sliceBudget"`
+			TotalBudget *GoalBudget `json:"totalBudget"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeGoalErr(w, http.StatusBadRequest, "invalid_json", "请求体不是合法 JSON: "+err.Error(), nil)
+			return
+		}
+		total := in.TotalBudget
+		if in.MaxIter > 0 || in.DeadlineSec > 0 {
+			if total == nil {
+				total = &GoalBudget{}
+			}
+			if in.MaxIter > 0 {
+				if in.MaxIter > 5000 {
+					writeGoalErr(w, http.StatusBadRequest, "invalid_max_iter", "max_iter 过大", nil)
+					return
+				}
+				total.MaxTurns = in.MaxIter
+			}
+			if in.DeadlineSec > 0 {
+				at := time.Now().Add(time.Duration(in.DeadlineSec) * time.Second)
+				total.DeadlineAt = &at
+			}
+		}
+		st, err := m.UpdateBudget(r.Context(), sessionID, in.SliceBudget, total)
+		if err != nil {
+			m.writeGoalError(w, err, st)
+			return
 		}
 		writeGoalJSON(w, http.StatusOK, map[string]any{"goal": st})
 	case http.MethodDelete:

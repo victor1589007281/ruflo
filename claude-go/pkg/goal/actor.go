@@ -307,7 +307,7 @@ func (a *actor) executeEffects(effects []Effect) {
 				}
 			}
 		case EffectSubmitTurn:
-			go a.submitTurn(e)
+			a.submitTurn(e)
 		case EffectCallEvaluator:
 			st, _ := a.snapshot()
 			a.launchEvaluator(st, e.Epoch)
@@ -360,7 +360,7 @@ func (a *actor) submitTurn(e Effect) {
 			}
 		}
 		if turnID != "" {
-			a.send(Event{Type: EventBindTurn, TurnID: turnID, Now: a.mgr.now()})
+			a.send(Event{Type: EventBindTurn, TurnID: turnID, TurnKey: e.TurnKey, Epoch: e.Epoch, Now: a.mgr.now()})
 		}
 		return
 	}

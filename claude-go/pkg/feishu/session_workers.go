@@ -676,7 +676,7 @@ func (sm *SessionManager) SubmitWorkerMessage(r *http.Request, sessionID string,
 	if err != nil {
 		return nil, err
 	}
-	if msg.Source != "goal" && msg.Source != "schedule" {
+	if msg.Source == "" || msg.Source == "interactive" {
 		if hook := getGoalUserMessageHook(); hook != nil {
 			go hook(sessionID)
 		}

@@ -3,6 +3,8 @@ package goal
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"reflect"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,7 +28,8 @@ func CoreDecide(req DecideRequest) DecideResponse {
 		ev.GoalID = "g_" + hex.EncodeToString(h[:8])
 	}
 	next, effects := Step(req.State, ev, cfg)
-	if len(effects) > 0 {
+	changed := len(effects) > 0 || !reflect.DeepEqual(next, req.State)
+	if changed {
 		next.Version = req.State.Version + 1
 	} else {
 		next.Version = req.State.Version
@@ -86,6 +89,10 @@ func goalEventFromCore(st GoalState, ce CoreEvent, now time.Time, cfg Config) Ev
 	case "dispatch":
 		ev.Type = EventDispatch
 		ev.Epoch = ce.Epoch
+	case "update_budget":
+		ev.Type = EventUpdateBudget
+		ev.SliceBudget = ce.SliceBudget
+		ev.TotalBudget = ce.TotalBudget
 	case "resume":
 		ev.Type = EventResume
 	case "clear":
@@ -99,8 +106,17 @@ func goalEventFromCore(st GoalState, ce CoreEvent, now time.Time, cfg Config) Ev
 		ev.TurnKey = ce.TurnKey
 		ev.Seq = ce.Seq
 		ev.Epoch = ce.Epoch
+		if tkEpoch, tkSeq, ok := parseCoreGoalTurnKey(ce.TurnKey); ok {
+			if ev.Epoch == 0 {
+				ev.Epoch = tkEpoch
+			}
+			if ev.Seq == 0 {
+				ev.Seq = tkSeq
+			}
+		}
 		ev.Failure = ce.Failure
 		ev.ModelCalls = ce.ModelCalls
+		ev.Tokens = ce.Tokens
 		ev.BackgroundTasks = ce.BackgroundTasks
 	case "turn_rejected":
 		ev.Type = EventTurnRejected
@@ -191,4 +207,24 @@ func itoa(n int) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+// parseCoreGoalTurnKey parses goal:<gid>:<seq>:e<epoch> for CoreEvent fallback.
+func parseCoreGoalTurnKey(tk string) (epoch int64, seq uint64, ok bool) {
+	if !strings.HasPrefix(tk, "goal:") {
+		return 0, 0, false
+	}
+	parts := strings.Split(tk, ":")
+	if len(parts) < 4 {
+		return 0, 0, false
+	}
+	if n, err := strconv.ParseUint(parts[2], 10, 64); err == nil {
+		seq = n
+	}
+	if strings.HasPrefix(parts[len(parts)-1], "e") {
+		if n, err := strconv.ParseInt(strings.TrimPrefix(parts[len(parts)-1], "e"), 10, 64); err == nil {
+			epoch = n
+		}
+	}
+	return epoch, seq, true
 }

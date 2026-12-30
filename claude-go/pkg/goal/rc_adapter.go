@@ -21,7 +21,6 @@ var (
 	_ RuntimeAdapter      = (*RCAdapter)(nil)
 	_ SessionTurnCanceler = (*RCAdapter)(nil)
 	_ UserNotifier        = (*RCAdapter)(nil)
-	_ Compacter           = (*RCAdapter)(nil)
 )
 
 // RCAdapter implements RuntimeAdapter on top of the claude-go RC TurnController.
@@ -30,6 +29,8 @@ type RCAdapter struct {
 	transcript    TranscriptProvider
 	sink          StatusSink
 	activeWorkers func(sessionID string) int
+	trusted       func(cwd string) bool
+	hooksRestrict func(cwd string) bool
 }
 
 // RCAdapterDeps configures an RCAdapter.
@@ -38,6 +39,8 @@ type RCAdapterDeps struct {
 	Transcript    TranscriptProvider
 	StatusSink    StatusSink
 	ActiveWorkers func(sessionID string) int
+	Trusted       func(cwd string) bool
+	HooksRestrict func(cwd string) bool
 }
 
 func NewRCAdapter(deps RCAdapterDeps) *RCAdapter {
@@ -46,6 +49,8 @@ func NewRCAdapter(deps RCAdapterDeps) *RCAdapter {
 		transcript:    deps.Transcript,
 		sink:          deps.StatusSink,
 		activeWorkers: deps.ActiveWorkers,
+		trusted:       deps.Trusted,
+		hooksRestrict: deps.HooksRestrict,
 	}
 }
 
@@ -249,6 +254,12 @@ func (a *RCAdapter) Inspect(ctx context.Context, sessionID string) (SessionSnaps
 	snap.Model = st.Config.Model
 	snap.Cwd = st.Config.Cwd
 	snap.PermMode = st.Config.PermMode
+	if a.trusted != nil {
+		snap.Untrusted = !a.trusted(snap.Cwd)
+	}
+	if a.hooksRestrict != nil {
+		snap.HooksRestricted = a.hooksRestrict(snap.Cwd)
+	}
 	if a.activeWorkers != nil {
 		snap.ActiveWorkers = a.activeWorkers(sessionID)
 	}
@@ -310,23 +321,8 @@ func (a *RCAdapter) EmitNotice(ctx context.Context, sessionID, text string) erro
 		return err
 	}
 	if ope, ok := te.(remotecontrol.OptionsPostMessageEngine); ok {
-		_, err = ope.PostMessageWithOptions(ctx, text, "", nil, nil, nil, remotecontrol.PostMessageOptions{Source: "interactive"})
+		_, err = ope.PostMessageWithOptions(ctx, text, "", nil, nil, nil, remotecontrol.PostMessageOptions{Source: "goal_notice"})
 		return err
 	}
 	return nil
-}
-
-// Compact triggers the CLI's native /compact command through the interactive
-// outbox (used once on PTL before pausing the goal).
-func (a *RCAdapter) Compact(ctx context.Context, sessionID string) error {
-	te, err := a.engine(ctx, sessionID)
-	if err != nil {
-		return err
-	}
-	if ope, ok := te.(remotecontrol.OptionsPostMessageEngine); ok {
-		_, err = ope.PostMessageWithOptions(ctx, "/compact", "", nil, nil, nil, remotecontrol.PostMessageOptions{Source: "interactive"})
-		return err
-	}
-	_, err = te.PostMessage(ctx, "/compact", "", nil, nil)
-	return err
 }

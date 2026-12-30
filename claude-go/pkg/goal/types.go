@@ -323,6 +323,7 @@ const (
 	EventPause              EventType = "pause"
 	EventResume             EventType = "resume"
 	EventClear              EventType = "clear"
+	EventUpdateBudget       EventType = "update_budget"
 	EventUserMessage        EventType = "user_message"
 	EventStartHandoff       EventType = "start_handoff"
 	EventHandoffPhase       EventType = "handoff_phase"
@@ -448,6 +449,8 @@ type SessionSnapshot struct {
 	PermMode        string
 	Model           string
 	Cwd             string
+	Untrusted       bool
+	HooksRestricted bool
 }
 
 type SubmitTurnRequest struct {

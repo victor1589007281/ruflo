@@ -86,6 +86,7 @@ func NewManager(deps ManagerDeps) *Manager {
 		restoreDelay:     deps.RestoreDelay,
 		planeResolver:    deps.PlaneResolver,
 		sessionValidator: deps.SessionValidator,
+		rejectMemStore:   deps.RejectMemStore,
 		actors:           map[string]*actor{},
 		hub:              NewHub(),
 	}
@@ -196,6 +197,12 @@ func (m *Manager) SetGoal(ctx context.Context, sid string, in SetGoalInput) (Goa
 	}
 	if m.adapter != nil {
 		if snap, ierr := m.adapter.Inspect(context.Background(), sid); ierr == nil {
+			if snap.Untrusted {
+				return GoalState{}, ErrGateUntrusted
+			}
+			if snap.HooksRestricted {
+				return GoalState{}, ErrGateHooksRestricted
+			}
 			if strings.EqualFold(strings.TrimSpace(snap.PermMode), "plan") {
 				return GoalState{}, ErrPlanMode
 			}
@@ -518,6 +525,25 @@ func (m *Manager) ApplyControllerOff(ctx context.Context) int {
 	return n
 }
 
+// UpdateBudget adjusts a goal's budgets without resetting progress.
+func (m *Manager) UpdateBudget(ctx context.Context, sid string, slice *Budget, total *GoalBudget) (GoalState, error) {
+	a, ok, err := m.getActor(sid, false)
+	if err != nil {
+		return GoalState{}, err
+	}
+	if !ok {
+		st, has, lerr := m.store.Load(sid)
+		if lerr != nil || !has || st.Status.Terminal() {
+			return GoalState{}, ErrNoActiveGoal
+		}
+		a, _, err = m.getActor(sid, true)
+		if err != nil {
+			return GoalState{}, err
+		}
+	}
+	return a.call(ctx, Event{Type: EventUpdateBudget, Now: m.now(), SliceBudget: slice, TotalBudget: total})
+}
+
 // RestoreAll reconciles all active goals from KV after a process restart (§7.3).
 func (m *Manager) RestoreAll(ctx context.Context) error {
 	active, err := m.store.ListActive()
@@ -556,6 +582,11 @@ func (m *Manager) RestoreSessionNow(sid string) error {
 	st, has, err := m.store.Load(sid)
 	if err != nil || !has || st.Status.Terminal() {
 		return err
+	}
+	if st.BindingWorkerID != "" {
+		if b, ok := m.adapter.(interface{ BindWorker(string, string) }); ok {
+			b.BindWorker(sid, st.BindingWorkerID)
+		}
 	}
 	a, _, err := m.getActor(sid, true)
 	if err != nil {
@@ -652,6 +683,19 @@ func (m *Manager) SetGoalFromTool(ctx context.Context, sessionID, turnID, condit
 	if cond == "" || len([]rune(cond)) > 500 {
 		return "", errors.New("SetGoal condition must be 1..500 characters")
 	}
+	if m.adapter != nil {
+		if snap, ierr := m.adapter.Inspect(ctx, sessionID); ierr == nil {
+			if snap.Untrusted {
+				return "", ErrGateUntrusted
+			}
+			if snap.HooksRestricted {
+				return "", ErrGateHooksRestricted
+			}
+			if strings.EqualFold(strings.TrimSpace(snap.PermMode), "plan") {
+				return "", ErrPlanMode
+			}
+		}
+	}
 	a, _, err := m.getActor(sessionID, true)
 	if err != nil {
 		return "", err
@@ -694,14 +738,14 @@ func (m *Manager) PauseGoalFromTool(ctx context.Context, sessionID, turnID, reas
 	if curTurn == "" {
 		curTurn = st.ActiveTurnKey
 	}
-	if st.SetTurnID != "" && curTurn == st.SetTurnID && st.LastCompletedSeq == 0 {
+	if st.SetTurnID != "" && st.LastCompletedSeq == 0 && (curTurn == "" || curTurn == st.SetTurnID) {
 		return PauseGoalResultSetTurn, errors.New(PauseGoalResultSetTurn)
 	}
 	a, _, err := m.getActor(sessionID, true)
 	if err != nil {
 		return "", err
 	}
-	if _, err := a.call(ctx, Event{Type: EventPause, Now: m.now(), Reason: reason, PauseKind: PauseModelPause}); err != nil {
+	if _, err := a.call(ctx, Event{Type: EventPause, Now: m.now(), Reason: reason, PauseKind: PauseModelPause, TurnID: curTurn}); err != nil {
 		return "", err
 	}
 	return PauseGoalResultOK, nil
