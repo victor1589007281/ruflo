@@ -3,7 +3,9 @@ package goal
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/rand"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -463,4 +465,40 @@ func TestApplyControllerOffPausesActiveGoals(t *testing.T) {
 			t.Fatalf("goal %s not paused by controller off: %+v", sid, st)
 		}
 	}
+}
+
+// TestGoalSoak is the configurable soak harness: GOAL_SOAK_SECONDS=86400 runs 24h.
+func TestGoalSoak(t *testing.T) {
+	secs := 0
+	fmt.Sscanf(strings.TrimSpace(os.Getenv("GOAL_SOAK_SECONDS")), "%d", &secs)
+	if secs <= 0 {
+		t.Skip("set GOAL_SOAK_SECONDS to run soak")
+	}
+	deadline := time.Now().Add(time.Duration(secs) * time.Second)
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	events := []Event{
+		{Type: EventDispatch}, {Type: EventPause, PauseKind: PauseManual}, {Type: EventResume},
+		{Type: EventClear}, {Type: EventTimer, TimerKind: "retry"}, {Type: EventTimer, TimerKind: "quota"},
+		{Type: EventTimer, TimerKind: "bg_checkin"}, {Type: EventUserMessage, IsPlainUser: true},
+	}
+	iters, steps := 0, 0
+	for time.Now().Before(deadline) {
+		iters++
+		st := baseState(t0)
+		for i := 0; i < 60; i++ {
+			ev := events[rng.Intn(len(events))]
+			ev.Epoch = st.Epoch
+			ev.Now = t0.Add(time.Duration(i) * time.Second)
+			if ev.Type == EventTimer && ev.TimerKind == "bg_checkin" {
+				ev.BackgroundTasks = rng.Intn(2)
+			}
+			prev := st
+			st, _ = Step(st, ev, DefaultConfig())
+			steps++
+			if prev.Status.Terminal() && st.Status != prev.Status {
+				t.Fatalf("soak terminal mutation %s -> %s", prev.Status, st.Status)
+			}
+		}
+	}
+	t.Logf("goal soak completed: %d sessions, %d steps over %ds", iters, steps, secs)
 }
