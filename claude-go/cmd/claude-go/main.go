@@ -2561,6 +2561,24 @@ JSON 配置文件示例:
 					_, err := host.Get(sid)
 					return err
 				}
+				sessionGate := func(sid string) (string, string, bool, bool, error) {
+					if sm == nil {
+						return "", "", true, true, fmt.Errorf("session manager unavailable")
+					}
+					host := sm.SessionHost()
+					if host == nil {
+						return "", "", true, true, fmt.Errorf("session host unavailable")
+					}
+					sp, err := host.Get(sid)
+					if err != nil {
+						return "", "", true, true, err
+					}
+					cwd := strings.TrimSpace(sp.Cwd)
+					if cwd == "" {
+						cwd = goalDefaultWorkspace()
+					}
+					return cwd, sp.PermissionMode, !goalWorkspaceTrusted(cwd), goalHooksRestrictedForCwd(cwd), nil
+				}
 				goalManager = goal.NewManager(goal.ManagerDeps{
 					Store:            goalStore,
 					Adapter:          goalAdapter,
@@ -2570,6 +2588,7 @@ JSON 配置文件示例:
 					Logf:             log.Printf,
 					PlaneResolver:    planeOf,
 					SessionValidator: sessionValidator,
+					SessionGate:      sessionGate,
 					RejectMemStore:   true,
 				})
 				if rcManager != nil {
@@ -7959,8 +7978,67 @@ func goalTranscriptMessages(ss statestore.StateStore, sid string, opts goal.Tran
 	return out, nil
 }
 
-// goalWorkspaceTrusted mirrors the CLI trust gate: explicit env override wins;
-// otherwise ~/.claude.json projects[cwd].hasTrustDialogAccepted=false means untrusted.
+func goalDefaultWorkspace() string {
+	if v := strings.TrimSpace(os.Getenv("CLAUDE_GO_WORKSPACE")); v != "" {
+		return v
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, "rc-serve", "workspace")
+	}
+	return "/tmp"
+}
+
+type goalTrustCacheEntry struct {
+	modTime int64
+	size    int64
+	trusted map[string]bool
+}
+
+var (
+	goalTrustCacheMu sync.Mutex
+	goalTrustCache   goalTrustCacheEntry
+)
+
+func goalLoadTrustedMap() map[string]bool {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	p := filepath.Join(home, ".claude.json")
+	fi, err := os.Stat(p)
+	if err != nil {
+		return nil
+	}
+	goalTrustCacheMu.Lock()
+	defer goalTrustCacheMu.Unlock()
+	if goalTrustCache.trusted != nil && goalTrustCache.modTime == fi.ModTime().UnixNano() && goalTrustCache.size == fi.Size() {
+		return goalTrustCache.trusted
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	var doc struct {
+		Projects map[string]struct {
+			HasTrustDialogAccepted *bool `json:"hasTrustDialogAccepted"`
+		} `json:"projects"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return nil
+	}
+	m := make(map[string]bool, len(doc.Projects))
+	for k, v := range doc.Projects {
+		if v.HasTrustDialogAccepted != nil {
+			m[filepath.Clean(k)] = *v.HasTrustDialogAccepted
+		}
+	}
+	goalTrustCache = goalTrustCacheEntry{modTime: fi.ModTime().UnixNano(), size: fi.Size(), trusted: m}
+	return m
+}
+
+// goalWorkspaceTrusted is fail-closed for explicit workspaces: missing ~/.claude.json,
+// missing project entry or missing trust flag means untrusted. The service-owned
+// default workspace (sessions with empty spec cwd) is trusted.
 func goalWorkspaceTrusted(cwd string) bool {
 	if v := strings.TrimSpace(os.Getenv("GOAL_WORKSPACE_TRUSTED")); v == "1" || strings.EqualFold(v, "true") {
 		return true
@@ -7970,32 +8048,22 @@ func goalWorkspaceTrusted(cwd string) bool {
 	}
 	cwd = strings.TrimSpace(cwd)
 	if cwd == "" {
+		return false
+	}
+	if filepath.Clean(cwd) == filepath.Clean(goalDefaultWorkspace()) {
 		return true
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return true
+	m := goalLoadTrustedMap()
+	if m == nil {
+		return false
 	}
-	raw, err := os.ReadFile(filepath.Join(home, ".claude.json"))
-	if err != nil {
-		return true
-	}
-	var doc struct {
-		Projects map[string]struct {
-			HasTrustDialogAccepted *bool `json:"hasTrustDialogAccepted"`
-		} `json:"projects"`
-	}
-	if json.Unmarshal(raw, &doc) != nil {
-		return true
-	}
-	if p, ok := doc.Projects[cwd]; ok && p.HasTrustDialogAccepted != nil {
-		return *p.HasTrustDialogAccepted
-	}
-	return true
+	ok, exists := m[filepath.Clean(cwd)]
+	return exists && ok
 }
 
-// goalHooksRestrictedForCwd checks real settings (env, project/user .claude/settings*.json)
-// for disableAllHooks / allowManagedHooksOnly flags.
+// goalHooksRestrictedForCwd checks real settings for disableAllHooks only
+// (allowManagedHooksOnly is about enterprise hooks, not the Go goal controller).
+// Corrupt settings JSON fails closed.
 func goalHooksRestrictedForCwd(cwd string) bool {
 	if goalRuntimeConfig().HooksRestricted {
 		return true
@@ -8013,10 +8081,12 @@ func goalHooksRestrictedForCwd(cwd string) bool {
 			continue
 		}
 		var doc struct {
-			DisableAllHooks       bool `json:"disableAllHooks"`
-			AllowManagedHooksOnly bool `json:"allowManagedHooksOnly"`
+			DisableAllHooks bool `json:"disableAllHooks"`
 		}
-		if json.Unmarshal(raw, &doc) == nil && (doc.DisableAllHooks || doc.AllowManagedHooksOnly) {
+		if json.Unmarshal(raw, &doc) != nil {
+			return true
+		}
+		if doc.DisableAllHooks {
 			return true
 		}
 	}

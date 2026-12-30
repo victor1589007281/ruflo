@@ -622,6 +622,7 @@ type DecideRequest struct {
 type DecideResponse struct {
 	NextState        GoalState     `json:"nextState"`
 	Effects          []Effect      `json:"effects"`
+	Changed          bool          `json:"changed"`
 	GoalStatusRecord *StatusRecord `json:"goalStatusRecord,omitempty"`
 	RetryAfterMs     int64         `json:"retryAfterMs,omitempty"`
 }

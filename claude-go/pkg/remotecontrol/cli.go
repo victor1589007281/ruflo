@@ -1221,7 +1221,8 @@ func (s *cliSession) handleResult(o map[string]any) {
 		}
 	}
 	if usage, ok := o["usage"].(map[string]any); ok {
-		res.InputTokens = cliNumTurns(usage["input_tokens"]) + cliNumTurns(usage["cache_read_input_tokens"]) + cliNumTurns(usage["cache_creation_input_tokens"])
+		// Unified budget metric: non-cached input + output (cache_read excluded).
+		res.InputTokens = cliNumTurns(usage["input_tokens"])
 		res.OutputTokens = cliNumTurns(usage["output_tokens"])
 	}
 	res.Reply = reply

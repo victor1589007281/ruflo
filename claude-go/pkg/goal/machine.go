@@ -159,6 +159,7 @@ func Step(st GoalState, ev Event, cfg Config) (GoalState, []Effect) {
 		st.TimeoutRetries = 0
 		st.EndedAt = nil
 		st.HandoffError = ""
+		st.PendingHandoff = nil
 		effects = append(effects, Effect{Type: EffectCallEvaluator, Epoch: st.Epoch})
 		effects = append(effects, statusEffects(st, now)...)
 		return st, effects
@@ -182,6 +183,8 @@ func Step(st GoalState, ev Event, cfg Config) (GoalState, []Effect) {
 			st.ResumeOnNextUserMsg = false
 			st.AwaitUserEval = true
 			st.PendingModelPause = false
+			at := now.Add(2 * time.Second)
+			effects = append(effects, Effect{Type: EffectScheduleTimer, TimerKind: "dispatch", At: at, Epoch: st.Epoch})
 			effects = append(effects, statusEffects(st, now)...)
 			return st, effects
 		}
@@ -836,6 +839,15 @@ func stepPause(st GoalState, kind PauseKind, reason string, now time.Time, cfg C
 		effects = append(effects, Effect{Type: EffectCancelTurn, TurnID: st.ActiveTurnID, TurnKey: st.ActiveTurnKey, CancelReason: cr})
 	}
 	effects = append(effects, Effect{Type: EffectCancelTimer})
+	if st.PendingHandoff != nil {
+		// User pause during handoff aborts the in-flight handoff: keep identity
+		// but restore the source plane so resume can evaluate/dispatch cleanly.
+		plan := st.PendingHandoff
+		st.Plane = plan.FromPlane
+		st.BindingWorkerID = plan.FromWorkerID
+		st.HandoffError = "handoff aborted: paused"
+		st.PendingHandoff = nil
+	}
 	st.Epoch++
 	st.Status = StatusPaused
 	st.Phase = ""
@@ -960,18 +972,32 @@ func stepStartHandoff(st GoalState, ev Event, cfg Config, now time.Time) (GoalSt
 
 // stepHandoffPhase advances the pending handoff phase (draining/canceling/migrating).
 func stepHandoffPhase(st GoalState, ev Event, now time.Time) (GoalState, []Effect) {
-	if st.PendingHandoff == nil {
+	if st.PendingHandoff == nil || st.Status != StatusActive {
 		return st, nil
 	}
 	switch ev.HandoffPhase {
 	case "draining":
-		st.PendingHandoff.Phase = "draining"
+		if st.PendingHandoff.Phase != "draining" {
+			return st, nil
+		}
 	case "canceling":
+		if st.PendingHandoff.Phase != "draining" && st.PendingHandoff.Phase != "canceling" {
+			return st, nil
+		}
 		st.PendingHandoff.Phase = "canceling"
 		st.PendingHandoff.DeadlineAt = now.Add(5 * time.Second)
 	case "migrating":
+		if st.PendingHandoff.Phase == "migrating" || st.PendingHandoff.Phase == "migrated" {
+			return st, nil
+		}
 		st.PendingHandoff.Phase = "migrating"
+		st.ActiveTurnKey = ""
+		st.ActiveTurnID = ""
+		st.TurnStartedAt = nil
+		st.Phase = PhaseIdleReady
 		return st, []Effect{{Type: EffectHandoffMigrate, ToPlane: st.PendingHandoff.ToPlane, Epoch: st.Epoch}}
+	default:
+		return st, nil
 	}
 	return st, []Effect{{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)}}
 }

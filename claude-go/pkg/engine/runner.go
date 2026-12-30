@@ -1169,8 +1169,13 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 		if ov.PermModeOverride != nil {
 			effectivePerm = *ov.PermModeOverride
 		}
+		runTurnID := trace.From(ctx).RunID
+		if runTurnID == "" {
+			runTurnID = fmt.Sprintf("turn-%d", turn)
+		}
 		tctx := &tool.ToolContext{
 			Cwd:                e.Config.Cwd,
+			TurnID:             runTurnID,
 			PermissionMode:     effectivePerm,
 			MainLoopModel:      e.Config.Model,
 			IsNonInteractive:   e.Config.IsNonInteractive,

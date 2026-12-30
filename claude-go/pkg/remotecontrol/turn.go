@@ -549,7 +549,7 @@ func (t *TurnController) PostMessageWithOptions(ctx context.Context, text string
 		t.wakePump()
 		// 非定时（交互/目标）消息到达且当前正在跑定时任务回合：优雅取消该定时回合 ctx（不杀进程、不写 Interrupted），
 		// 串行泵在本回合退出后自动先跑排队的交互消息。re-check 与上下文捕获均在锁内完成，绝不误取消后来的新交互回合。
-		if !isScheduleSource(itemSource) && rcInteractivePreemptScheduleEnabled() {
+		if !isScheduleSource(itemSource) && itemSource != "goal" && itemSource != "goal_notice" && rcInteractivePreemptScheduleEnabled() {
 			t.preemptScheduleTurnIfRunning()
 		}
 	}
@@ -1023,7 +1023,7 @@ func nextQueuedOutboxIndex(outbox []OutboxItem) int {
 			}
 			continue
 		}
-		if normalizeItemSource(src) == "goal" {
+		if normalizeItemSource(src) == "goal" || normalizeItemSource(src) == "goal_notice" {
 			if firstGoal < 0 {
 				firstGoal = i
 			}

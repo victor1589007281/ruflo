@@ -44,9 +44,10 @@ func goalToolSession(tctx *tool.ToolContext) string {
 }
 
 func goalToolTurn(tctx *tool.ToolContext) string {
-	// ToolContext has no explicit turn id; session-scoped SetTurnID guards use
-	// the active goal turn key when available via SessionID fallback.
-	return ""
+	if tctx == nil {
+		return ""
+	}
+	return strings.TrimSpace(tctx.TurnID)
 }
 
 func isSubagentContext(tctx *tool.ToolContext) bool {

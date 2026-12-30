@@ -34,6 +34,9 @@ type ManagerDeps struct {
 	PlaneResolver func(sessionID string) Plane
 	// SessionValidator checks that the session exists before creating a goal.
 	SessionValidator func(sessionID string) error
+	// SessionGate returns persisted cwd/permMode plus trust/hook gate results
+	// for cold sessions and Bunny workers (where adapter Inspect lacks them).
+	SessionGate func(sessionID string) (cwd, permMode string, untrusted, hooksRestricted bool, err error)
 	// RejectMemStore forbids creating goals on a volatile MemStore (E8).
 	RejectMemStore bool
 }
@@ -52,6 +55,7 @@ type Manager struct {
 	planeResolver    func(string) Plane
 	sessionValidator func(string) error
 	rejectMemStore   bool
+	sessionGate      func(string) (cwd, permMode string, untrusted, hooksRestricted bool, err error)
 
 	mu     sync.Mutex
 	actors map[string]*actor
@@ -87,6 +91,7 @@ func NewManager(deps ManagerDeps) *Manager {
 		planeResolver:    deps.PlaneResolver,
 		sessionValidator: deps.SessionValidator,
 		rejectMemStore:   deps.RejectMemStore,
+		sessionGate:      deps.SessionGate,
 		actors:           map[string]*actor{},
 		hub:              NewHub(),
 	}
@@ -179,6 +184,44 @@ type SetGoalInput struct {
 }
 
 // SetGoal creates or replaces a session goal (T1).
+// checkGates evaluates plan mode / workspace trust / hooks restrictions using
+// adapter inspection plus the persisted session spec fallback (cold sessions,
+// Bunny plane). Missing trust data fails closed via SessionGate.
+func (m *Manager) checkGates(ctx context.Context, sid string) error {
+	var snap SessionSnapshot
+	if m.adapter != nil {
+		if s, err := m.adapter.Inspect(ctx, sid); err == nil {
+			snap = s
+		}
+	}
+	cwd, perm, untrusted, hooks := snap.Cwd, snap.PermMode, snap.Untrusted, snap.HooksRestricted
+	if m.sessionGate != nil {
+		gcwd, gperm, guntrusted, ghooks, gerr := m.sessionGate(sid)
+		if gerr != nil {
+			return fmt.Errorf("%w: %v", ErrSessionNotFound, gerr)
+		}
+		if perm == "" {
+			perm = gperm
+		}
+		if cwd == "" {
+			cwd = gcwd
+		}
+		untrusted = untrusted || guntrusted
+		hooks = hooks || ghooks
+	}
+	_ = cwd
+	if untrusted {
+		return ErrGateUntrusted
+	}
+	if hooks {
+		return ErrGateHooksRestricted
+	}
+	if strings.EqualFold(strings.TrimSpace(perm), "plan") {
+		return ErrPlanMode
+	}
+	return nil
+}
+
 func (m *Manager) SetGoal(ctx context.Context, sid string, in SetGoalInput) (GoalState, error) {
 	cfg := m.Config()
 	if !cfg.ControllerEnabled() {
@@ -195,18 +238,8 @@ func (m *Manager) SetGoal(ctx context.Context, sid string, in SetGoalInput) (Goa
 			return GoalState{}, fmt.Errorf("%w: %v", ErrSessionNotFound, err)
 		}
 	}
-	if m.adapter != nil {
-		if snap, ierr := m.adapter.Inspect(context.Background(), sid); ierr == nil {
-			if snap.Untrusted {
-				return GoalState{}, ErrGateUntrusted
-			}
-			if snap.HooksRestricted {
-				return GoalState{}, ErrGateHooksRestricted
-			}
-			if strings.EqualFold(strings.TrimSpace(snap.PermMode), "plan") {
-				return GoalState{}, ErrPlanMode
-			}
-		}
+	if err := m.checkGates(context.Background(), sid); err != nil {
+		return GoalState{}, err
 	}
 	cond := strings.TrimSpace(in.Condition)
 	if cond == "" || len([]rune(cond)) > cfg.MaxConditionChars {
@@ -610,7 +643,7 @@ func (m *Manager) RestoreSessionNow(sid string) error {
 			// callback drive evaluation; otherwise reconcile as interrupted.
 			if m.adapter != nil {
 				if snap, ierr := m.adapter.Inspect(context.Background(), sid); ierr == nil && snap.TurnRunning {
-					if snap.RunningTurnKey == "" || snap.RunningTurnKey == st.ActiveTurnKey {
+					if st.ActiveTurnKey != "" && snap.RunningTurnKey == st.ActiveTurnKey {
 						return nil
 					}
 				}
@@ -683,18 +716,11 @@ func (m *Manager) SetGoalFromTool(ctx context.Context, sessionID, turnID, condit
 	if cond == "" || len([]rune(cond)) > 500 {
 		return "", errors.New("SetGoal condition must be 1..500 characters")
 	}
-	if m.adapter != nil {
-		if snap, ierr := m.adapter.Inspect(ctx, sessionID); ierr == nil {
-			if snap.Untrusted {
-				return "", ErrGateUntrusted
-			}
-			if snap.HooksRestricted {
-				return "", ErrGateHooksRestricted
-			}
-			if strings.EqualFold(strings.TrimSpace(snap.PermMode), "plan") {
-				return "", ErrPlanMode
-			}
-		}
+	if _, isMem := m.store.(*MemStore); isMem && m.rejectMemStore {
+		return "", ErrMemStore
+	}
+	if err := m.checkGates(ctx, sessionID); err != nil {
+		return "", err
 	}
 	a, _, err := m.getActor(sessionID, true)
 	if err != nil {
@@ -738,7 +764,7 @@ func (m *Manager) PauseGoalFromTool(ctx context.Context, sessionID, turnID, reas
 	if curTurn == "" {
 		curTurn = st.ActiveTurnKey
 	}
-	if st.SetTurnID != "" && st.LastCompletedSeq == 0 && (curTurn == "" || curTurn == st.SetTurnID) {
+	if st.SetTurnID != "" && curTurn != "" && curTurn == st.SetTurnID {
 		return PauseGoalResultSetTurn, errors.New(PauseGoalResultSetTurn)
 	}
 	a, _, err := m.getActor(sessionID, true)
@@ -808,8 +834,21 @@ func (h *Hub) Publish(rec StatusRecord) {
 // OnWorkerRemoved pauses an active goal when its bound Bunny worker is deleted.
 func (m *Manager) OnWorkerRemoved(sid, workerID string) {
 	a, ok, err := m.getActor(sid, false)
-	if err != nil || !ok {
+	if err != nil {
 		return
+	}
+	if !ok {
+		loaded, has, lerr := m.store.Load(sid)
+		if lerr != nil || !has || loaded.Status.Terminal() {
+			return
+		}
+		if loaded.BindingWorkerID != "" && loaded.BindingWorkerID != workerID {
+			return
+		}
+		a, _, err = m.getActor(sid, true)
+		if err != nil {
+			return
+		}
 	}
 	st, _ := a.snapshot()
 	if st.GoalID == "" || st.Status.Terminal() {

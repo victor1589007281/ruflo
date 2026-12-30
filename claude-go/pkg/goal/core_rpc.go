@@ -38,7 +38,7 @@ func CoreDecide(req DecideRequest) DecideResponse {
 	if next.SessionID == "" {
 		next.SessionID = req.State.SessionID
 	}
-	resp := DecideResponse{NextState: next, Effects: effects}
+	resp := DecideResponse{NextState: next, Effects: effects, Changed: changed}
 	for i := range effects {
 		if effects[i].Type == EffectEmitStatus && effects[i].StatusRecord != nil {
 			rec := *effects[i].StatusRecord

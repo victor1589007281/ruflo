@@ -181,6 +181,7 @@ type ToolContext struct {
 	AbortCh        <-chan struct{}      `json:"-"` // 对应 TS: abortController.signal
 	Messages       []types.Message      `json:"messages,omitempty"`
 	SessionID      string               `json:"sessionId,omitempty"` // 会话级状态工具 (plan mode) 用
+	TurnID         string               `json:"turnId,omitempty"` // 当前 run/turn 标识（同轮工具守卫用）
 	// OwnerID 是租户/用户身份 (Moqi R-H6)。工具若读写按 owner 隔离的数据
 	// (记忆、会话、附件) 必须用它做命名空间，不能用请求体里的自报字段。
 	//

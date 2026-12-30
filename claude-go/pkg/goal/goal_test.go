@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/anthropic/claude-go/pkg/tool"
+	"github.com/anthropic/claude-go/pkg/types"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -629,24 +631,25 @@ func TestManagerToolsAndProposal(t *testing.T) {
 	if !strings.Contains(js, `"condition":"Direct goal"`) || !strings.Contains(js, `"paused":false`) {
 		t.Fatalf("getgoal after direct set wrong: %s", js)
 	}
-	// Same-turn self-pause right after SetGoal must be refused (C4).
-	pr, err := m.PauseGoalFromTool(ctx, "s3", req.TurnKey, "need password")
-	if err == nil || pr != PauseGoalResultSetTurn {
-		t.Fatalf("same-turn pause must be refused: %q err=%v", pr, err)
+	// Real tool Call path: same TurnID SetGoal -> PauseGoal must be refused (C4).
+	tools := NewTools(m, nil)
+	// settle the previous turn so the tool-set replacement starts clean metadata
+	tctx := &tool.ToolContext{SessionID: "s3", TurnID: "run-same-turn", PermissionMode: types.PermissionModeBypass}
+	setRes, err := tools[0].Call(ctx, json.RawMessage(`{"condition":"Tool same turn goal","ask_user":false}`), tctx)
+	if err != nil || setRes.IsError {
+		t.Fatalf("tool SetGoal failed: %+v err=%v", setRes, err)
 	}
-	// After a fresh goal/turn, tool pause works and records pending model pause.
-	if _, err := m.SetGoal(ctx, "s3", SetGoalInput{Condition: "Pause later"}); err != nil {
-		t.Fatal(err)
+	pauseRes, err := tools[1].Call(ctx, json.RawMessage(`{"reason":"need password"}`), tctx)
+	if err != nil || pauseRes.Content != PauseGoalResultSetTurn {
+		t.Fatalf("same-turn tool pause must be refused: %+v err=%v", pauseRes, err)
 	}
-	waitTurn(t, ad)
-	pr, err = m.PauseGoalFromTool(ctx, "s3", "", "need password")
-	if err != nil || pr != PauseGoalResultOK {
-		t.Fatalf("pause tool failed: %q err=%v", pr, err)
+	// Next turn (different run id) can pause.
+	nextCtx := &tool.ToolContext{SessionID: "s3", TurnID: "run-next-turn", PermissionMode: types.PermissionModeBypass}
+	pauseRes, err = tools[1].Call(ctx, json.RawMessage(`{"reason":"need password"}`), nextCtx)
+	if err != nil || pauseRes.IsError || pauseRes.Content != PauseGoalResultOK {
+		t.Fatalf("next-turn tool pause failed: %+v err=%v", pauseRes, err)
 	}
-	pr, _ = m.PauseGoalFromTool(ctx, "s3", "", "again")
-	if pr != PauseGoalResultOK {
-		t.Fatalf("pause pending repeat wrong: %q", pr)
-	}
+	_ = req
 	m.Shutdown()
 }
 
@@ -977,5 +980,34 @@ func TestBindTurnRejectedAfterPauseAndCoreTokensVersion(t *testing.T) {
 	}
 	if resp.NextState.Version <= st.Version {
 		t.Fatalf("version must increase on state change: %d -> %d", st.Version, resp.NextState.Version)
+	}
+}
+
+func TestPauseDuringHandoffResumeEvaluates(t *testing.T) {
+	now := t0
+	st := baseState(now)
+	st, _ = Step(st, Event{Type: EventDispatch, Now: now}, DefaultConfig())
+	st, _ = Step(st, Event{Type: EventStartHandoff, Now: now, ToPlane: PlaneBunny, DrainTimeout: 90 * time.Second}, DefaultConfig())
+	paused, _ := Step(st, Event{Type: EventPause, Now: now, PauseKind: PauseManual, Reason: "manual"}, DefaultConfig())
+	if paused.Status != StatusPaused || paused.PendingHandoff != nil || paused.Plane != PlaneRC {
+		t.Fatalf("pause during handoff must abort handoff and preserve plane: %+v", paused)
+	}
+	resumed, eff := Step(paused, Event{Type: EventResume, Now: now}, DefaultConfig())
+	if resumed.Status != StatusActive || resumed.PendingHandoff != nil || resumed.Phase != PhaseEvaluating {
+		t.Fatalf("resume after handoff abort wrong: %+v", resumed)
+	}
+	hasEval := false
+	for _, e := range eff {
+		if e.Type == EffectCallEvaluator {
+			hasEval = true
+		}
+	}
+	if !hasEval {
+		t.Fatalf("resume must evaluate: %+v", eff)
+	}
+	ok := true
+	final, _ := Step(resumed, Event{Type: EventEvalResult, Now: now, Epoch: resumed.Epoch, Verdict: &EvalVerdict{Ok: &ok, Reason: "done"}}, DefaultConfig())
+	if final.Status != StatusMet {
+		t.Fatalf("eval after resume during handoff must apply: %+v", final.Status)
 	}
 }

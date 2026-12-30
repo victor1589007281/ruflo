@@ -473,6 +473,9 @@ func (w *Worker) runTurn(ctx context.Context, admit admitFunc, entry *LedgerEntr
 	}
 	_ = reply
 	modelCalls = 1
+	if tr, ok := rt.(interface{ LastTurnTokens() int64 }); ok {
+		tokens = tr.LastTurnTokens()
+	}
 
 	if w.broker != nil {
 		w.broker.CancelAll("turn 已结束, 未决交互已取消", true)

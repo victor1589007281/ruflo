@@ -42,7 +42,11 @@ type sessionWorkerRuntime struct {
 	workerID     string
 	interactor   tool.Interactor
 	confirmation tool.ConfirmationChecker
+	lastTokens   int64
 }
+
+// LastTurnTokens exposes the last run's token usage to sessionworker (input+output, cache_read excluded).
+func (rt *sessionWorkerRuntime) LastTurnTokens() int64 { return rt.lastTokens }
 
 func (rt *sessionWorkerRuntime) RunStream(ctx context.Context, text string, emit func(sessionapi.Event)) (string, error) {
 	return rt.run(ctx, text, nil, emit)
@@ -143,7 +147,15 @@ func (rt *sessionWorkerRuntime) run(ctx context.Context, text string, attachment
 			emit(mapped)
 		}
 	}
-	reply, _, err := rt.sm.ReserveAndRunStream(runCtx, rt.chatID, blocks, text, emitAdapter)
+	reply, runID, err := rt.sm.ReserveAndRunStream(runCtx, rt.chatID, blocks, text, emitAdapter)
+	rt.lastTokens = 0
+	if runID != "" {
+		if host := rt.sm.SessionHost(); host != nil {
+			if u, terr := host.Tokens(runID); terr == nil && u != nil {
+				rt.lastTokens = int64(u.In + u.Out)
+			}
+		}
+	}
 	return reply, err
 }
 
