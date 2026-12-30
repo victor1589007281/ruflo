@@ -200,7 +200,7 @@ func TestMachineRetryBackoffAndFatalPause(t *testing.T) {
 	st, _ = Step(st, Event{Type: EventDispatch, Now: now}, DefaultConfig())
 	tk := st.ActiveTurnKey
 	for i := 1; i <= 3; i++ {
-		st, _ = Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: tk, Outcome: OutcomeError, Failure: &UpstreamFailure{Kind: FailureRateLimited, HTTPStatus: 429, RetryAfterSec: 30, IsTransient: true}}, DefaultConfig())
+		st, _ = Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: tk, Outcome: OutcomeError, Epoch: st.Epoch, Failure: &UpstreamFailure{Kind: FailureRateLimited, HTTPStatus: 429, RetryAfterSec: 30, IsTransient: true}}, DefaultConfig())
 		if st.Phase != PhaseRetryBackoff || st.RetryKind != "turn" || st.RetryAt == nil {
 			t.Fatalf("retry %d wrong: %+v", i, st)
 		}
@@ -212,7 +212,7 @@ func TestMachineRetryBackoffAndFatalPause(t *testing.T) {
 		st, _ = Step(st, Event{Type: EventDispatch, Now: now}, DefaultConfig())
 		tk = st.ActiveTurnKey
 	}
-	st, _ = Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: tk, Outcome: OutcomeError, Failure: &UpstreamFailure{Kind: FailureRateLimited, IsTransient: true}}, DefaultConfig())
+	st, _ = Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: tk, Outcome: OutcomeError, Epoch: st.Epoch, Failure: &UpstreamFailure{Kind: FailureRateLimited, IsTransient: true}}, DefaultConfig())
 	if st.Status != StatusPaused || st.PauseKind != PauseTurnError {
 		t.Fatalf("retry exhausted should pause turn_error: %+v", st)
 	}
@@ -220,7 +220,7 @@ func TestMachineRetryBackoffAndFatalPause(t *testing.T) {
 	// fatal billing keeps the goal
 	st3 := baseState(now)
 	st3, _ = Step(st3, Event{Type: EventDispatch, Now: now}, DefaultConfig())
-	st3, _ = Step(st3, Event{Type: EventTurnSettled, Now: now, TurnKey: st3.ActiveTurnKey, Outcome: OutcomeError, Failure: &UpstreamFailure{Kind: FailureBilling, HTTPStatus: 402}}, DefaultConfig())
+	st3, _ = Step(st3, Event{Type: EventTurnSettled, Now: now, TurnKey: st3.ActiveTurnKey, Outcome: OutcomeError, Epoch: st3.Epoch, Failure: &UpstreamFailure{Kind: FailureBilling, HTTPStatus: 402}}, DefaultConfig())
 	if st3.Status != StatusPaused || st3.PauseKind != PauseBilling || st3.Condition == "" || st3.GoalID != "g1" {
 		t.Fatalf("billing must pause and keep goal: %+v", st3)
 	}
@@ -231,7 +231,7 @@ func TestMachineQuotaWaitingAndInsufficient(t *testing.T) {
 	resetAt := now.Add(2 * time.Hour)
 	st := baseState(now)
 	st, _ = Step(st, Event{Type: EventDispatch, Now: now}, DefaultConfig())
-	st, _ = Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: st.ActiveTurnKey, Outcome: OutcomeError, Failure: &UpstreamFailure{Kind: FailureUsageLimit, ResetAt: &resetAt}}, DefaultConfig())
+	st, _ = Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: st.ActiveTurnKey, Outcome: OutcomeError, Epoch: st.Epoch, Failure: &UpstreamFailure{Kind: FailureUsageLimit, ResetAt: &resetAt}}, DefaultConfig())
 	if st.Phase != PhaseQuotaWaiting || st.QuotaResetAt == nil || !st.QuotaResetAt.Equal(resetAt.Add(time.Minute)) {
 		t.Fatalf("quota waiting wrong: %+v", st)
 	}
@@ -258,7 +258,7 @@ func TestMachineProposalAndModelPauseUserMessage(t *testing.T) {
 	// existing active goal
 	st := baseState(now)
 	st, _ = Step(st, Event{Type: EventDispatch, Now: now}, DefaultConfig())
-	st, _ = Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: st.ActiveTurnKey, Outcome: OutcomeCompleted, ModelCalls: 1}, DefaultConfig())
+	st, _ = Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: st.ActiveTurnKey, Outcome: OutcomeCompleted, ModelCalls: 1, Epoch: st.Epoch}, DefaultConfig())
 	ok := false
 	st, _ = Step(st, Event{Type: EventEvalResult, Now: now, Verdict: &EvalVerdict{Ok: &ok, Reason: "still missing tests"}}, DefaultConfig())
 
@@ -314,7 +314,7 @@ func TestMachineNoProgressAndBudgetNeverMet(t *testing.T) {
 		if st.Phase != PhaseTurnRunning {
 			break
 		}
-		st, _ = Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: st.ActiveTurnKey, Outcome: OutcomeCompleted, ModelCalls: 1}, cfg)
+		st, _ = Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: st.ActiveTurnKey, Outcome: OutcomeCompleted, ModelCalls: 1, Epoch: st.Epoch}, cfg)
 		st, _ = Step(st, Event{Type: EventEvalResult, Now: now, Verdict: &EvalVerdict{Ok: &ok, Reason: "same reason", Failing: "same failing"}}, cfg)
 	}
 	if st.Status != StatusPaused || st.PauseKind != PauseBudgetExhausted {
@@ -345,11 +345,11 @@ func TestTurnSettledUserAbortAndHighWater(t *testing.T) {
 	st, _ = Step(st, Event{Type: EventDispatch, Now: now}, DefaultConfig())
 	tk := st.ActiveTurnKey
 	// duplicate old seq after completion ignored
-	st, _ = Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: tk, Seq: 1, Outcome: OutcomeUserAbort}, DefaultConfig())
+	st, _ = Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: tk, Seq: 1, Outcome: OutcomeUserAbort, Epoch: st.Epoch}, DefaultConfig())
 	if st.Status != StatusPaused || st.PauseKind != PauseUserAbort || st.ResumeOnNextUserMsg {
 		t.Fatalf("user abort should pause: %+v", st)
 	}
-	_, eff := Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: tk, Seq: 1, Outcome: OutcomeCompleted, ModelCalls: 1}, DefaultConfig())
+	_, eff := Step(st, Event{Type: EventTurnSettled, Now: now, TurnKey: tk, Seq: 1, Outcome: OutcomeCompleted, ModelCalls: 1, Epoch: st.Epoch}, DefaultConfig())
 	if len(eff) != 0 {
 		t.Fatal("duplicate settled must be ignored")
 	}
@@ -546,8 +546,8 @@ func TestManagerFullCycleMetAndClear(t *testing.T) {
 		t.Fatalf("clear failed: %v %v", cleared, err)
 	}
 	st3, _, _ := m.GetGoal(ctx, "s1")
-	if st3.Status != StatusCleared {
-		t.Fatalf("clear did not persist: %+v", st3)
+	if st3.Status != StatusMet {
+		t.Fatalf("clear must not overwrite met terminal state: %+v", st3)
 	}
 	m.Shutdown()
 }
@@ -631,8 +631,8 @@ func TestManagerToolsAndProposal(t *testing.T) {
 		t.Fatalf("pause tool failed: %q err=%v", pr, err)
 	}
 	pr, _ = m.PauseGoalFromTool(ctx, "s3", "", "again")
-	if pr != PauseGoalResultAlready {
-		t.Fatalf("pause already wrong: %q", pr)
+	if pr != PauseGoalResultOK {
+		t.Fatalf("pause pending repeat wrong: %q", pr)
 	}
 	m.Shutdown()
 }
@@ -774,8 +774,16 @@ func TestCoreDecideStateless(t *testing.T) {
 	bad := CoreDecide(DecideRequest{State: st, Now: &now, Event: CoreEvent{
 		Type: "eval_result", Epoch: st.Epoch, EvalRes: &EvalHTTPResult{TimedOut: true},
 	}})
-	if bad.NextState.Status != StatusPaused || bad.NextState.PauseKind != PauseGoalCheckTimeout {
-		t.Fatalf("timeout should pause: %+v", bad.NextState)
+	if bad.NextState.Phase != PhaseRetryBackoff || bad.NextState.TimeoutRetries != 1 {
+		t.Fatalf("first timeout should grace-retry: %+v", bad.NextState)
+	}
+	stG := bad.NextState
+	stG.Phase = PhaseEvaluating
+	bad2 := CoreDecide(DecideRequest{State: stG, Now: &now, Event: CoreEvent{
+		Type: "eval_result", Epoch: stG.Epoch, EvalRes: &EvalHTTPResult{TimedOut: true},
+	}})
+	if bad2.NextState.Status != StatusPaused || bad2.NextState.PauseKind != PauseGoalCheckTimeout {
+		t.Fatalf("second timeout should pause: %+v", bad2.NextState)
 	}
 }
 
@@ -784,4 +792,108 @@ func TestBunnyAdapterSubmit(t *testing.T) {
 	var _ RuntimeAdapter = (*RCAdapter)(nil)
 	var _ RuntimeAdapter = (*BunnyAdapter)(nil)
 	var _ RuntimeAdapter = (*MultiAdapter)(nil)
+}
+
+func TestBudgetExhaustedNeverMetEvenWithOkVerdict(t *testing.T) {
+	now := t0
+	st := baseState(now)
+	st.TotalBudget = &GoalBudget{MaxTurns: 1}
+	st.TurnsWorked = 1
+	st.Phase = PhaseEvaluating
+	ok := true
+	next, _ := Step(st, Event{Type: EventEvalResult, Now: now, Epoch: st.Epoch, Verdict: &EvalVerdict{Ok: &ok, Reason: "done"}}, DefaultConfig())
+	if next.Status != StatusPaused || next.PauseKind != PauseBudgetExhausted || next.LastUnfinished {
+		t.Fatalf("budget exhausted must pause, not met: %+v", next)
+	}
+	if rec := StatusFromState(next, now); rec.Met {
+		t.Fatal("budget exhausted must never report met")
+	}
+	// resume over budget also stays paused
+	res, _ := Step(next, Event{Type: EventResume, Now: now}, DefaultConfig())
+	if res.Status != StatusPaused || res.PauseKind != PauseBudgetExhausted {
+		t.Fatalf("resume over budget must stay paused: %+v", res)
+	}
+}
+
+func TestClearIsNoopOnMetAndFailed(t *testing.T) {
+	now := t0
+	st := baseState(now)
+	st.Status = StatusMet
+	st.Phase = ""
+	out, eff := Step(st, Event{Type: EventClear, Now: now}, DefaultConfig())
+	if out.Status != StatusMet || len(eff) != 0 {
+		t.Fatalf("clear must not overwrite met: %+v eff=%+v", out, eff)
+	}
+	st.Status = StatusFailed
+	out2, _ := Step(st, Event{Type: EventClear, Now: now}, DefaultConfig())
+	if out2.Status != StatusFailed {
+		t.Fatalf("clear must not overwrite failed: %+v", out2)
+	}
+}
+
+func TestActivationSentinelAndReplacedRecord(t *testing.T) {
+	now := t0
+	st := baseState(now)
+	rec := StatusFromState(st, now)
+	if !rec.Sentinel || rec.Met || rec.State != "active" {
+		t.Fatalf("activation sentinel wrong: %+v", rec)
+	}
+	st2, eff := Step(st, Event{Type: EventSetGoal, Now: now, Condition: "new condition", GoalID: "g2"}, DefaultConfig())
+	wroteOld := false
+	for _, e := range eff {
+		if e.Type == EffectWriteTranscript && e.StatusRecord != nil && e.StatusRecord.Sentinel && e.StatusRecord.Reason == "replaced" {
+			wroteOld = true
+		}
+	}
+	if !wroteOld || st2.GoalID != "g2" || st2.Condition != "new condition" {
+		t.Fatalf("replace should emit old cleared(replaced) record: %+v eff=%+v", st2, eff)
+	}
+}
+
+func TestHandoffCancelTimeoutRollbackClearsTurn(t *testing.T) {
+	now := t0
+	st := baseState(now)
+	st, _ = Step(st, Event{Type: EventDispatch, Now: now}, DefaultConfig())
+	st, _ = Step(st, Event{Type: EventStartHandoff, Now: now, ToPlane: PlaneBunny, DrainTimeout: 90 * time.Second}, DefaultConfig())
+	if st.PendingHandoff == nil || st.PendingHandoff.Phase != "draining" {
+		t.Fatalf("handoff not draining: %+v", st)
+	}
+	st, _ = Step(st, Event{Type: EventTimer, Now: now.Add(91 * time.Second), TimerKind: "handoff_timeout", Epoch: st.Epoch}, DefaultConfig())
+	if st.PendingHandoff == nil || st.PendingHandoff.Phase != "canceling" {
+		t.Fatalf("handoff not canceling: %+v", st)
+	}
+	st, eff := Step(st, Event{Type: EventTimer, Now: now.Add(100 * time.Second), TimerKind: "handoff_cancel_timeout", Epoch: st.Epoch}, DefaultConfig())
+	if st.PendingHandoff != nil || st.Plane != PlaneRC || st.Phase != PhaseIdleReady || st.ActiveTurnKey != "" || st.ActiveTurnID != "" {
+		t.Fatalf("rollback must fully reset turn/phase: %+v", st)
+	}
+	if st.Status != StatusActive {
+		t.Fatalf("rollback should remain active: %+v", st)
+	}
+	hasDispatch := false
+	for _, e := range eff {
+		if e.Type == EffectDispatchNow {
+			hasDispatch = true
+		}
+	}
+	if !hasDispatch {
+		t.Fatalf("rollback should redispatch: %+v", eff)
+	}
+}
+
+func TestCoreDecideDeterministicGoalIDAndVersion(t *testing.T) {
+	now := t0
+	st := emptyGoalStateForCore("s1")
+	req := DecideRequest{State: st, Now: &now, Event: CoreEvent{Type: "set_goal", Condition: "cond"}}
+	a := CoreDecide(req)
+	b := CoreDecide(req)
+	if a.NextState.GoalID == "" || a.NextState.GoalID != b.NextState.GoalID {
+		t.Fatalf("set_goal must be deterministic: %q vs %q", a.NextState.GoalID, b.NextState.GoalID)
+	}
+	if a.NextState.Version != st.Version+1 {
+		t.Fatalf("version must bump: %d -> %d", st.Version, a.NextState.Version)
+	}
+}
+
+func emptyGoalStateForCore(sid string) GoalState {
+	return GoalState{SessionID: sid, Plane: PlaneLocalCLI, Version: 7}
 }

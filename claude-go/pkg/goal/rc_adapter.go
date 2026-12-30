@@ -17,6 +17,12 @@ type TranscriptProvider func(ctx context.Context, sessionID string, opts Transcr
 // StatusSink optionally receives goal_status records (e.g. transcript writer).
 type StatusSink func(ctx context.Context, sessionID string, rec StatusRecord) error
 
+var (
+	_ RuntimeAdapter      = (*RCAdapter)(nil)
+	_ SessionTurnCanceler = (*RCAdapter)(nil)
+	_ UserNotifier        = (*RCAdapter)(nil)
+)
+
 // RCAdapter implements RuntimeAdapter on top of the claude-go RC TurnController.
 type RCAdapter struct {
 	rc            *remotecontrol.Manager
@@ -48,8 +54,8 @@ func (a *RCAdapter) engine(ctx context.Context, sid string) (remotecontrol.TurnE
 	if a.rc == nil {
 		return nil, fmt.Errorf("goal: rc manager not configured")
 	}
-	te, ok := a.rc.LocalTurnEngine(sid)
-	if !ok || te == nil {
+	te, err := a.rc.EnsureLocalTurnEngine(sid)
+	if err != nil || te == nil {
 		return nil, &UpstreamFailure{Kind: FailureKind("admission_failed"), Message: "session not found in RC controller"}
 	}
 	return te, nil
@@ -57,7 +63,9 @@ func (a *RCAdapter) engine(ctx context.Context, sid string) (remotecontrol.TurnE
 
 func budgetToExplicit(b *Budget) *remotecontrol.ExplicitTurnBudget {
 	if b == nil {
-		return nil
+		// Default slice budget: bounded per-turn execution so a runaway goal
+		// turn always returns to the evaluator.
+		return &remotecontrol.ExplicitTurnBudget{MaxTurns: 20, WallTimeoutSec: 1800}
 	}
 	eb := &remotecontrol.ExplicitTurnBudget{
 		MaxTurns:       b.MaxTurns,
@@ -262,7 +270,47 @@ func (a *RCAdapter) EmitStatus(ctx context.Context, sessionID string, rec Status
 	return a.sink(cctx, sessionID, rec)
 }
 
-// CancelTurnForSession lets the Manager route cancellation using the session id.
+// CancelGoalTurnForSession implements SessionTurnCanceler: cancels the
+// session's in-flight turn using its session id.
+func (a *RCAdapter) CancelGoalTurnForSession(ctx context.Context, sessionID, turnID string, reason CancelReason) error {
+	te, err := a.engine(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	code := termreason.ParentCancel
+	src := "goal"
+	switch reason {
+	case CancelUserAbort:
+		code = termreason.UserCancel
+		src = "user"
+	case CancelHandoff:
+		code = termreason.ParentCancel
+		src = "handoff"
+	}
+	req := remotecontrol.InterruptRequest{Mode: "stop", Reason: string(code), Source: src}
+	if strings.HasPrefix(turnID, "goal:") {
+		req.TurnKey = turnID
+	} else if strings.HasPrefix(turnID, "turn") {
+		req.ExpectedTurnID = turnID
+	}
+	return interruptEngine(ctx, te, req)
+}
+
+// CancelTurnForSession is kept as an alias for existing callers.
 func (a *RCAdapter) CancelTurnForSession(ctx context.Context, sessionID, turnID string, reason CancelReason) error {
-	return a.CancelGoalTurn(ctx, sessionID+"|"+turnID, reason)
+	return a.CancelGoalTurnForSession(ctx, sessionID, turnID, reason)
+}
+
+// EmitNotice delivers a model-visible notice (e.g. "Goal set: ...") through the
+// RC outbox so the model sees proposal approvals.
+func (a *RCAdapter) EmitNotice(ctx context.Context, sessionID, text string) error {
+	te, err := a.engine(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if ope, ok := te.(remotecontrol.OptionsPostMessageEngine); ok {
+		_, err = ope.PostMessageWithOptions(ctx, text, "", nil, nil, nil, remotecontrol.PostMessageOptions{Source: "interactive"})
+		return err
+	}
+	return nil
 }

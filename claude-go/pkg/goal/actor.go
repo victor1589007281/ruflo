@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 )
@@ -32,10 +33,7 @@ type actor struct {
 	stopOnce sync.Once
 
 	mu         sync.Mutex // guards timer/evalCancel/state reads outside actor goroutine
-	timer      *time.Timer
-	timerKind  string
-	timerEpoch int64
-	timerAt    time.Time
+	timers     map[string]*time.Timer
 	evalCancel context.CancelFunc
 
 	state GoalState
@@ -54,6 +52,7 @@ func newActor(mgr *Manager, sid string, st GoalState, has bool) *actor {
 		doneCh:  make(chan struct{}),
 		state:   st,
 		has:     has,
+		timers:  map[string]*time.Timer{},
 	}
 }
 
@@ -88,9 +87,11 @@ func (a *actor) loop() {
 
 func (a *actor) cleanup() {
 	a.mu.Lock()
-	if a.timer != nil {
-		a.timer.Stop()
-		a.timer = nil
+	for k, t := range a.timers {
+		if t != nil {
+			t.Stop()
+		}
+		delete(a.timers, k)
 	}
 	if a.evalCancel != nil {
 		a.evalCancel()
@@ -103,15 +104,6 @@ func (a *actor) send(ev Event) {
 	select {
 	case a.mailbox <- actorMsg{ev: &ev}:
 	case <-a.doneCh:
-	default:
-		// mailbox full: deliver from a goroutine so callers never block.
-		go func() {
-			select {
-			case a.mailbox <- actorMsg{ev: &ev}:
-			case <-a.doneCh:
-			case <-time.After(10 * time.Second):
-			}
-		}()
 	}
 }
 
@@ -153,14 +145,14 @@ func (a *actor) handle(ev *Event) actorResult {
 		if err == nil {
 			if snap.UserInterrupted {
 				// D4: keep active/idle_ready, wait for the user's next message.
-				a.setTimer("dispatch", a.mgr.now().Add(15*time.Second), 0)
-				st, has := a.snapshot()
-				return actorResult{state: st, has: has}
+				st, _ := a.snapshot()
+				a.setTimer("dispatch", a.mgr.now().Add(15*time.Second), st.Epoch)
+				return actorResult{state: st, has: st.GoalID != ""}
 			}
-			if snap.TurnRunning && snap.RunningSource != "goal" {
-				a.setTimer("dispatch", a.mgr.now().Add(5*time.Second), 0)
-				st, has := a.snapshot()
-				return actorResult{state: st, has: has}
+			if snap.TurnRunning {
+				st, _ := a.snapshot()
+				a.setTimer("dispatch", a.mgr.now().Add(5*time.Second), st.Epoch)
+				return actorResult{state: st, has: st.GoalID != ""}
 			}
 			if snap.BackgroundTasks > 0 {
 				ev.Type = EventBackgroundCheck
@@ -174,6 +166,12 @@ func (a *actor) handle(ev *Event) actorResult {
 		}
 	}
 	if ev.Type == EventBackgroundCheck && ev.BackgroundTasks == 0 {
+		if snap, err := a.inspect(ev); err == nil {
+			ev.BackgroundTasks = snap.BackgroundTasks
+		}
+	}
+	if ev.Type == EventTurnSettled && ev.BackgroundTasks == 0 &&
+		(ev.Outcome == OutcomeCompleted || ev.Outcome == OutcomeBudgetExhausted) {
 		if snap, err := a.inspect(ev); err == nil {
 			ev.BackgroundTasks = snap.BackgroundTasks
 		}
@@ -256,7 +254,6 @@ func (a *actor) inspect(ev *Event) (SessionSnapshot, error) {
 func (a *actor) executeEffects(effects []Effect) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	emitted := false
 	for _, e := range effects {
 		switch e.Type {
 		case EffectEmitStatus:
@@ -266,32 +263,30 @@ func (a *actor) executeEffects(effects []Effect) {
 				r := StatusFromState(st, a.mgr.now())
 				rec = &r
 			}
-			emitted = true
 			if a.mgr.adapter != nil {
 				if err := a.mgr.adapter.EmitStatus(ctx, a.sid, *rec); err != nil {
 					a.mgr.logf("goal: emit status failed sid=%s err=%v", a.sid, err)
 				}
 			}
 			a.mgr.publish(*rec)
+			if rec.State == string(StatusMet) || rec.State == string(StatusFailed) || rec.State == string(StatusCleared) {
+				a.stopAllTimers()
+			}
 		case EffectWriteTranscript:
-			if !emitted {
-				rec := e.StatusRecord
-				if rec == nil {
-					st, _ := a.snapshot()
-					r := StatusFromState(st, a.mgr.now())
-					rec = &r
-				}
-				emitted = true
-				if a.mgr.adapter != nil {
-					_ = a.mgr.adapter.EmitStatus(ctx, a.sid, *rec)
-				}
-				a.mgr.publish(*rec)
+			rec := e.StatusRecord
+			if rec == nil {
+				st, _ := a.snapshot()
+				r := StatusFromState(st, a.mgr.now())
+				rec = &r
+			}
+			if a.mgr.adapter != nil {
+				_ = a.mgr.adapter.EmitStatus(ctx, a.sid, *rec)
 			}
 		case EffectCancelTimer:
 			a.stopTimer()
 		case EffectScheduleTimer:
 			epoch := e.Epoch
-			if epoch == 0 && e.TimerKind != "proposal" && e.TimerKind != "dispatch" {
+			if epoch == 0 && e.TimerKind != "proposal" {
 				st, _ := a.snapshot()
 				epoch = st.Epoch
 			}
@@ -299,18 +294,20 @@ func (a *actor) executeEffects(effects []Effect) {
 		case EffectCancelTurn:
 			if a.mgr.adapter != nil {
 				id := firstNonEmpty(e.TurnID, e.TurnKey)
+				cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
 				var err error
 				if sc, ok := a.mgr.adapter.(SessionTurnCanceler); ok {
-					err = sc.CancelGoalTurnForSession(ctx, a.sid, id, e.CancelReason)
+					err = sc.CancelGoalTurnForSession(cctx, a.sid, id, e.CancelReason)
 				} else {
-					err = a.mgr.adapter.CancelGoalTurn(ctx, id, e.CancelReason)
+					err = a.mgr.adapter.CancelGoalTurn(cctx, id, e.CancelReason)
 				}
+				ccancel()
 				if err != nil {
 					a.mgr.logf("goal: cancel turn failed sid=%s err=%v", a.sid, err)
 				}
 			}
 		case EffectSubmitTurn:
-			a.submitTurn(ctx, e)
+			go a.submitTurn(e)
 		case EffectCallEvaluator:
 			st, _ := a.snapshot()
 			a.launchEvaluator(st, e.Epoch)
@@ -320,13 +317,23 @@ func (a *actor) executeEffects(effects []Effect) {
 			if n, ok := a.mgr.adapter.(UserNotifier); ok {
 				_ = n.EmitNotice(ctx, a.sid, e.Notice)
 			}
+		case EffectCompact:
+			if c, ok := a.mgr.adapter.(Compacter); ok {
+				go func() {
+					cctx, ccancel := context.WithTimeout(context.Background(), 60*time.Second)
+					defer ccancel()
+					if err := c.Compact(cctx, a.sid); err != nil {
+						a.mgr.logf("goal: compact failed sid=%s err=%v", a.sid, err)
+					}
+				}()
+			}
 		case EffectHandoffMigrate:
 			go a.mgr.runHandoffMigrate(a, e.ToPlane, e.Epoch)
 		}
 	}
 }
 
-func (a *actor) submitTurn(ctx context.Context, e Effect) {
+func (a *actor) submitTurn(e Effect) {
 	if a.mgr.adapter == nil {
 		a.send(Event{Type: EventTurnRejected, TurnKey: e.TurnKey, Epoch: e.Epoch, Reason: "no adapter", Now: a.mgr.now()})
 		return
@@ -334,6 +341,7 @@ func (a *actor) submitTurn(ctx context.Context, e Effect) {
 	st, _ := a.snapshot()
 	req := SubmitTurnRequest{
 		SessionID: a.sid,
+		GoalID:    st.GoalID,
 		Plane:     st.Plane,
 		WorkerID:  st.BindingWorkerID,
 		TurnKey:   e.TurnKey,
@@ -342,32 +350,35 @@ func (a *actor) submitTurn(ctx context.Context, e Effect) {
 		Budget:    st.SliceBudget,
 		Source:    "goal",
 	}
-	_, err := a.mgr.adapter.SubmitGoalTurn(ctx, req)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	turnID, err := a.mgr.adapter.SubmitGoalTurn(ctx, req)
+	cancel()
 	if err == nil {
 		if binder, ok := a.mgr.adapter.(interface{ BoundWorker(string) string }); ok {
 			if wid := binder.BoundWorker(a.sid); wid != "" && st.BindingWorkerID != wid {
 				a.send(Event{Type: EventBindWorker, WorkerID: wid, Now: a.mgr.now()})
 			}
 		}
+		if turnID != "" {
+			a.send(Event{Type: EventBindTurn, TurnID: turnID, Now: a.mgr.now()})
+		}
 		return
 	}
-	if err != nil {
-		ev := Event{Type: EventTurnRejected, TurnKey: e.TurnKey, Epoch: e.Epoch, Reason: err.Error(), Now: a.mgr.now()}
-		switch {
-		case errors.Is(err, ErrUserInterrupted):
-			ev.Reason = "user_interrupt"
-		case errors.Is(err, errWorkersActive):
-			ev.Failure = &UpstreamFailure{Kind: FailureKind("workers_active"), Message: err.Error()}
-		default:
-			var uf *UpstreamFailure
-			if errors.As(err, &uf) {
-				ev.Failure = uf
-			} else {
-				ev.Failure = ClassifyTurnFailure(0, nil, "", err)
-			}
+	ev := Event{Type: EventTurnRejected, TurnKey: e.TurnKey, Epoch: e.Epoch, Reason: err.Error(), Now: a.mgr.now()}
+	switch {
+	case errors.Is(err, ErrUserInterrupted):
+		ev.Reason = "user_interrupt"
+	case errors.Is(err, errWorkersActive):
+		ev.Failure = &UpstreamFailure{Kind: FailureKind("workers_active"), Message: err.Error()}
+	default:
+		var uf *UpstreamFailure
+		if errors.As(err, &uf) {
+			ev.Failure = uf
+		} else {
+			ev.Failure = ClassifyTurnFailure(0, nil, "", err)
 		}
-		a.send(ev)
 	}
+	a.send(ev)
 }
 
 func (a *actor) launchEvaluator(st GoalState, epoch int64) {
@@ -395,7 +406,15 @@ func (a *actor) launchEvaluator(st GoalState, epoch int64) {
 			}
 			tcancel()
 		}
-		req := PrepareEvalRequestFromState(st, msgs, snap.Model, a.sid, snap.Cwd, snap.PermMode, "", "")
+		lastAssistant := ""
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == "assistant" && strings.TrimSpace(msgs[i].Content) != "" {
+				lastAssistant = msgs[i].Content
+				break
+			}
+		}
+		transcriptPath := "claude-go://session/" + a.sid + "#transcript"
+		req := PrepareEvalRequestFromState(st, msgs, snap.Model, a.sid, snap.Cwd, snap.PermMode, transcriptPath, lastAssistant)
 		timeout := time.Duration(a.mgr.Config().EvalTimeoutSec) * time.Second
 		v, res, err := EvalWithCorrection(ctx, client, req, timeout)
 		ev := Event{Type: EventEvalResult, Epoch: epoch, Now: a.mgr.now()}
@@ -404,6 +423,7 @@ func (a *actor) launchEvaluator(st GoalState, epoch int64) {
 			return // cancelled by clear/pause/replace; epoch fencing also guards
 		case err != nil:
 			ev.EvalErr = err.Error()
+			ev.EvalRetryAfterSec = res.RetryAfterSec
 		case res.TimedOut:
 			ev.TimedOut = true
 		default:
@@ -416,19 +436,15 @@ func (a *actor) launchEvaluator(st GoalState, epoch int64) {
 func (a *actor) setTimer(kind string, at time.Time, epoch int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.timer != nil {
-		a.timer.Stop()
-		a.timer = nil
+	if old := a.timers[kind]; old != nil {
+		old.Stop()
 	}
 	now := a.mgr.now()
 	d := at.Sub(now)
 	if d < 0 {
 		d = 0
 	}
-	a.timerKind = kind
-	a.timerAt = at
-	a.timerEpoch = epoch
-	a.timer = time.AfterFunc(d, func() {
+	a.timers[kind] = time.AfterFunc(d, func() {
 		a.send(Event{Type: EventTimer, TimerKind: kind, Epoch: epoch, Now: a.mgr.now()})
 	})
 }
@@ -436,11 +452,26 @@ func (a *actor) setTimer(kind string, at time.Time, epoch int64) {
 func (a *actor) stopTimer() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.timer != nil {
-		a.timer.Stop()
-		a.timer = nil
+	for kind, t := range a.timers {
+		if kind == "proposal" {
+			continue
+		}
+		if t != nil {
+			t.Stop()
+		}
+		delete(a.timers, kind)
 	}
-	a.timerKind = ""
+}
+
+func (a *actor) stopAllTimers() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for kind, t := range a.timers {
+		if t != nil {
+			t.Stop()
+		}
+		delete(a.timers, kind)
+	}
 }
 
 // startTimerIfDue arms a timer for a persisted RetryAt/QuotaResetAt or fires

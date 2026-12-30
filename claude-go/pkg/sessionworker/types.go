@@ -83,6 +83,8 @@ type IncomingMessage struct {
 	Source string
 	// TurnKey 幂等键（goal turn）。
 	TurnKey string
+	// GoalID 来源 goal id（可观测/审计）。
+	GoalID string
 	// ExplicitBudget 单回合显式预算覆盖。
 	ExplicitBudget *TurnBudget
 	// Delivery 已命中已有 worker 时的投递偏好 (可选):
@@ -160,6 +162,7 @@ type LedgerEntry struct {
 	Attachments    []sessionapi.Attachment `json:"attachments,omitempty"`
 	Source         string                  `json:"source,omitempty"`
 	TurnKey        string                  `json:"turnKey,omitempty"`
+	GoalID         string                  `json:"goalId,omitempty"`
 	ExplicitBudget *TurnBudget             `json:"explicitBudget,omitempty"`
 }
 

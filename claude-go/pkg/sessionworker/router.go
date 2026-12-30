@@ -38,6 +38,7 @@ type Router struct {
 
 	// submit dedupe (MessageID/TurnKey): completed results LRU (1024) + in-flight waiters.
 	submitDone     map[string]*SubmissionResult
+	submitDoneAt   map[string]time.Time
 	submitOrder    []string
 	submitInflight map[string]chan struct{}
 }
@@ -80,6 +81,7 @@ func NewRouter(cfg Config, admit *admission.Controller, factory RuntimeFactory, 
 		cfg:            cfg.normalize(),
 		sessions:       map[string]*sessionState{},
 		submitDone:     map[string]*SubmissionResult{},
+		submitDoneAt:   map[string]time.Time{},
 		submitInflight: map[string]chan struct{}{},
 		admit:          admit,
 		factory:        factory,
@@ -184,9 +186,14 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 		dedupeKey = sessionID + "\x00" + providedID
 		r.mu.Lock()
 		if res, ok := r.submitDone[dedupeKey]; ok {
-			cp := *res
-			r.mu.Unlock()
-			return &cp, nil
+			if at := r.submitDoneAt[dedupeKey]; at.IsZero() || time.Since(at) > 10*time.Minute {
+				delete(r.submitDone, dedupeKey)
+				delete(r.submitDoneAt, dedupeKey)
+			} else {
+				cp := *res
+				r.mu.Unlock()
+				return &cp, nil
+			}
 		}
 		if ch, busy := r.submitInflight[dedupeKey]; busy {
 			r.mu.Unlock()
@@ -232,6 +239,16 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 		s.lifecycleMu.Unlock()
 	}
 	defer s.lifecycleMu.Unlock()
+	if providedID != "" {
+		if e, ok := s.ledger.Get(msg.ID); ok && time.Since(e.UpdatedAt) <= 10*time.Minute {
+			switch e.State {
+			case MsgDone, MsgSteered, MsgInbox, MsgDelivered, MsgRunning:
+				return r.rememberSubmit(dedupeKey, &SubmissionResult{
+					MessageID: msg.ID, WorkerID: e.WorkerID, Mode: e.Mode, State: e.State,
+				}), nil
+			}
+		}
+	}
 	var explicitBudget *TurnBudget
 	if msg.ExplicitBudget != nil {
 		cp := *msg.ExplicitBudget
@@ -243,6 +260,7 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 		Attachments:    msg.Attachments,
 		Source:         msg.Source,
 		TurnKey:        msg.TurnKey,
+		GoalID:         msg.GoalID,
 		ExplicitBudget: explicitBudget,
 		State:          MsgPending, EnqueuedAt: msg.At,
 	}
@@ -250,6 +268,8 @@ func (r *Router) Submit(ctx context.Context, sessionID string, msg IncomingMessa
 
 	target, mode, err := r.resolveTarget(ctx, s, msg)
 	if err != nil {
+		s.ledger.UpdateState(msg.ID, MsgCancelled, err.Error())
+		r.persistSession(s)
 		return nil, err
 	}
 	entry.WorkerID = target.ID
@@ -1209,11 +1229,13 @@ func (r *Router) rememberSubmit(key string, res *SubmissionResult) *SubmissionRe
 	cp := *res
 	r.mu.Lock()
 	r.submitDone[key] = &cp
+	r.submitDoneAt[key] = time.Now()
 	r.submitOrder = append(r.submitOrder, key)
 	if len(r.submitOrder) > 1024 {
 		drop := r.submitOrder[0]
 		r.submitOrder = r.submitOrder[1:]
 		delete(r.submitDone, drop)
+		delete(r.submitDoneAt, drop)
 	}
 	r.mu.Unlock()
 	return res

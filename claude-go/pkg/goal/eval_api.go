@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anthropic/claude-go/pkg/api"
 	"github.com/anthropic/claude-go/pkg/types"
 )
 
@@ -36,7 +37,14 @@ func (a *APIClientEval) Evaluate(ctx context.Context, req PrepareEvalRequest, ti
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	start := time.Now()
-	resp, err := a.Client.SendMessage(ctx, msgs, []string{prep.SystemPrompt}, nil, prep.MaxTokens)
+	sender := a.Client
+	if req.Model != "" {
+		if wm, ok := a.Client.(interface{ WithModel(string) *api.Client }); ok {
+			sender = wm.WithModel(req.Model)
+		}
+	}
+	opts := types.RequestOptions{Thinking: json.RawMessage(`{"type":"disabled"}`)}
+	resp, err := sender.SendMessage(ctx, msgs, []string{prep.SystemPrompt}, nil, prep.MaxTokens, opts)
 	lat := time.Since(start).Milliseconds()
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {

@@ -6,9 +6,11 @@ import "sync"
 // between pkg/feishu and pkg/goal.
 
 var (
-	goalHookMu         sync.RWMutex
-	clearSessionHookFn func(chatID string)
-	goalWorkerPinFn    func(sessionID string) (workerID string, active bool)
+	goalHookMu          sync.RWMutex
+	clearSessionHookFn  func(chatID string)
+	goalWorkerPinFn     func(sessionID string) (workerID string, active bool)
+	goalWorkerRemovedFn func(sessionID, workerID string)
+	goalUserMessageFn   func(sessionID string)
 )
 
 // SetClearSessionHook registers a callback invoked at the very start of
@@ -25,6 +27,30 @@ func SetGoalWorkerPinProvider(fn func(sessionID string) (workerID string, active
 	goalHookMu.Lock()
 	goalWorkerPinFn = fn
 	goalHookMu.Unlock()
+}
+
+func SetGoalWorkerRemovedHook(fn func(sessionID, workerID string)) {
+	goalHookMu.Lock()
+	goalWorkerRemovedFn = fn
+	goalHookMu.Unlock()
+}
+
+func getGoalWorkerRemovedHook() func(sessionID, workerID string) {
+	goalHookMu.RLock()
+	defer goalHookMu.RUnlock()
+	return goalWorkerRemovedFn
+}
+
+func SetGoalUserMessageHook(fn func(sessionID string)) {
+	goalHookMu.Lock()
+	goalUserMessageFn = fn
+	goalHookMu.Unlock()
+}
+
+func getGoalUserMessageHook() func(sessionID string) {
+	goalHookMu.RLock()
+	defer goalHookMu.RUnlock()
+	return goalUserMessageFn
 }
 
 func getClearSessionHook() func(string) {

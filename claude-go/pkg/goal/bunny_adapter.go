@@ -33,6 +33,12 @@ func NewBunnyAdapter(workers BunnyWorkers, transcript TranscriptProvider, sink S
 	return &BunnyAdapter{workers: workers, transcript: transcript, sink: sink, binding: map[string]string{}}
 }
 
+var (
+	_ RuntimeAdapter      = (*BunnyAdapter)(nil)
+	_ SessionTurnCanceler = (*BunnyAdapter)(nil)
+	_ UserNotifier        = (*BunnyAdapter)(nil)
+)
+
 func (a *BunnyAdapter) Plane() Plane { return PlaneBunny }
 
 func (a *BunnyAdapter) BindWorker(sessionID, workerID string) {
@@ -93,7 +99,7 @@ func (a *BunnyAdapter) SubmitGoalTurn(ctx context.Context, req SubmitTurnRequest
 		}
 	}
 	res, err := a.workers.SubmitWorkerMessage(httpReq, req.SessionID, sessionapi.WorkerIncoming{
-		ID: req.TurnKey, TurnKey: req.TurnKey, Text: req.Content,
+		ID: req.TurnKey, TurnKey: req.TurnKey, GoalID: req.GoalID, Text: req.Content,
 		WorkerID: workerID, Delivery: "next_turn", Source: "goal",
 		ExplicitBudget: wb, From: "goal",
 	})
@@ -156,14 +162,19 @@ func (a *BunnyAdapter) Inspect(ctx context.Context, sessionID string) (SessionSn
 	if err != nil {
 		return snap, nil
 	}
+	bound := a.boundWorker(sessionID)
 	for _, w := range ws {
 		if w.State != "stopped" {
 			snap.ActiveWorkers++
 		}
 		switch w.State {
 		case "running", "waiting_user":
-			snap.TurnRunning = true
-			snap.RunningTurnID = w.CurrentMessageID
+			if bound != "" && w.WorkerID == bound {
+				snap.TurnRunning = true
+				snap.RunningTurnID = w.CurrentMessageID
+			} else {
+				snap.BackgroundTasks++
+			}
 		}
 	}
 	return snap, nil
@@ -209,4 +220,20 @@ func (a *BunnyAdapter) MigratePlane(ctx context.Context, sessionID string, fromP
 		return a.boundWorker(sessionID), nil
 	}
 	return "", fmt.Errorf("goal: unsupported handoff target %s", toPlane)
+}
+
+// EmitNotice submits a model-visible notice to the bound Bunny worker (e.g. an
+// approved goal proposal). It uses the interactive source so goal turns remain
+// isolated to Source="goal".
+func (a *BunnyAdapter) EmitNotice(ctx context.Context, sessionID, text string) error {
+	if a.workers == nil || strings.TrimSpace(text) == "" {
+		return nil
+	}
+	workerID := a.boundWorker(sessionID)
+	httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "/internal/goal/notice", nil)
+	_, err := a.workers.SubmitWorkerMessage(httpReq, sessionID, sessionapi.WorkerIncoming{
+		ID: fmt.Sprintf("goal-notice-%d", time.Now().UnixNano()), Text: text,
+		WorkerID: workerID, Delivery: "queue", Source: "interactive", From: "goal",
+	})
+	return err
 }

@@ -2122,8 +2122,19 @@ JSON 配置文件示例:
 					},
 					// Goal v1 core RPC: stateless prepare-eval / decide for the webapp local RC bridge.
 					func(mux *http.ServeMux) {
-						goal.RegisterCoreRPC(mux, goalRuntimeConfig)
-						fmt.Printf("[Goal] 已挂载 /internal/goal/v1/{prepare-eval,decide}\n")
+						inner := http.NewServeMux()
+						goal.RegisterCoreRPC(inner, goalRuntimeConfig)
+						apps := make([]httpauth.AppEntry, 0, len(config.Wiki.APIApps))
+						for _, a := range config.Wiki.APIApps {
+							apps = append(apps, httpauth.AppEntry{App: a.App, Token: a.Token})
+						}
+						protected := httpauth.Middleware(httpauth.Config{
+							Secret:          config.Wiki.APISecret,
+							Apps:            apps,
+							ProtectPrefixes: []string{"/internal/goal/"},
+						})(inner)
+						mux.Handle("/internal/goal/", protected)
+						fmt.Printf("[Goal] 已挂载 /internal/goal/v1/{prepare-eval,decide} (httpauth protected)\n")
 					},
 					// Super Bot 决策台 (/api/bot/*, /api/desk/*): 自带 HMAC 鉴权与 MountLazy 失败可重试缓存，
 					// 此处只追加闭包；botRef 在闭包执行期早于赋值，故在 initFn 内请求/预热时才惰性解析。
@@ -2480,7 +2491,16 @@ JSON 配置文件示例:
 				transcriptFn := func(ctx context.Context, sid string, opts goal.TranscriptOpts) ([]goal.Message, error) {
 					return goalTranscriptMessages(ss, sid, opts)
 				}
+				statusSink := goalTranscriptStatusSink(ss)
 				planeOf := func(sid string) goal.Plane {
+					if goalManager != nil {
+						if st, has, err := goalManager.GetGoal(context.Background(), sid); err == nil && has && !st.Status.Terminal() && st.Plane != "" {
+							if st.PendingHandoff != nil && st.PendingHandoff.Phase == "migrated" {
+								return st.PendingHandoff.ToPlane
+							}
+							return st.Plane
+						}
+					}
 					if sm != nil {
 						if host := sm.SessionHost(); host != nil {
 							if sp, err := host.Get(sid); err == nil && strings.EqualFold(strings.TrimSpace(sp.ExecutionTrack), "bunny") {
@@ -2495,6 +2515,7 @@ JSON 配置文件示例:
 					rcAdapter = goal.NewRCAdapter(goal.RCAdapterDeps{
 						RC:         rcManager,
 						Transcript: transcriptFn,
+						StatusSink: statusSink,
 						ActiveWorkers: func(sid string) int {
 							if sm == nil {
 								return 0
@@ -2515,7 +2536,7 @@ JSON 配置文件示例:
 				}
 				var bunnyAdapter *goal.BunnyAdapter
 				if sm != nil {
-					bunnyAdapter = goal.NewBunnyAdapter(sm, transcriptFn, nil)
+					bunnyAdapter = goal.NewBunnyAdapter(sm, transcriptFn, statusSink)
 				}
 				var goalAdapter goal.RuntimeAdapter
 				switch {
@@ -2527,23 +2548,56 @@ JSON 配置文件示例:
 					goalAdapter = bunnyAdapter
 				}
 				evalClient := &goal.APIClientEval{Client: bot.APIClient()}
+				sessionValidator := func(sid string) error {
+					if sm == nil {
+						return fmt.Errorf("session manager unavailable")
+					}
+					host := sm.SessionHost()
+					if host == nil {
+						return fmt.Errorf("session host unavailable")
+					}
+					_, err := host.Get(sid)
+					return err
+				}
 				goalManager = goal.NewManager(goal.ManagerDeps{
-					Store:         goalStore,
-					Adapter:       goalAdapter,
-					EvalFunc:      func() goal.EvalHTTPClient { return evalClient },
-					ConfigFn:      goalRuntimeConfig,
-					Now:           time.Now,
-					Logf:          log.Printf,
-					PlaneResolver: planeOf,
+					Store:            goalStore,
+					Adapter:          goalAdapter,
+					EvalFunc:         func() goal.EvalHTTPClient { return evalClient },
+					ConfigFn:         goalRuntimeConfig,
+					Now:              time.Now,
+					Logf:             log.Printf,
+					PlaneResolver:    planeOf,
+					SessionValidator: sessionValidator,
+					RejectMemStore:   true,
 				})
 				if rcManager != nil {
 					rcManager.SetTurnHooks(func(sum remotecontrol.TurnSettledSummary) {
-						ev := goal.TurnSettledEvent{
-							SessionID: sum.SessionID, TurnID: sum.TurnID, TurnKey: sum.TurnKey,
-							Outcome: goal.TurnOutcome(sum.Outcome), ModelCalls: sum.ModelCalls,
-							Tokens: int64(sum.InputTokens + sum.OutputTokens), Source: sum.Source,
+						epoch, seq := parseGoalTurnKey(sum.TurnKey)
+						turnKey := sum.TurnKey
+						source := sum.Source
+						if source != "goal" || !strings.HasPrefix(turnKey, "goal:") {
+							turnKey = ""
+							epoch = 0
+							seq = 0
+							if source == "" {
+								source = "interactive"
+							}
 						}
-						if sum.Status == "failed" {
+						outcome := goal.TurnOutcome(sum.Outcome)
+						if sum.Status == "failed" && outcome == goal.OutcomeError {
+							cr := strings.ToLower(sum.CancelReason)
+							if strings.Contains(cr, "max_turns") || strings.Contains(cr, "max_tokens") ||
+								strings.Contains(cr, "wall_timeout") || strings.Contains(cr, "turn_timeout") {
+								outcome = goal.OutcomeBudgetExhausted
+							}
+						}
+						ev := goal.TurnSettledEvent{
+							SessionID: sum.SessionID, TurnID: sum.TurnID, TurnKey: turnKey,
+							Epoch: epoch, Seq: seq,
+							Outcome: outcome, ModelCalls: sum.ModelCalls,
+							Tokens: int64(sum.InputTokens + sum.OutputTokens), Source: source,
+						}
+						if sum.Status == "failed" && outcome == goal.OutcomeError {
 							ev.Failure = goal.ClassifyTurnFailure(0, nil, sum.Error, nil)
 						}
 						goalManager.OnTurnSettled(context.Background(), ev)
@@ -2552,15 +2606,37 @@ JSON 配置文件示例:
 					})
 				}
 				sessionworker.SetTurnSettledHook(func(ev sessionworker.WorkerTurnSettled) {
+					epoch, seq := parseGoalTurnKey(ev.TurnKey)
+					turnKey := ev.TurnKey
+					source := ev.Source
+					if source != "goal" || !strings.HasPrefix(turnKey, "goal:") {
+						turnKey = ""
+						epoch = 0
+						seq = 0
+					}
 					gev := goal.TurnSettledEvent{
 						SessionID: ev.SessionID, WorkerID: ev.WorkerID, TurnID: ev.MessageID,
-						TurnKey: ev.TurnKey, Outcome: goal.TurnOutcome(ev.Outcome),
-						ModelCalls: ev.ModelCalls, Tokens: ev.Tokens, Source: ev.Source,
+						TurnKey: turnKey, Epoch: epoch, Seq: seq,
+						Outcome:    goal.TurnOutcome(ev.Outcome),
+						ModelCalls: ev.ModelCalls, Tokens: ev.Tokens, Source: source,
 					}
 					if ev.Status == "failed" {
 						gev.Failure = goal.ClassifyTurnFailure(0, nil, ev.Error, nil)
 					}
 					goalManager.OnTurnSettled(context.Background(), gev)
+				})
+				feishu.SetGoalUserMessageHook(func(sid string) {
+					if goalManager != nil {
+						goalManager.OnUserMessage(context.Background(), sid, true)
+					}
+				})
+				feishu.SetGoalWorkerRemovedHook(func(sid, wid string) {
+					if bunnyAdapter != nil {
+						bunnyAdapter.BindWorker(sid, "")
+					}
+					if goalManager != nil {
+						goalManager.OnWorkerRemoved(sid, wid)
+					}
 				})
 				feishu.SetClearSessionHook(func(chatID string) {
 					if goalManager != nil {
@@ -2583,6 +2659,7 @@ JSON 配置文件示例:
 					return st.BindingWorkerID, true
 				})
 				sessionapi.SetGoalRouter(goalManager.HTTPHandler)
+				sessionapi.SetGoalV1Enabled(func() bool { return goalManager != nil && goalManager.Config().ControllerEnabled() })
 				feishu.SetSessionRCToolsHook(func(sm *feishu.SessionManager, chatID string, reg *tool.Registry) {
 					if rcManager != nil {
 						if err := remotecontrol.RegisterRCTools(reg, remotecontrol.RCToolsOptions{
@@ -2600,9 +2677,13 @@ JSON 配置文件示例:
 						}
 					}
 				})
-				restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 60*time.Second)
-				_ = goalManager.RestoreAll(restoreCtx)
-				restoreCancel()
+				if !goalCfg.ControllerEnabled() {
+					n := goalManager.ApplyControllerOff(context.Background())
+					log.Printf("[Goal] controller=off: paused %d active goals", n)
+				}
+				// RestoreAll staggers per-session goroutines (5-30s); do not cancel
+				// the context right away or every restore goroutine exits immediately.
+				_ = goalManager.RestoreAll(context.Background())
 				fmt.Printf("[Goal] Goal v1 controller 已装配 (controller=%s, modelProposedGoals=%s, planes=%v)\n",
 					goalCfg.Controller, goalCfg.ModelProposedGoals, goalManager.Capabilities()["planes"])
 			}
@@ -7810,6 +7891,19 @@ func goalRuntimeConfig() goal.Config {
 	}
 	if v := strings.TrimSpace(os.Getenv("GOAL_KEEP_ON_FATAL_ERROR")); v == "0" || strings.EqualFold(v, "false") {
 		cfg.KeepOnFatalError = false
+		cfg.FatalDeleteGoal = true
+	}
+	if v := strings.TrimSpace(os.Getenv("GOAL_RESUME_ON_USER_MSG_AFTER_ABORT")); v == "1" || strings.EqualFold(v, "true") {
+		cfg.ResumeOnUserMsgAfterAbort = true
+	}
+	if v := strings.TrimSpace(os.Getenv("GOAL_HOOKS_RESTRICTED")); v == "1" || strings.EqualFold(v, "true") {
+		cfg.HooksRestricted = true
+	}
+	if v := strings.TrimSpace(os.Getenv("GOAL_EVAL_TIMEOUT_RETRIES")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n >= 0 {
+			cfg.EvalTimeoutRetries = n
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("GOAL_EVAL_TIMEOUT_SEC")); v != "" {
 		var n int
@@ -7861,4 +7955,53 @@ func goalTranscriptMessages(ss statestore.StateStore, sid string, opts goal.Tran
 		out = append(out, goal.Message{Role: role, Content: text})
 	}
 	return out, nil
+}
+
+// goalTranscriptStatusSink appends goal_status attachment records to the
+// session transcript snapshot (a map Entry is written as an attachment message).
+func goalTranscriptStatusSink(ss statestore.StateStore) goal.StatusSink {
+	if ss == nil {
+		return nil
+	}
+	return func(ctx context.Context, sid string, rec goal.StatusRecord) error {
+		tr := session.NewStateStoreTranscript(ss, sid)
+		if tr == nil {
+			return nil
+		}
+		msgs, err := tr.Load()
+		if err != nil {
+			return err
+		}
+		b, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		msg := types.Message{
+			Type: types.MessageTypeAttachment,
+			UUID: fmt.Sprintf("goal-status-%d-%d", rec.Epoch, rec.Version),
+			Content: []types.ContentBlock{{
+				Type: types.ContentBlockType("goal_status"),
+				Text: string(b),
+			}},
+			CreatedAt: time.Now(),
+		}
+		msgs = append(msgs, msg)
+		return tr.Snapshot(msgs)
+	}
+}
+
+// parseGoalTurnKey parses goal:<gid>:<seq>:e<epoch> into (epoch, seq).
+func parseGoalTurnKey(tk string) (int64, uint64) {
+	if !strings.HasPrefix(tk, "goal:") {
+		return 0, 0
+	}
+	parts := strings.Split(tk, ":")
+	if len(parts) < 4 {
+		return 0, 0
+	}
+	var seq uint64
+	var epoch int64
+	_, _ = fmt.Sscanf(parts[len(parts)-2], "%d", &seq)
+	_, _ = fmt.Sscanf(strings.TrimPrefix(parts[len(parts)-1], "e"), "%d", &epoch)
+	return epoch, seq
 }

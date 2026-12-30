@@ -70,6 +70,11 @@ func Step(st GoalState, ev Event, cfg Config) (GoalState, []Effect) {
 			return st, statusEffects(st, now)
 		}
 		return st, nil
+	case EventBindTurn:
+		if ev.TurnID != "" && st.ActiveTurnID != ev.TurnID {
+			st.ActiveTurnID = ev.TurnID
+		}
+		return st, nil
 	case EventEvalResult:
 		return stepEvalResult(st, ev, cfg, now)
 	case EventTimer:
@@ -84,6 +89,9 @@ func Step(st GoalState, ev Event, cfg Config) (GoalState, []Effect) {
 			if reason == "" {
 				reason = "manual"
 			}
+			if kind == PauseModelPause && ev.TurnID != "" && st.SetTurnID != "" && ev.TurnID == st.SetTurnID && st.LastCompletedSeq == 0 {
+				return st, nil
+			}
 			st, effects = stepPause(st, kind, reason, now, cfg)
 			effects = append(effects, statusEffects(st, now)...)
 			return st, effects
@@ -92,6 +100,10 @@ func Step(st GoalState, ev Event, cfg Config) (GoalState, []Effect) {
 	case EventResume:
 		if st.Status != StatusPaused {
 			return st, nil
+		}
+		if exceeded, reason := TotalBudgetExceeded(st, now); exceeded {
+			st, effects = stepPause(st, PauseBudgetExhausted, reason, now, cfg)
+			return st, append(effects, statusEffects(st, now)...)
 		}
 		st.Epoch++
 		st.Status = StatusActive
@@ -107,6 +119,9 @@ func Step(st GoalState, ev Event, cfg Config) (GoalState, []Effect) {
 		st.InsufficientStreak = 0
 		st.AwaitUserEval = false
 		st.ResumeOnNextUserMsg = false
+		st.PendingModelPause = false
+		st.PendingPauseReason = ""
+		st.TimeoutRetries = 0
 		st.EndedAt = nil
 		st.HandoffError = ""
 		effects = append(effects, Effect{Type: EffectCallEvaluator, Epoch: st.Epoch})
@@ -119,7 +134,11 @@ func Step(st GoalState, ev Event, cfg Config) (GoalState, []Effect) {
 		if st.PendingHandoff != nil {
 			return st, nil
 		}
-		if st.Status == StatusPaused && st.PauseKind == PauseModelPause && st.ResumeOnNextUserMsg {
+		if st.Status == StatusPaused && st.ResumeOnNextUserMsg && (st.PauseKind == PauseModelPause || st.PauseKind == PauseUserAbort) {
+			if exceeded, reason := TotalBudgetExceeded(st, now); exceeded {
+				st, effects = stepPause(st, PauseBudgetExhausted, reason, now, cfg)
+				return st, append(effects, statusEffects(st, now)...)
+			}
 			st.Epoch++
 			st.Status = StatusActive
 			st.Phase = PhaseIdleReady
@@ -127,6 +146,7 @@ func Step(st GoalState, ev Event, cfg Config) (GoalState, []Effect) {
 			st.PauseReason = ""
 			st.ResumeOnNextUserMsg = false
 			st.AwaitUserEval = true
+			st.PendingModelPause = false
 			effects = append(effects, statusEffects(st, now)...)
 			return st, effects
 		}
@@ -221,6 +241,24 @@ func stepSetGoal(st GoalState, ev Event, cfg Config, now time.Time, isTool bool)
 		if st.ActiveTurnID != "" || st.ActiveTurnKey != "" {
 			effects = append(effects, Effect{Type: EffectCancelTurn, TurnID: st.ActiveTurnID, TurnKey: st.ActiveTurnKey, CancelReason: CancelReplace})
 		}
+		old := st
+		old.Status = StatusCleared
+		old.Phase = ""
+		old.PauseKind = ""
+		old.PauseReason = ""
+		old.PendingHandoff = nil
+		old.PendingProposal = nil
+		old.ActiveTurnKey = ""
+		old.ActiveTurnID = ""
+		old.TurnStartedAt = nil
+		old.LastUnfinished = false
+		old.EndedAt = &now
+		old.Epoch++
+		rec := StatusFromState(old, now)
+		rec.Reason = "replaced"
+		rec.Cleared = true
+		rec.Sentinel = true
+		effects = append(effects, Effect{Type: EffectWriteTranscript, StatusRecord: &rec})
 	}
 	gid := ev.GoalID
 	if gid == "" {
@@ -293,12 +331,11 @@ func stepProposalDecision(st GoalState, ev Event, cfg Config, now time.Time) (Go
 	if prop == nil {
 		return st, nil
 	}
-	expired := now.After(prop.ExpiresAt)
-	if ev.Decision == "expire" || (expired && ev.Decision != "approve") {
-		st.PendingProposal = nil
-		return st, []Effect{{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)}}
+	if ev.ProposalID != "" && ev.ProposalID != prop.ProposalID {
+		return st, nil
 	}
-	if ev.Decision != "approve" {
+	expired := now.After(prop.ExpiresAt)
+	if ev.Decision == "expire" || expired || ev.Decision != "approve" {
 		st.PendingProposal = nil
 		return st, []Effect{{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)}}
 	}
@@ -308,7 +345,7 @@ func stepProposalDecision(st GoalState, ev Event, cfg Config, now time.Time) (Go
 		Type: EventSetGoal, Now: now, Condition: cond,
 		GoalID: ev.GoalID, SliceBudget: ev.SliceBudget, TotalBudget: ev.TotalBudget,
 	}, cfg, now, false)
-	effects = append(effects, Effect{Type: EffectNotice, Notice: "Goal set: " + cond})
+	newSt.PendingNotice = "Goal set: " + cond
 	return newSt, effects
 }
 
@@ -327,6 +364,7 @@ func stepDispatch(st GoalState, ev Event, cfg Config, now time.Time) (GoalState,
 	st.TurnStartedAt = &now
 	st.AwaitUserEval = false
 	content := nextTurnContent(st, cfg)
+	st.PendingNotice = ""
 	return st, []Effect{{
 		Type:    EffectSubmitTurn,
 		TurnKey: key,
@@ -337,13 +375,17 @@ func stepDispatch(st GoalState, ev Event, cfg Config, now time.Time) (GoalState,
 }
 
 func nextTurnContent(st GoalState, cfg Config) string {
+	prefix := ""
+	if st.PendingNotice != "" {
+		prefix = st.PendingNotice + "\n\n"
+	}
 	if st.Seq <= 1 && st.TurnsWorked == 0 && st.LastReason == "" && st.PendingHandoff == nil {
-		return ActivationMessage(st.Condition)
+		return prefix + ActivationMessage(st.Condition)
 	}
 	if strings.HasPrefix(st.LastReason, "Goal handoff brief") {
-		return st.LastReason + "\n\n" + ContinuationMessage(st.Condition, "", st.LastFailing, st.LastParts, false)
+		return prefix + st.LastReason + "\n\n" + ContinuationMessage(st.Condition, "", st.LastFailing, st.LastParts, false)
 	}
-	return ContinuationMessage(st.Condition, st.LastReason, st.LastFailing, st.LastParts, st.NoProgressStreak >= cfg.NoProgressWarn)
+	return prefix + ContinuationMessage(st.Condition, st.LastReason, st.LastFailing, st.LastParts, st.NoProgressStreak >= cfg.NoProgressWarn)
 }
 
 func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalState, []Effect) {
@@ -351,7 +393,8 @@ func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalSta
 	// Non-goal (user/interactive) turn settled: wake evaluation/scheduling.
 	isGoalTurn := ev.TurnKey != "" && ev.TurnKey == st.ActiveTurnKey
 	if !isGoalTurn {
-		if ev.TurnKey == "" && st.Status == StatusActive {
+		isOtherGoal := strings.HasPrefix(ev.TurnKey, "goal:")
+		if !isOtherGoal && st.Status == StatusActive && st.PendingHandoff == nil {
 			if st.AwaitUserEval || st.Phase == PhaseIdleReady {
 				st.AwaitUserEval = false
 				st.Phase = PhaseEvaluating
@@ -361,7 +404,7 @@ func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalSta
 		}
 		return st, nil
 	}
-	if ev.Epoch != 0 && ev.Epoch != st.Epoch {
+	if ev.Epoch != st.Epoch {
 		return st, nil
 	}
 	seq := ev.Seq
@@ -398,8 +441,18 @@ func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalSta
 			st.TurnsWorked++
 			st.RetryCount = 0
 			st.RetryKind = ""
+			st.QuotaWaits = 0
+			st.TimeoutRetries = 0
 		}
 		st.TotalTokensUsed += uint64(maxInt64(ev.Tokens, 0))
+		if st.PendingModelPause {
+			reason := st.PendingPauseReason
+			st.PendingModelPause = false
+			st.PendingPauseReason = ""
+			st.Phase = PhaseIdleReady
+			n, pe := stepPause(st, PauseModelPause, reason, now, cfg)
+			return n, append(pe, statusEffects(n, now)...)
+		}
 		if ev.BackgroundTasks > 0 {
 			st.Phase = PhaseBgDeferring
 			next := now.Add(time.Duration(cfg.BgCheckinMinutes) * time.Minute)
@@ -407,6 +460,10 @@ func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalSta
 			effects = append(effects, Effect{Type: EffectScheduleTimer, TimerKind: "bg_checkin", At: next, Epoch: st.Epoch})
 			effects = append(effects, Effect{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)})
 			return st, effects
+		}
+		if exceeded, reason := TotalBudgetExceeded(st, now); exceeded {
+			n, pe := stepPause(st, PauseBudgetExhausted, reason, now, cfg)
+			return n, append(pe, statusEffects(n, now)...)
 		}
 		st.Phase = PhaseEvaluating
 		effects = append(effects, Effect{Type: EffectCallEvaluator, Epoch: st.Epoch})
@@ -434,6 +491,18 @@ func handleTurnFailure(st GoalState, f *UpstreamFailure, cfg Config, now time.Ti
 		f = &UpstreamFailure{Kind: FailureUnknown, IsTransient: false}
 	}
 	if kind, fatal := f.FatalPauseKind(); fatal && cfg.KeepOnFatalError {
+		if kind == PauseContextLimit && !st.CompactAttempted {
+			st.CompactAttempted = true
+			st.RetryKind = "turn"
+			at := now.Add(5 * time.Second)
+			st.RetryAt = &at
+			st.Phase = PhaseRetryBackoff
+			return st, []Effect{
+				{Type: EffectCompact, Epoch: st.Epoch},
+				{Type: EffectScheduleTimer, TimerKind: "retry", At: at, Epoch: st.Epoch},
+				{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)},
+			}
+		}
 		n, pe := stepPause(st, kind, f.Message, now, cfg)
 		return n, append(pe, statusEffects(n, now)...)
 	}
@@ -442,7 +511,7 @@ func handleTurnFailure(st GoalState, f *UpstreamFailure, cfg Config, now time.Ti
 			st.Phase = PhaseQuotaWaiting
 			st.QuotaResetAt = &deadline
 			st.QuotaWaits++
-			if st.QuotaWaits > 2 {
+			if st.QuotaWaits >= 2 {
 				n, pe := stepPause(st, PauseTurnError, "repeated quota waits without progress", now, cfg)
 				return n, append(pe, statusEffects(n, now)...)
 			}
@@ -452,8 +521,7 @@ func handleTurnFailure(st GoalState, f *UpstreamFailure, cfg Config, now time.Ti
 			}
 			return st, effects
 		}
-		n, pe := stepPause(st, PauseTurnError, f.Message, now, cfg)
-		return n, append(pe, statusEffects(n, now)...)
+		// No trustworthy reset window: fall through as an ordinary transient retry.
 	}
 	if f.IsTransient && st.RetryCount < 3 {
 		st.RetryCount++
@@ -483,6 +551,17 @@ func stepEvalResult(st GoalState, ev Event, cfg Config, now time.Time) (GoalStat
 	var effects []Effect
 
 	if ev.TimedOut {
+		if st.TimeoutRetries < cfg.EvalTimeoutRetries {
+			st.TimeoutRetries++
+			st.RetryKind = "eval"
+			at := now.Add(EvalRetryDelay(2))
+			st.RetryAt = &at
+			st.Phase = PhaseRetryBackoff
+			return st, []Effect{
+				{Type: EffectScheduleTimer, TimerKind: "retry", At: at, Epoch: st.Epoch},
+				{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)},
+			}
+		}
 		n, pe := stepPause(st, PauseGoalCheckTimeout, "goal check timed out", now, cfg)
 		return n, append(pe, statusEffects(n, now)...)
 	}
@@ -493,7 +572,13 @@ func stepEvalResult(st GoalState, ev Event, cfg Config, now time.Time) (GoalStat
 			return n, append(pe, statusEffects(n, now)...)
 		}
 		st.RetryKind = "eval"
-		at := now.Add(EvalRetryDelay(st.ConsecutiveCheckErrors))
+		delay := EvalRetryDelay(st.ConsecutiveCheckErrors)
+		if ev.EvalRetryAfterSec > 0 {
+			if ra := time.Duration(ev.EvalRetryAfterSec) * time.Second; ra > delay {
+				delay = ra
+			}
+		}
+		at := now.Add(delay)
 		st.RetryAt = &at
 		st.Phase = PhaseRetryBackoff
 		return st, []Effect{
@@ -516,19 +601,30 @@ func stepEvalResult(st GoalState, ev Event, cfg Config, now time.Time) (GoalStat
 	}
 	st.LastParts = parts
 	st.AwaitUserEval = false
+	st.SetTurnID = ""
+	st.TimeoutRetries = 0
 
+	if exceeded, reason := TotalBudgetExceeded(st, now); exceeded {
+		n, pe := stepPause(st, PauseBudgetExhausted, reason, now, cfg)
+		return n, append(pe, statusEffects(n, now)...)
+	}
 	if v.OkValue() {
+		st.Epoch++
 		st.Status = StatusMet
 		st.Phase = ""
 		st.EndedAt = &now
 		st.LastUnfinished = v.Unfinished
 		st.PendingHandoff = nil
 		st.ResumeOnNextUserMsg = false
+		st.ConsecutiveBlocks = 0
+		st.NoProgressStreak = 0
+		st.PendingModelPause = false
 		effects = append(effects, Effect{Type: EffectCancelTimer})
 		effects = append(effects, statusEffects(st, now)...)
 		return st, effects
 	}
 	if v.Impossible {
+		st.Epoch++
 		st.Status = StatusFailed
 		st.Phase = ""
 		st.EndedAt = &now
@@ -537,6 +633,7 @@ func stepEvalResult(st GoalState, ev Event, cfg Config, now time.Time) (GoalStat
 		effects = append(effects, statusEffects(st, now)...)
 		return st, effects
 	}
+	st.ConsecutiveBlocks++
 
 	// ok == false, keep working.
 	if IsInsufficientReason(v.Reason) {
@@ -551,7 +648,9 @@ func stepEvalResult(st GoalState, ev Event, cfg Config, now time.Time) (GoalStat
 
 	// No-progress detection (fingerprint + reason similarity).
 	hash := ProgressHash(v)
-	if prevHash != "" && hash == prevHash {
+	if prevHash == "" {
+		st.NoProgressStreak = 1
+	} else if hash == prevHash {
 		st.NoProgressStreak++
 	} else if prevReason != "" && JaccardSimilarity(prevReason, v.Reason) >= 0.9 {
 		st.NoProgressStreak++
@@ -559,8 +658,8 @@ func stepEvalResult(st GoalState, ev Event, cfg Config, now time.Time) (GoalStat
 		st.NoProgressStreak = 0
 	}
 	st.LastProgressHash = hash
-	if cfg.StrictCap8 && st.NoProgressStreak >= 8 {
-		n, pe := stepPause(st, PauseGoalCheckCapped, "strict cap: blocked 8 times without progress", now, cfg)
+	if cfg.StrictCap8 && st.ConsecutiveBlocks >= 9 {
+		n, pe := stepPause(st, PauseGoalCheckCapped, "strict cap: blocked 9 consecutive times", now, cfg)
 		return n, append(pe, statusEffects(n, now)...)
 	}
 	if st.NoProgressStreak >= cfg.NoProgressPause {
@@ -580,7 +679,7 @@ func stepEvalResult(st GoalState, ev Event, cfg Config, now time.Time) (GoalStat
 }
 
 func stepTimer(st GoalState, ev Event, cfg Config, now time.Time) (GoalState, []Effect) {
-	if ev.Epoch != 0 && ev.Epoch != st.Epoch && ev.TimerKind != "proposal" {
+	if ev.TimerKind != "proposal" && ev.Epoch != st.Epoch {
 		return st, nil
 	}
 	var effects []Effect
@@ -663,10 +762,16 @@ func stepTimer(st GoalState, ev Event, cfg Config, now time.Time) (GoalState, []
 			st.Plane = plan.FromPlane
 			st.BindingWorkerID = plan.FromWorkerID
 			st.HandoffError = "handoff cancelled: old plane turn did not stop in time"
-			return st, []Effect{
-				{Type: EffectCancelTimer},
-				{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)},
+			st.ActiveTurnKey = ""
+			st.ActiveTurnID = ""
+			st.TurnStartedAt = nil
+			effects = append(effects, Effect{Type: EffectCancelTimer})
+			if st.Status == StatusActive {
+				st.Phase = PhaseIdleReady
+				effects = append(effects, Effect{Type: EffectDispatchNow, Epoch: st.Epoch})
 			}
+			effects = append(effects, statusEffects(st, now)...)
+			return st, effects
 		}
 		return st, effects
 	}
@@ -675,8 +780,13 @@ func stepTimer(st GoalState, ev Event, cfg Config, now time.Time) (GoalState, []
 
 func stepPause(st GoalState, kind PauseKind, reason string, now time.Time, cfg Config) (GoalState, []Effect) {
 	var effects []Effect
-	// T26: model_pause does not interrupt the in-flight turn; it just stops
-	// advancing once that turn ends (no CancelTurn effect).
+	if kind == PauseModelPause && st.Status == StatusActive && st.Phase == PhaseTurnRunning && st.ActiveTurnKey != "" {
+		// T26: defer until the current turn ends (do not interrupt tools).
+		st.PendingModelPause = true
+		st.PendingPauseReason = reason
+		st.ResumeOnNextUserMsg = true
+		return st, effects
+	}
 	if !(kind == PauseModelPause && st.Phase == PhaseTurnRunning && st.ActiveTurnKey != "") && (st.ActiveTurnID != "" || st.ActiveTurnKey != "") && st.Phase == PhaseTurnRunning {
 		cr := CancelManualPause
 		switch kind {
@@ -698,12 +808,17 @@ func stepPause(st GoalState, kind PauseKind, reason string, now time.Time, cfg C
 	st.TurnStartedAt = nil
 	st.ResumeOnNextUserMsg = kind == PauseModelPause
 	st.AwaitUserEval = false
+	st.PendingModelPause = false
+	st.PendingPauseReason = ""
+	if kind == PauseWorkerRemoved {
+		st.BindingWorkerID = ""
+	}
 	st.UpdatedAt = now
 	return st, effects
 }
 
 func stepClear(st GoalState, now time.Time) (GoalState, []Effect) {
-	if st.GoalID == "" {
+	if st.GoalID == "" || st.Status == StatusMet || st.Status == StatusFailed || st.Status == StatusCleared {
 		return st, nil
 	}
 	var effects []Effect
@@ -724,6 +839,9 @@ func stepClear(st GoalState, now time.Time) (GoalState, []Effect) {
 	st.ResumeOnNextUserMsg = false
 	st.AwaitUserEval = false
 	st.LastUnfinished = false
+	st.PendingModelPause = false
+	st.PendingPauseReason = ""
+	st.PendingNotice = ""
 	st.EndedAt = &now
 	effects = append(effects, statusEffects(st, now)...)
 	return st, effects
@@ -736,10 +854,7 @@ func statusPtr(st GoalState, now time.Time) *StatusRecord {
 
 func statusEffects(st GoalState, now time.Time) []Effect {
 	rec := StatusFromState(st, now)
-	return []Effect{
-		{Type: EffectEmitStatus, StatusRecord: &rec},
-		{Type: EffectWriteTranscript, StatusRecord: &rec},
-	}
+	return []Effect{{Type: EffectEmitStatus, StatusRecord: &rec}}
 }
 
 func maxInt64(a, b int64) int64 {
@@ -849,6 +964,13 @@ func stepTurnRejected(st GoalState, ev Event, cfg Config, now time.Time) (GoalSt
 		st.Phase = PhaseIdleReady
 		at := now.Add(15 * time.Second)
 		return st, []Effect{{Type: EffectScheduleTimer, TimerKind: "dispatch", At: at, Epoch: st.Epoch}}
+	}
+	if strings.Contains(ev.Reason, "server_restart") {
+		st.RestartRecoveries++
+		if st.RestartRecoveries > 5 {
+			n, pe := stepPause(st, PauseTurnError, "repeated crashes during goal turn", now, cfg)
+			return n, append(pe, statusEffects(n, now)...)
+		}
 	}
 	st.Phase = PhaseIdleReady
 	st.ConflictAttempts = 0

@@ -533,8 +533,9 @@ func effectiveRef(ctx context.Context, bodyRef string) string {
 }
 
 var (
-	goalRouterMu sync.RWMutex
-	goalRouterFn func(w http.ResponseWriter, r *http.Request, sessionID string, sub []string)
+	goalRouterMu  sync.RWMutex
+	goalRouterFn  func(w http.ResponseWriter, r *http.Request, sessionID string, sub []string)
+	goalEnabledFn func() bool
 )
 
 // SetGoalRouter 注册 /api/sessions/{id}/goal* 的处理器（由 pkg/goal 装配）。
@@ -551,8 +552,24 @@ func getGoalRouter() func(http.ResponseWriter, *http.Request, string, []string) 
 	return goalRouterFn
 }
 
+// SetGoalV1Enabled overrides the capability flag (e.g. controller=off).
+func SetGoalV1Enabled(fn func() bool) {
+	goalRouterMu.Lock()
+	goalEnabledFn = fn
+	goalRouterMu.Unlock()
+}
+
 // GoalV1Enabled 报告是否已挂载 goal_v1 控制面。
-func GoalV1Enabled() bool { return getGoalRouter() != nil }
+func GoalV1Enabled() bool {
+	goalRouterMu.RLock()
+	fn := goalEnabledFn
+	hasRouter := goalRouterFn != nil
+	goalRouterMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return hasRouter
+}
 
 // Server 会话 HTTP 面的处理器。
 type Server struct {

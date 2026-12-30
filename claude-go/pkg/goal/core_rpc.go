@@ -1,6 +1,8 @@
 package goal
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"time"
 )
@@ -19,7 +21,16 @@ func CoreDecide(req DecideRequest) DecideResponse {
 		now = *req.Now
 	}
 	ev := goalEventFromCore(req.State, req.Event, now, cfg)
+	if ev.GoalID == "" && (ev.Type == EventSetGoal || ev.Type == EventSetGoalTool) {
+		h := sha256.Sum256([]byte(req.State.SessionID + "|" + ev.Condition + "|" + itoa(int(req.State.Epoch))))
+		ev.GoalID = "g_" + hex.EncodeToString(h[:8])
+	}
 	next, effects := Step(req.State, ev, cfg)
+	if len(effects) > 0 {
+		next.Version = req.State.Version + 1
+	} else {
+		next.Version = req.State.Version
+	}
 	// Fill in defaults the pure machine may not know (SessionID).
 	if next.SessionID == "" {
 		next.SessionID = req.State.SessionID
@@ -50,11 +61,16 @@ func goalEventFromCore(st GoalState, ce CoreEvent, now time.Time, cfg Config) Ev
 		ev.Type = EventSetGoal
 		ev.Condition = strings.TrimSpace(ce.Condition)
 		ev.Source = "cmd"
+		ev.GoalID = ce.GoalID
+		ev.SliceBudget = ce.SliceBudget
+		ev.TotalBudget = ce.TotalBudget
 	case "set_goal_tool":
 		ev.Type = EventSetGoalTool
 		ev.Condition = strings.TrimSpace(ce.Condition)
 		ev.Source = "tool"
 		ev.AskUser = ce.AskUser
+		ev.GoalID = ce.GoalID
+		ev.TurnID = ce.TurnID
 	case "proposal_decision":
 		ev.Type = EventProposalDecision
 		ev.ProposalID = ce.ProposalID
@@ -62,6 +78,7 @@ func goalEventFromCore(st GoalState, ce CoreEvent, now time.Time, cfg Config) Ev
 	case "pause":
 		ev.Type = EventPause
 		ev.Reason = ce.Reason
+		ev.TurnID = ce.TurnID
 		ev.PauseKind = PauseManual
 		if ce.PauseKind != "" {
 			ev.PauseKind = PauseKind(ce.PauseKind)
@@ -105,6 +122,7 @@ func goalEventFromCore(st GoalState, ce CoreEvent, now time.Time, cfg Config) Ev
 			ev.TimedOut = true
 		case ce.EvalRes.HTTPStatus != 0 && (ce.EvalRes.HTTPStatus < 200 || ce.EvalRes.HTTPStatus >= 300):
 			ev.EvalErr = "evaluator http " + itoa(ce.EvalRes.HTTPStatus)
+			ev.EvalRetryAfterSec = ce.EvalRes.RetryAfterSec
 		default:
 			v, err := ParseEvalVerdict(ce.EvalRes.RawBody)
 			if err != nil {

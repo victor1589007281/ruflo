@@ -671,10 +671,15 @@ func (sm *SessionManager) SubmitWorkerMessage(r *http.Request, sessionID string,
 		ReplyTo: msg.ReplyTo, ThreadID: msg.ThreadID, From: msg.From,
 		RequireWorktree: msg.RequireWorktree, ModelAlias: msg.ModelAlias, Delivery: msg.Delivery,
 		Attachments: msg.Attachments, At: msg.At,
-		Source: msg.Source, TurnKey: msg.TurnKey, ExplicitBudget: explicitBudget,
+		Source: msg.Source, TurnKey: msg.TurnKey, GoalID: msg.GoalID, ExplicitBudget: explicitBudget,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if msg.Source != "goal" && msg.Source != "schedule" {
+		if hook := getGoalUserMessageHook(); hook != nil {
+			go hook(sessionID)
+		}
 	}
 	return &sessionapi.WorkerSubmission{
 		MessageID: res.MessageID, WorkerID: res.WorkerID,
@@ -744,6 +749,9 @@ func (sm *SessionManager) CancelWorker(sessionID, workerID string) error {
 	if err := router.CancelWorker(sessionID, workerID); err != nil {
 		return err
 	}
+	if hook := getGoalWorkerRemovedHook(); hook != nil {
+		hook(sessionID, workerID)
+	}
 	// 会话级 worker 停掉后, worker 会话本体也一并卸载 (历史在 transcript 里,
 	// 下次同名 worker 重建时按 spec 读回 —— 与 Ensure 改身份的卸载同一纪律)。
 	sm.workerSpecs.Delete(WorkerChatID(sessionID, workerID))
@@ -795,6 +803,9 @@ func (sm *SessionManager) CancelWorkerWithSource(sessionID, workerID, source str
 	}
 	if err := router.CancelWorkerWithSource(sessionID, workerID, source); err != nil {
 		return err
+	}
+	if hook := getGoalWorkerRemovedHook(); hook != nil {
+		hook(sessionID, workerID)
 	}
 	sm.workerSpecs.Delete(WorkerChatID(sessionID, workerID))
 	sm.mu.Lock()

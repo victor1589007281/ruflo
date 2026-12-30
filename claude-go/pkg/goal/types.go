@@ -192,6 +192,12 @@ type GoalState struct {
 	PendingHandoff         *HandoffPlan  `json:"pendingHandoff,omitempty"`
 	ResumeOnNextUserMsg    bool          `json:"resumeOnNextUserMsg"`
 	AwaitUserEval          bool          `json:"awaitUserEval,omitempty"`
+	PendingModelPause      bool          `json:"pendingModelPause,omitempty"`
+	PendingPauseReason     string        `json:"pendingPauseReason,omitempty"`
+	PendingNotice          string        `json:"pendingNotice,omitempty"`
+	CompactAttempted       bool          `json:"compactAttempted,omitempty"`
+	ConsecutiveBlocks      int           `json:"consecutiveBlocks,omitempty"`
+	TimeoutRetries         int           `json:"timeoutRetries,omitempty"`
 	ConflictAttempts       int           `json:"conflictAttempts,omitempty"`
 	RestartRecoveries      int           `json:"restartRecoveries,omitempty"`
 	CreatedAt              time.Time     `json:"createdAt"`
@@ -279,6 +285,10 @@ func StatusFromState(st GoalState, now time.Time) StatusRecord {
 		rec.DurationMs = end.Sub(st.CreatedAt).Milliseconds()
 	}
 	rec.Tokens = st.TotalTokensUsed
+	if st.Status == StatusActive && st.Seq == 0 && st.TurnsWorked == 0 && st.LastCompletedSeq == 0 && st.LastReason == "" {
+		// Native activation sentinel: met:false + sentinel:true.
+		rec.Sentinel = true
+	}
 	switch st.Status {
 	case StatusMet:
 		rec.Met = true
@@ -307,6 +317,7 @@ const (
 	EventTurnSettled        EventType = "turn_settled"
 	EventTurnRejected       EventType = "turn_rejected"
 	EventBindWorker         EventType = "bind_worker"
+	EventBindTurn           EventType = "bind_turn"
 	EventEvalResult         EventType = "eval_result"
 	EventTimer              EventType = "timer"
 	EventPause              EventType = "pause"
@@ -349,9 +360,10 @@ type Event struct {
 	BackgroundTasks int
 
 	// EvalResult
-	Verdict  *EvalVerdict
-	TimedOut bool
-	EvalErr  string
+	Verdict           *EvalVerdict
+	TimedOut          bool
+	EvalErr           string
+	EvalRetryAfterSec int
 
 	// Timer
 	TimerKind string // turn_retry | eval_retry | quota | bg_checkin | proposal | dispatch
@@ -392,6 +404,7 @@ const (
 	EffectNotice          EffectType = "notice"
 	EffectHandoffMigrate  EffectType = "handoff_migrate"
 	EffectHandoffCommit   EffectType = "handoff_commit"
+	EffectCompact         EffectType = "compact"
 )
 
 type Effect struct {
@@ -439,6 +452,7 @@ type SessionSnapshot struct {
 
 type SubmitTurnRequest struct {
 	SessionID string
+	GoalID    string
 	Plane     Plane
 	WorkerID  string
 	TurnKey   string
@@ -468,6 +482,10 @@ type TurnSettledEvent struct {
 // method must be idempotent and concurrency safe.
 // SessionTurnCanceler is an optional adapter capability: cancel using both the
 // session id and the goal turn key / id.
+type Compacter interface {
+	Compact(ctx context.Context, sessionID string) error
+}
+
 type SessionTurnCanceler interface {
 	CancelGoalTurnForSession(ctx context.Context, sessionID, turnID string, reason CancelReason) error
 }
@@ -555,16 +573,18 @@ type PrepareEvalResponse struct {
 }
 
 type EvalHTTPResult struct {
-	HTTPStatus int    `json:"httpStatus"`
-	RawBody    string `json:"rawBody"`
-	TimedOut   bool   `json:"timedOut"`
-	LatencyMs  int64  `json:"latencyMs,omitempty"`
+	HTTPStatus    int    `json:"httpStatus"`
+	RawBody       string `json:"rawBody"`
+	TimedOut      bool   `json:"timedOut"`
+	LatencyMs     int64  `json:"latencyMs,omitempty"`
+	RetryAfterSec int    `json:"retryAfterSec,omitempty"`
 }
 
 type CoreEvent struct {
 	Type            string           `json:"type"`
 	Reason          string           `json:"reason,omitempty"`
 	TurnKey         string           `json:"turnKey,omitempty"`
+	TurnID          string           `json:"turnId,omitempty"`
 	Seq             uint64           `json:"seq,omitempty"`
 	Epoch           int64            `json:"epoch,omitempty"`
 	Outcome         string           `json:"outcome,omitempty"`
@@ -574,6 +594,10 @@ type CoreEvent struct {
 	IsPlainUser     bool             `json:"isPlainUser,omitempty"`
 	ToPlane         string           `json:"toPlane,omitempty"`
 	Condition       string           `json:"condition,omitempty"`
+	GoalID          string           `json:"goalId,omitempty"`
+	TargetWorkerID  string           `json:"targetWorkerId,omitempty"`
+	SliceBudget     *Budget          `json:"sliceBudget,omitempty"`
+	TotalBudget     *GoalBudget      `json:"totalBudget,omitempty"`
 	PauseKind       string           `json:"pauseKind,omitempty"`
 	ProposalID      string           `json:"proposalId,omitempty"`
 	Decision        string           `json:"decision,omitempty"`
@@ -604,7 +628,10 @@ type Config struct {
 	ModelProposedGoals        string `json:"modelProposedGoals,omitempty"` // auto | alwaysAsk | disabled
 	StrictCap8                bool   `json:"strictCap8,omitempty"`
 	KeepOnFatalError          bool   `json:"keepOnFatalError,omitempty"`
+	FatalDeleteGoal           bool   `json:"fatalDeleteGoal,omitempty"`
 	EvalMaxCheckErrors        int    `json:"evalMaxCheckErrors,omitempty"`
+	EvalTimeoutRetries        int    `json:"evalTimeoutRetries,omitempty"`
+	HooksRestricted           bool   `json:"hooksRestricted,omitempty"`
 	InsufficientLimit         int    `json:"insufficientLimit,omitempty"`
 	NoProgressWarn            int    `json:"noProgressWarn,omitempty"`
 	NoProgressPause           int    `json:"noProgressPause,omitempty"`
@@ -624,6 +651,7 @@ func DefaultConfig() Config {
 		StrictCap8:         false,
 		KeepOnFatalError:   true,
 		EvalMaxCheckErrors: 3,
+		EvalTimeoutRetries: 1,
 		InsufficientLimit:  3,
 		NoProgressWarn:     6,
 		NoProgressPause:    10,
@@ -637,14 +665,21 @@ func DefaultConfig() Config {
 
 func (c Config) withDefaults() Config {
 	d := DefaultConfig()
+	zeroCfg := c.Controller == "" && c.EvalTimeoutSec == 0 && c.NoProgressPause == 0 && c.EvalMaxCheckErrors == 0
 	if c.ModelProposedGoals == "" {
 		c.ModelProposedGoals = d.ModelProposedGoals
 	}
 	if c.EvalMaxCheckErrors <= 0 {
 		c.EvalMaxCheckErrors = d.EvalMaxCheckErrors
 	}
-	if c.InsufficientLimit < 0 {
+	if c.InsufficientLimit < 0 || (c.InsufficientLimit == 0 && zeroCfg) {
 		c.InsufficientLimit = d.InsufficientLimit
+	}
+	if !c.KeepOnFatalError && !c.FatalDeleteGoal {
+		c.KeepOnFatalError = true
+	}
+	if c.EvalTimeoutRetries < 0 {
+		c.EvalTimeoutRetries = d.EvalTimeoutRetries
 	}
 	if c.NoProgressWarn <= 0 {
 		c.NoProgressWarn = d.NoProgressWarn

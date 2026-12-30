@@ -104,6 +104,14 @@ func (m *Manager) writeGoalError(w http.ResponseWriter, err error, st GoalState)
 		writeGoalErr(w, http.StatusBadRequest, "invalid_condition", err.Error(), nil)
 	case errors.Is(err, ErrControllerOff):
 		writeGoalErr(w, http.StatusServiceUnavailable, "controller_disabled", err.Error(), nil)
+	case errors.Is(err, ErrSessionNotFound):
+		writeGoalErr(w, http.StatusNotFound, "session_not_found", err.Error(), nil)
+	case errors.Is(err, ErrPlanMode):
+		writeGoalErr(w, http.StatusForbidden, "plan_mode", "Plan mode is active; /goal cannot be set until you leave plan mode.", nil)
+	case errors.Is(err, ErrGateUntrusted):
+		writeGoalErr(w, http.StatusForbidden, "untrusted_workspace", GoalGateUntrusted, nil)
+	case errors.Is(err, ErrGateHooksRestricted):
+		writeGoalErr(w, http.StatusForbidden, "hooks_restricted", GoalGateHooksRestricted, nil)
 	case errors.Is(err, ErrGoalPlaneConflict):
 		writeGoalErr(w, http.StatusConflict, "goal_plane_conflict", err.Error(), map[string]any{"plane": st.Plane})
 	case errors.Is(err, ErrStaleEpoch):
@@ -168,6 +176,9 @@ func (m *Manager) handleGoalRoot(w http.ResponseWriter, r *http.Request, session
 		}
 		if r.Body != nil {
 			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		if body.ExpectedEpoch == nil {
+			body.ExpectedEpoch = ParseExpectedEpoch(r)
 		}
 		cleared, err := m.Clear(r.Context(), sessionID, body.ExpectedEpoch)
 		if err != nil {
@@ -307,6 +318,7 @@ func RegisterCoreRPC(mux *http.ServeMux, cfgFn func() Config) {
 			writeGoalErr(w, http.StatusMethodNotAllowed, "method", "POST only", nil)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 		var req PrepareEvalRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeGoalErr(w, http.StatusBadRequest, "invalid_json", err.Error(), nil)
@@ -324,6 +336,7 @@ func RegisterCoreRPC(mux *http.ServeMux, cfgFn func() Config) {
 			writeGoalErr(w, http.StatusMethodNotAllowed, "method", "POST only", nil)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 		var req DecideRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeGoalErr(w, http.StatusBadRequest, "invalid_json", err.Error(), nil)

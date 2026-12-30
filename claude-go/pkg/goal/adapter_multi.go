@@ -5,6 +5,13 @@ import (
 	"fmt"
 )
 
+var (
+	_ RuntimeAdapter      = (*MultiAdapter)(nil)
+	_ SessionTurnCanceler = (*MultiAdapter)(nil)
+	_ UserNotifier        = (*MultiAdapter)(nil)
+	_ PlaneMigrator       = (*MultiAdapter)(nil)
+)
+
 // MultiAdapter routes RuntimeAdapter calls to the RC or Bunny plane based on
 // req.Plane / the session's execution track.
 type MultiAdapter struct {
@@ -101,6 +108,13 @@ func (m *MultiAdapter) EmitStatus(ctx context.Context, sessionID string, rec Sta
 }
 
 func (m *MultiAdapter) MigratePlane(ctx context.Context, sessionID string, fromPlane, toPlane Plane, targetWorkerID string) (string, error) {
+	// Migration is orchestrated by the SOURCE adapter when it supports it
+	// (e.g. Bunny -> RC must call HandoffWorkersToRC on the Bunny side), then
+	// fall back to the target adapter (RC -> Bunny binds/creates a worker).
+	source := m.adapterFor(fromPlane)
+	if pm, ok := source.(PlaneMigrator); ok {
+		return pm.MigratePlane(ctx, sessionID, fromPlane, toPlane, targetWorkerID)
+	}
 	target := m.adapterFor(toPlane)
 	if target == nil {
 		return "", fmt.Errorf("goal: no adapter for target plane %s", toPlane)

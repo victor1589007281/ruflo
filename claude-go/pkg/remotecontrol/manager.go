@@ -170,6 +170,25 @@ func (m *Manager) LocalTurnEngine(sessionID string) (TurnEngine, bool) {
 	return e.te, true
 }
 
+// EnsureLocalTurnEngine returns the session's TurnEngine, loading the RC
+// registry entry on demand (used by goal adapter for existing sessions).
+func (m *Manager) EnsureLocalTurnEngine(sessionID string) (TurnEngine, error) {
+	if m == nil {
+		return nil, ErrNotFound
+	}
+	if te, ok := m.LocalTurnEngine(sessionID); ok {
+		return te, nil
+	}
+	e, err := m.loadEntry(sessionID)
+	if err != nil || e == nil || e.te == nil {
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrNotFound
+	}
+	return e.te, nil
+}
+
 // SessionIDs 返回当前已加载会话的 ID（排序去重）。
 func (m *Manager) SessionIDs() []string {
 	if m == nil {

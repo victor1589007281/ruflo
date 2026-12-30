@@ -503,6 +503,12 @@ func (w *Worker) runTurn(ctx context.Context, admit admitFunc, entry *LedgerEntr
 		status = "failed"
 		outcome = "error"
 		errText = errString(runErr)
+		lowerErr := strings.ToLower(errText)
+		if strings.Contains(lowerErr, "max_turns") || strings.Contains(lowerErr, "max tokens") ||
+			strings.Contains(lowerErr, "max_tokens") || strings.Contains(lowerErr, "budget_exhausted") {
+			outcome = "slice_budget_exhausted"
+			status = "completed"
+		}
 	} else {
 		status = "completed"
 		outcome = "completed"

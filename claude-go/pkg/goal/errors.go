@@ -99,12 +99,14 @@ func ClassifyTurnFailure(status int, headers http.Header, body string, err error
 	case billingRe.MatchString(text) || billingRe.MatchString(body) || status == http.StatusPaymentRequired:
 		f.Kind = FailureBilling
 		f.Billing = true
-	case modelNotFoundRe.MatchString(text) || (modelNotFoundRe.MatchString(body) && status == 404) || status == 404:
+	case modelNotFoundRe.MatchString(text) || modelNotFoundRe.MatchString(body):
 		f.Kind = FailureModelUnavailable
 	case status == 413 || contextRe.MatchString(text) || contextRe.MatchString(body):
 		f.Kind = FailureContextLimit
 	case status == 401 || status == 403 || authRe.MatchString(text):
 		f.Kind = FailureAuth
+	case orgPausedRe.MatchString(body) || orgPausedRe.MatchString(text):
+		f.Kind = FailureOrgUsagePaused
 	case (usageRe.MatchString(text) || usageRe.MatchString(body)) && f.ResetAt != nil:
 		f.Kind = FailureUsageLimit
 	case status == 429 || rateRe.MatchString(text) || rateRe.MatchString(body):
@@ -185,15 +187,20 @@ func (f *UpstreamFailure) FatalPauseKind() (PauseKind, bool) {
 var ErrUserInterrupted = errors.New("goal: user interrupted")
 
 var (
-	ErrGoalPlaneConflict = errors.New("goal_plane_conflict")
-	ErrStaleEpoch        = errors.New("stale_epoch")
-	ErrNoActiveGoal      = errors.New("no active goal")
-	ErrNotPaused         = errors.New("goal is not paused")
-	ErrVersionConflict   = errors.New("goal version conflict")
-	ErrControllerOff     = errors.New("goal controller disabled")
-	ErrInvalidCondition  = errors.New("invalid condition")
-	ErrHandoffInProgress = errors.New("handoff in progress")
-	ErrWorkersActive     = errors.New("workers_active")
+	ErrGoalPlaneConflict   = errors.New("goal_plane_conflict")
+	ErrStaleEpoch          = errors.New("stale_epoch")
+	ErrNoActiveGoal        = errors.New("no active goal")
+	ErrNotPaused           = errors.New("goal is not paused")
+	ErrVersionConflict     = errors.New("goal version conflict")
+	ErrControllerOff       = errors.New("goal controller disabled")
+	ErrInvalidCondition    = errors.New("invalid condition")
+	ErrHandoffInProgress   = errors.New("handoff in progress")
+	ErrSessionNotFound     = errors.New("session not found")
+	ErrPlanMode            = errors.New("plan mode")
+	ErrGateUntrusted       = errors.New("untrusted workspace")
+	ErrGateHooksRestricted = errors.New("hooks restricted")
+	ErrMemStore            = errors.New("goal: persistent store required")
+	ErrWorkersActive       = errors.New("workers_active")
 )
 
 var errWorkersActive = ErrWorkersActive

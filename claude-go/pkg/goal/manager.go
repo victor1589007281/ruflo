@@ -32,20 +32,26 @@ type ManagerDeps struct {
 	// PlaneResolver chooses the execution plane for a session when the caller
 	// passes plane=auto (e.g. bunny track sessions).
 	PlaneResolver func(sessionID string) Plane
+	// SessionValidator checks that the session exists before creating a goal.
+	SessionValidator func(sessionID string) error
+	// RejectMemStore forbids creating goals on a volatile MemStore (E8).
+	RejectMemStore bool
 }
 
 // Manager owns all session goal actors.
 type Manager struct {
-	store         Store
-	adapter       RuntimeAdapter
-	eval          EvalHTTPClient
-	cfg           Config
-	cfgFn         func() Config
-	evalFn        func() EvalHTTPClient
-	nowFn         func() time.Time
-	logf          func(string, ...any)
-	restoreDelay  func(string) time.Duration
-	planeResolver func(string) Plane
+	store            Store
+	adapter          RuntimeAdapter
+	eval             EvalHTTPClient
+	cfg              Config
+	cfgFn            func() Config
+	evalFn           func() EvalHTTPClient
+	nowFn            func() time.Time
+	logf             func(string, ...any)
+	restoreDelay     func(string) time.Duration
+	planeResolver    func(string) Plane
+	sessionValidator func(string) error
+	rejectMemStore   bool
 
 	mu     sync.Mutex
 	actors map[string]*actor
@@ -69,18 +75,19 @@ func NewManager(deps ManagerDeps) *Manager {
 		deps.ConfigFn = func() Config { return cfg }
 	}
 	m := &Manager{
-		store:         deps.Store,
-		adapter:       deps.Adapter,
-		eval:          deps.Eval,
-		evalFn:        deps.EvalFunc,
-		cfg:           deps.Config,
-		cfgFn:         deps.ConfigFn,
-		nowFn:         deps.Now,
-		logf:          deps.Logf,
-		restoreDelay:  deps.RestoreDelay,
-		planeResolver: deps.PlaneResolver,
-		actors:        map[string]*actor{},
-		hub:           NewHub(),
+		store:            deps.Store,
+		adapter:          deps.Adapter,
+		eval:             deps.Eval,
+		evalFn:           deps.EvalFunc,
+		cfg:              deps.Config,
+		cfgFn:            deps.ConfigFn,
+		nowFn:            deps.Now,
+		logf:             deps.Logf,
+		restoreDelay:     deps.RestoreDelay,
+		planeResolver:    deps.PlaneResolver,
+		sessionValidator: deps.SessionValidator,
+		actors:           map[string]*actor{},
+		hub:              NewHub(),
 	}
 	return m
 }
@@ -175,6 +182,24 @@ func (m *Manager) SetGoal(ctx context.Context, sid string, in SetGoalInput) (Goa
 	cfg := m.Config()
 	if !cfg.ControllerEnabled() {
 		return GoalState{}, ErrControllerOff
+	}
+	if cfg.HooksRestricted {
+		return GoalState{}, ErrGateHooksRestricted
+	}
+	if _, isMem := m.store.(*MemStore); isMem && m.rejectMemStore {
+		return GoalState{}, ErrMemStore
+	}
+	if m.sessionValidator != nil {
+		if err := m.sessionValidator(sid); err != nil {
+			return GoalState{}, fmt.Errorf("%w: %v", ErrSessionNotFound, err)
+		}
+	}
+	if m.adapter != nil {
+		if snap, ierr := m.adapter.Inspect(context.Background(), sid); ierr == nil {
+			if strings.EqualFold(strings.TrimSpace(snap.PermMode), "plan") {
+				return GoalState{}, ErrPlanMode
+			}
+		}
 	}
 	cond := strings.TrimSpace(in.Condition)
 	if cond == "" || len([]rune(cond)) > cfg.MaxConditionChars {
@@ -358,7 +383,7 @@ func (m *Manager) DecideProposal(ctx context.Context, sid, proposalID, decision 
 	if st.PendingProposal == nil {
 		return st, fmt.Errorf("goal: proposal not found")
 	}
-	if proposalID != "" && st.PendingProposal.ProposalID != proposalID {
+	if proposalID == "" || st.PendingProposal.ProposalID != proposalID {
 		return st, fmt.Errorf("goal: proposal not found")
 	}
 	if m.now().After(st.PendingProposal.ExpiresAt) && decision == "approve" {
@@ -386,6 +411,21 @@ func (m *Manager) OnTurnSettled(ctx context.Context, ev TurnSettledEvent) {
 		a, _, err = m.getActor(ev.SessionID, true)
 		if err != nil {
 			return
+		}
+	}
+	if strings.HasPrefix(ev.TurnKey, "goal:") {
+		parts := strings.Split(ev.TurnKey, ":")
+		if len(parts) >= 4 {
+			if ev.Seq == 0 {
+				var seq uint64
+				_, _ = fmt.Sscanf(parts[len(parts)-2], "%d", &seq)
+				ev.Seq = seq
+			}
+			if ev.Epoch == 0 {
+				var epoch int64
+				_, _ = fmt.Sscanf(strings.TrimPrefix(parts[len(parts)-1], "e"), "%d", &epoch)
+				ev.Epoch = epoch
+			}
 		}
 	}
 	gev := Event{
@@ -535,8 +575,15 @@ func (m *Manager) RestoreSessionNow(sid string) error {
 	case StatusActive:
 		switch st.Phase {
 		case PhaseTurnRunning:
-			// In-flight turn died with the process: back off and retry; never
-			// run two turns concurrently.
+			// If the adopted runner still has this turn running, let its settle
+			// callback drive evaluation; otherwise reconcile as interrupted.
+			if m.adapter != nil {
+				if snap, ierr := m.adapter.Inspect(context.Background(), sid); ierr == nil && snap.TurnRunning {
+					if snap.RunningTurnKey == "" || snap.RunningTurnKey == st.ActiveTurnKey {
+						return nil
+					}
+				}
+			}
 			a.send(Event{
 				Type: EventTurnRejected, Now: m.now(), TurnKey: st.ActiveTurnKey, Epoch: st.Epoch,
 				Reason:  "server_restart",
@@ -609,6 +656,11 @@ func (m *Manager) SetGoalFromTool(ctx context.Context, sessionID, turnID, condit
 	if err != nil {
 		return "", err
 	}
+	if turnID == "" {
+		if cur, ok := a.snapshot(); ok && cur.Phase == PhaseTurnRunning {
+			turnID = cur.ActiveTurnKey
+		}
+	}
 	ev := Event{
 		Type: EventSetGoalTool, Now: m.now(), Condition: cond, AskUser: askUser,
 		TurnID: turnID, GoalID: newGoalID(), Source: "tool",
@@ -638,7 +690,11 @@ func (m *Manager) PauseGoalFromTool(ctx context.Context, sessionID, turnID, reas
 	if st.Status == StatusPaused {
 		return PauseGoalResultAlready, errors.New(PauseGoalResultAlready)
 	}
-	if st.SetTurnID != "" && turnID != "" && st.SetTurnID == turnID && st.LastCompletedSeq == 0 {
+	curTurn := turnID
+	if curTurn == "" {
+		curTurn = st.ActiveTurnKey
+	}
+	if st.SetTurnID != "" && curTurn == st.SetTurnID && st.LastCompletedSeq == 0 {
 		return PauseGoalResultSetTurn, errors.New(PauseGoalResultSetTurn)
 	}
 	a, _, err := m.getActor(sessionID, true)
@@ -703,4 +759,20 @@ func (h *Hub) Publish(rec StatusRecord) {
 		default:
 		}
 	}
+}
+
+// OnWorkerRemoved pauses an active goal when its bound Bunny worker is deleted.
+func (m *Manager) OnWorkerRemoved(sid, workerID string) {
+	a, ok, err := m.getActor(sid, false)
+	if err != nil || !ok {
+		return
+	}
+	st, _ := a.snapshot()
+	if st.GoalID == "" || st.Status.Terminal() {
+		return
+	}
+	if st.BindingWorkerID != "" && st.BindingWorkerID != workerID {
+		return
+	}
+	a.send(Event{Type: EventPause, Now: m.now(), PauseKind: PauseWorkerRemoved, Reason: "goal worker removed"})
 }
