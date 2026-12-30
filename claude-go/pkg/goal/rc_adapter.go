@@ -21,6 +21,7 @@ var (
 	_ RuntimeAdapter      = (*RCAdapter)(nil)
 	_ SessionTurnCanceler = (*RCAdapter)(nil)
 	_ UserNotifier        = (*RCAdapter)(nil)
+	_ Compacter           = (*RCAdapter)(nil)
 )
 
 // RCAdapter implements RuntimeAdapter on top of the claude-go RC TurnController.
@@ -313,4 +314,19 @@ func (a *RCAdapter) EmitNotice(ctx context.Context, sessionID, text string) erro
 		return err
 	}
 	return nil
+}
+
+// Compact triggers the CLI's native /compact command through the interactive
+// outbox (used once on PTL before pausing the goal).
+func (a *RCAdapter) Compact(ctx context.Context, sessionID string) error {
+	te, err := a.engine(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if ope, ok := te.(remotecontrol.OptionsPostMessageEngine); ok {
+		_, err = ope.PostMessageWithOptions(ctx, "/compact", "", nil, nil, nil, remotecontrol.PostMessageOptions{Source: "interactive"})
+		return err
+	}
+	_, err = te.PostMessage(ctx, "/compact", "", nil, nil)
+	return err
 }
