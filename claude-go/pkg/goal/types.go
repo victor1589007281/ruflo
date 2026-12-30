@@ -558,6 +558,7 @@ type PrepareEvalRequest struct {
 	TranscriptMessages   []Message `json:"transcriptMessages,omitempty"`
 	Correction           []Message `json:"correction,omitempty"`
 	Model                string    `json:"model,omitempty"`
+	PromptID             string    `json:"promptId,omitempty"`
 	Effort               string    `json:"effort,omitempty"`
 	ContextWindow        int       `json:"contextWindow,omitempty"`
 	SessionID            string    `json:"sessionId,omitempty"`

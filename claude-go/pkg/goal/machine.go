@@ -930,6 +930,9 @@ func stepStartHandoff(st GoalState, ev Event, cfg Config, now time.Time) (GoalSt
 			to = PlaneRC
 		}
 	}
+	if to != PlaneRC && to != PlaneBunny {
+		return st, nil
+	}
 	if to == st.Plane {
 		return st, nil
 	}

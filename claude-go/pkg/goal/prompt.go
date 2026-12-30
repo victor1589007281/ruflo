@@ -1,9 +1,11 @@
 package goal
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -42,29 +44,55 @@ Condition: %s
 
 ARGUMENTS: %s`
 
-// StopHookInput matches the native 2.1.358 Stop hook input JSON fields.
+type StopHookEffort struct {
+	Level string `json:"level"`
+}
+
+type StopHookContextWindow struct {
+	ContextWindowSize int `json:"context_window_size"`
+}
+
+// StopHookInput matches the native 2.1.358 Stop hook input JSON fields (ordered).
 type StopHookInput struct {
-	SessionID            string   `json:"session_id"`
-	TranscriptPath       string   `json:"transcript_path"`
-	Cwd                  string   `json:"cwd"`
-	PromptID             string   `json:"prompt_id,omitempty"`
-	PermissionMode       string   `json:"permission_mode"`
-	Model                string   `json:"model"`
-	HookEventName        string   `json:"hook_event_name"`
-	StopHookActive       bool     `json:"stop_hook_active"`
-	LastAssistantMessage string   `json:"last_assistant_message"`
-	BackgroundTasks      []string `json:"background_tasks"`
-	SessionCrons         []string `json:"session_crons"`
+	SessionID            string                 `json:"session_id"`
+	TranscriptPath       string                 `json:"transcript_path"`
+	Cwd                  string                 `json:"cwd"`
+	PromptID             string                 `json:"prompt_id,omitempty"`
+	PermissionMode       string                 `json:"permission_mode"`
+	Effort               *StopHookEffort        `json:"effort,omitempty"`
+	Model                string                 `json:"model"`
+	ContextWindow        *StopHookContextWindow `json:"context_window,omitempty"`
+	HookEventName        string                 `json:"hook_event_name"`
+	StopHookActive       bool                   `json:"stop_hook_active"`
+	LastAssistantMessage string                 `json:"last_assistant_message"`
+	BackgroundTasks      []string               `json:"background_tasks"`
+	SessionCrons         []string               `json:"session_crons"`
+}
+
+// newPromptID generates a random UUIDv4-style prompt id for the stop hook event.
+func newPromptID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("prompt-%d", time.Now().UnixNano())
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // BuildStopHookInput renders the ARGUMENTS JSON (ordered fields).
 func BuildStopHookInput(req PrepareEvalRequest) (string, error) {
 	bg := []string{}
 	crons := []string{}
+	promptID := req.PromptID
+	if promptID == "" {
+		promptID = newPromptID()
+	}
 	in := StopHookInput{
 		SessionID:            req.SessionID,
 		TranscriptPath:       req.TranscriptPath,
 		Cwd:                  req.Cwd,
+		PromptID:             promptID,
 		PermissionMode:       req.PermissionMode,
 		Model:                req.Model,
 		HookEventName:        "Stop",
@@ -72,6 +100,12 @@ func BuildStopHookInput(req PrepareEvalRequest) (string, error) {
 		LastAssistantMessage: req.LastAssistantMessage,
 		BackgroundTasks:      bg,
 		SessionCrons:         crons,
+	}
+	if strings.TrimSpace(req.Effort) != "" {
+		in.Effort = &StopHookEffort{Level: strings.TrimSpace(req.Effort)}
+	}
+	if req.ContextWindow > 0 {
+		in.ContextWindow = &StopHookContextWindow{ContextWindowSize: req.ContextWindow}
 	}
 	if in.PermissionMode == "" {
 		in.PermissionMode = "default"
