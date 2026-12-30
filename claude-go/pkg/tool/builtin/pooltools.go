@@ -808,6 +808,13 @@ func firstLine(s string) string {
 // Runner 构造 (CLI/飞书两条路径都如此), 由装配方随后调 pool.SetHookSink()。
 // 没注入时 pool_load 一条 hook 会如实报"运行时不支持", 不静默成功。
 func RegisterPoolTools(reg *tool.Registry, skillReg *skills.Registry, assets *asset.Set, denied, allowed map[string]bool, opts ...*PoolPolicy) *tool.Pool {
+	return RegisterPoolToolsWithExtra(reg, skillReg, assets, denied, allowed, nil, opts...)
+}
+
+// RegisterPoolToolsWithExtra 与 RegisterPoolTools 相同，但额外接收一批 deferred 工具名：
+// 额外成员与第一期下沉集一起在建索引 (buildPoolIndex) **之前**登记入池，保证 pool_search
+// 能检索到它们（若在建索引之后才 AddMember，索引里没有名字，模型搜不到）。
+func RegisterPoolToolsWithExtra(reg *tool.Registry, skillReg *skills.Registry, assets *asset.Set, denied, allowed map[string]bool, extraDeferred []string, opts ...*PoolPolicy) *tool.Pool {
 	var policy *PoolPolicy
 	if len(opts) > 0 {
 		policy = opts[0]
@@ -821,6 +828,7 @@ func RegisterPoolTools(reg *tool.Registry, skillReg *skills.Registry, assets *as
 	deferred = append(deferred, evolutionToolNames()...)
 	deferred = append(deferred, mediaToolNames()...)
 	deferred = append(deferred, codeIntelToolNames()...)
+	deferred = append(deferred, extraDeferred...)
 	for _, name := range deferred {
 		if _, ok := reg.Get(name); ok {
 			pool.AddMember(name)
@@ -922,6 +930,39 @@ func countShadowSkills(skillReg *skills.Registry) int {
 
 // evolutionToolNames / mediaToolNames / codeIntelToolNames 第一期下沉集清单。
 // (与 register.go/evotools.go 的注册名单同源; 名单漂移由池单测钉住。)
+// CLIDefaultPoolCoreAlways 返回 CLI 默认工具池模式下恒常驻首轮广告面的核心工具集
+// （含包装三件 pool_search/pool_load/pool_release 与 CodeIntel 只读两件）。
+// 目标是把首轮 tools[] 从 ~76 个收敛到 ~24 个（含 plan_next），同时保留完整执行面：
+// 未常驻工具仍在注册表里、可直接按名调用，也可经 pool_search 找摘要后 pool_load 挂载。
+func CLIDefaultPoolCoreAlways() []string {
+	return []string{
+		"pool_search", "pool_load", "pool_release",
+		"code_intel_query", "code_intel_status",
+		"Bash", "Read", "Write", "StrReplace", "Glob", "Grep",
+		"WebSearch", "WebFetch", "TodoWrite",
+		"TaskCreate", "TaskUpdate", "TaskList", "TaskGet",
+		"Agent", "Skill", "AskUserQuestion",
+		"EnterPlanMode", "ExitPlanMode",
+	}
+}
+
+// CLIDefaultPoolDefaultExtraDeferred 返回在 CLI 默认开启精简广告面时额外下沉进池的非核心工具。
+// 只追加进池名单，不取消注册、不加入执行黑名单；显式白名单窄跑默认不开池以保持白名单契约。
+func CLIDefaultPoolDefaultExtraDeferred() []string {
+	return []string{
+		"ToolSearch",
+		"computer_action", "computer_delegate", "computer_task_status",
+		"computer_find", "computer_observe", "computer_stop",
+		"market_snapshot", "market_history", "market_macro", "market_fundamentals",
+		"market_news", "market_filings", "market_quote", "FetchKLine", "FetchQuote",
+		"OpsInvestigate", "GitInspect", "DeepResearch", "delegate_task", "Workflow",
+		"LSP", "Rewind", "Config", "working_state",
+		"memory_search", "memory_read", "memory_feedback",
+		"TeamCreate", "TeamDelete", "CronCreate", "CronDelete", "CronList",
+		"EnterWorktree", "ExitWorktree", "StructuredOutput", "TaskOutput", "TaskStop",
+	}
+}
+
 func evolutionToolNames() []string {
 	return []string{
 		"evo_list_envs", "evo_inspect", "evo_propose", "evo_smoke",

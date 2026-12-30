@@ -5233,24 +5233,17 @@ func buildEngine() (*engine.QueryEngine, error) {
 		}
 	}
 
-	// 13.7-P0 统一池 (§13.7.2「注册不懒、广告懒」): env 开关默认关, 开启后
-	// 自训练/动态资产 (evo_*/Media/CodeIntel) 下沉池内、广告面只发包装三件+已加载面。
-	// 开关解析与 WeakModel 同模式 (显式 > 默认关); 治理集与 toolExposed 同源拷贝。
-	if tool.PoolEnabled(os.Getenv) {
-		// 13.7-P1 两段式注入: 装配点早于 stateDir/ts 创建 (下方 :3569/:3621), 先建
-		// 空 policy 挂上包装三件, ts 就绪后再 SetStateDir/SetTraceStore 补齐
-		// (仿 agentTool.SetTraceStore 先例)。CLI 路径无团队语义 (Team/Role 空),
-		// 个性化不表达, 但留痕 Span 与 α>0 手动实验 (CLAUDE_GO_POOL_ALPHA) 均可用。
+	// 工具池「注册不懒、广告懒」：默认在 CLI 开启精简首轮工具面（保留 ~23 个核心工具 +
+	// pool_search/pool_load/pool_release 按需发现入口；其余工具仍可执行、可按名直调或入池加载）。
+	// 显式 --allowed-tools 白名单默认不开池，确保白名单跑的工具数与名单严格一致；
+	// CLAUDE_GO_TOOLS_POOL 显式设 1/true/on 强制开池（即使带白名单），设 0/false/off 强制关池。
+	if cliDefaultToolsPoolEnabled(os.Getenv, cfg.AllowedTools != nil) {
 		pp := builtin.NewPoolPolicy("", nil)
-		// 资产索引用**进程级**的那一份 (loadAssetCatalog 装入) —— 与 BindAgentAsset
-		// 的解析路径同源。已装则 hook 资产一并进池 (21.8.12 P3); 未装 (nil) 时
-		// 池里不收 hook, 与改造前逐字节一致。
-		pool := builtin.RegisterPoolTools(reg, skillReg, agent.AgentCatalog(), cfg.DisabledTools, cfg.AllowedTools, pp)
-		// 13.7-P2 L1 配给: 描述位按 bandit 后验配给 (CLI 无团队语义, 空键后验)。
-		// SkillListing 是启动快照, 冷启动后验要等下方 SetStateDir 回灌完才可见 ——
-		// 那里再重渲染一次 (系统提示词逐轮重建, 读的是同一字符串)。
+		pool := builtin.RegisterPoolToolsWithExtra(reg, skillReg, agent.AgentCatalog(), cfg.DisabledTools, cfg.AllowedTools,
+			builtin.CLIDefaultPoolDefaultExtraDeferred(), pp)
+		pool.SetAlways(builtin.CLIDefaultPoolCoreAlways()...)
 		skillReg.SetRanker(pp.RankScore)
-		log.Printf("[toolpool] 统一池已启用: 池内 %d 项下沉 (evo_*/Media/CodeIntel/hook), 广告面=基础+包装三件+已加载",
+		log.Printf("[toolpool] CLI 精简工具面已启用: 池内 %d 项资产可 pool_search/pool_load 按需加载，首轮广告为核心常驻+包装三件 (设 CLAUDE_GO_TOOLS_POOL=off 恢复全量广告)",
 			len(pool.MemberNames()))
 		cliPoolPolicy = pp // 存活到 TraceStore 创建后补注入
 	}
@@ -6951,6 +6944,20 @@ func effectiveAllowedTools(flagCSV string, jsonCfg *feishu.JSONConfig) map[strin
 		set[t] = true
 	}
 	return set
+}
+
+// cliDefaultToolsPoolEnabled 解析 CLI 默认精简工具池开关：
+// env 显式真值优先，显式假值次之；未设置时，无白名单默认开、有非 nil 显式白名单默认关。
+func cliDefaultToolsPoolEnabled(getenv func(string) string, hasExplicitWhitelist bool) bool {
+	if getenv != nil {
+		switch strings.ToLower(strings.TrimSpace(getenv(tool.EnvToolsPool))) {
+		case "1", "true", "on", "yes":
+			return true
+		case "0", "false", "off", "no":
+			return false
+		}
+	}
+	return !hasExplicitWhitelist
 }
 
 // firstLine 取字符串第一行 (无换行时原样返回), 用于把多行描述压成一行展示。

@@ -299,6 +299,9 @@ func buildToolNamingNote(tools *tool.Registry) string {
 	if _, ok := tools.Get("Agent"); ok {
 		lines = append(lines, "Delegate sub-work with Agent (canonical tool name; prompts mentioning Task refer to this tool).")
 	}
+	if tools.Pool() != nil {
+		lines = append(lines, "Deferred tools (market/finance, computer use, media, DeepResearch, LSP, etc.) can be found with pool_search and loaded with pool_load.")
+	}
 	if len(lines) == 0 {
 		return ""
 	}
@@ -402,6 +405,9 @@ func buildSessionToolHints(tools *tool.Registry) string {
 	}
 	if !wrote {
 		sb.WriteString("- Follow <tool_usage> and <available_tools> for this session.\n")
+	}
+	if tools.Pool() != nil {
+		sb.WriteString("- More tools (computer use, market/finance, media generation, DeepResearch, LSP, cron, teams, extra memory/code_intel tools) are deferred: call pool_search to find them and pool_load to load their schema (or call a known tool name directly).\n")
 	}
 	sb.WriteString("</session_tool_hints>\n\n")
 	return sb.String()
