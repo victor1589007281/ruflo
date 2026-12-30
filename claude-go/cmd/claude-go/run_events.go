@@ -186,12 +186,21 @@ func (e *runEventEmitter) stopHeartbeat() {
 // --output-format json 的信封完全同源 (同一个变量、同一个 sanitize、
 // is_error = errKind != "")。usage/cost_cny/artifacts 在 run 路径上没有现成
 // 真实数据源, 按契约「有真实数据才给, 没有就省略」整段缺席, 而不是填空值冒充。
-func runResultEventData(final, sessionID, errKind string) map[string]any {
+func runResultEventData(final, sessionID, errKind string, errDetail ...string) map[string]any {
 	data := map[string]any{
 		"final":    final,
 		"is_error": errKind != "",
 	}
 	if errKind != "" {
+		msg := errKind
+		if len(errDetail) > 0 && strings.TrimSpace(errDetail[0]) != "" {
+			msg = strings.TrimSpace(errDetail[0])
+		}
+		data["error_message"] = msg
+		if final != "" {
+			data["partial_final"] = final
+		}
+		data["final"] = ""
 		data["error_kind"] = errKind
 	}
 	if sessionID != "" {

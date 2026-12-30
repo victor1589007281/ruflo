@@ -118,9 +118,12 @@ func TestRunEventsResultOnce(t *testing.T) {
 func TestRunEventsResultDataErrorFields(t *testing.T) {
 	// is_error/error_kind/session_id 与信封同源: errKind 非空 ⇒ is_error 真,
 	// error_kind 带上值; errKind 空 ⇒ error_kind 键整段缺席 (不冒充空串)。
-	d := runResultEventData("f", "sid", "auth_error")
+	d := runResultEventData("f", "sid", "auth_error", "401 unauthorized")
 	if d["is_error"] != true || d["error_kind"] != "auth_error" || d["session_id"] != "sid" {
 		t.Fatalf("带错结果 data 不对: %v", d)
+	}
+	if d["final"] != "" || d["partial_final"] != "f" || d["error_message"] != "401 unauthorized" {
+		t.Fatalf("错误时 final 应置空、过程文本移入 partial_final、error_message 带详情: %v", d)
 	}
 	d = runResultEventData("f", "", "")
 	if d["is_error"] != false {

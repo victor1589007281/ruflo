@@ -1622,6 +1622,10 @@ type runEnvelope struct {
 	SessionID string `json:"session_id,omitempty"`
 	IsError   bool   `json:"is_error"`
 	ErrorKind string `json:"error_kind,omitempty"`
+	// ErrorMessage 给出错误原因摘要；失败时 final 置空、原过程文本移入 partial_final，
+	// 避免程序化调用方把 "I'll start by..." 这类中间话术当成最终交付结果。
+	ErrorMessage string `json:"error_message,omitempty"`
+	PartialFinal string `json:"partial_final,omitempty"`
 	// Assembly 是本次运行的装配自报 (方案 20.6.4 D0.7)。
 	//
 	// 随 envelope 一起出而不是单独落一个文件: 平台已经在按 envelope 判定结果, 多一个
@@ -1657,7 +1661,7 @@ type runEnvelope struct {
 //
 // errKind 非空即 IsError 为真 —— 错误种类与"是否失败"共用同一个来源, 避免出现
 // isError=false 但 errorKind 有值这种自相矛盾的信封。
-func emitRunEnvelope(final, sessionID, errKind string, report *assembly.Report, reconcile *assembly.ReconcileResult, usage map[string]any) error {
+func emitRunEnvelope(final, sessionID, errKind string, report *assembly.Report, reconcile *assembly.ReconcileResult, usage map[string]any, errDetail ...string) error {
 	env := runEnvelope{
 		Final:             final,
 		SessionID:         sessionID,
@@ -1666,6 +1670,17 @@ func emitRunEnvelope(final, sessionID, errKind string, report *assembly.Report, 
 		Assembly:          report,
 		AssemblyReconcile: reconcile,
 		Usage:             usage,
+	}
+	if errKind != "" {
+		msg := errKind
+		if len(errDetail) > 0 && strings.TrimSpace(errDetail[0]) != "" {
+			msg = strings.TrimSpace(errDetail[0])
+		}
+		env.ErrorMessage = msg
+		if final != "" {
+			env.PartialFinal = final
+		}
+		env.Final = ""
 	}
 	b, err := json.Marshal(env)
 	if err != nil {
@@ -6052,7 +6067,11 @@ func runAsAgent(cmd *cobra.Command, eng *engine.QueryEngine, userPrompt string, 
 	if flagOutputFormat == "json" {
 		// 用默认路径同一个信封 —— 调试台按 final/is_error/error_kind/session_id
 		// 四个字段解析, 两条路径的信封形状必须一致, 否则前端要写两套解析。
-		if eerr := emitRunEnvelope(final, sessionID, errKind, nil, nil, envelopeUsage(eng)); eerr != nil {
+		detail := errKind
+		if runErr != nil {
+			detail = runErr.Error()
+		}
+		if eerr := emitRunEnvelope(final, sessionID, errKind, nil, nil, envelopeUsage(eng), detail); eerr != nil {
 			return eerr
 		}
 	} else if !flagFinalOnly {
@@ -7008,21 +7027,55 @@ func connectMCP(ctx context.Context, path string) ([]*mcp.Connection, error) {
 		return nil, err
 	}
 	budget := mcpConnectTimeout()
-	mcpClient := mcp.NewClient()
-	var out []*mcp.Connection
-	for _, cfg := range cfgs {
-		if cfg.Command == "" {
-			fmt.Fprintf(os.Stderr, "skip MCP server %q: empty command\n", cfg.Name)
-			continue
-		}
-		conn, err := connectMCPOne(ctx, mcpClient, cfg, budget)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "MCP %q: %v\n", cfg.Name, err)
-			continue
-		}
-		out = append(out, conn)
-	}
+	out := connectMCPBatch(ctx, cfgs, budget, func(ctx context.Context, cfg mcp.ServerConfig, b time.Duration) (*mcp.Connection, error) {
+		// 每个并发握手使用独立 Client 实例，杜绝共享 Client 内部状态竞争。
+		return connectMCPOne(ctx, mcp.NewClient(), cfg, b)
+	})
 	return out, nil
+}
+
+type mcpDialFunc func(ctx context.Context, cfg mcp.ServerConfig, budget time.Duration) (*mcp.Connection, error)
+
+// connectMCPBatch 并发发起 MCP 握手（原来逐个串行等待 20s 预算，N 个卡死的 server 会把
+// run 冷启动拖到 N×20s）；总耗时上限收敛为单个最慢 server 的预算。返回结果保持配置顺序，
+// stderr 告警也在主协程按序输出，避免并发交错。
+func connectMCPBatch(ctx context.Context, cfgs []mcp.ServerConfig, budget time.Duration, dial mcpDialFunc) []*mcp.Connection {
+	type slot struct {
+		name    string
+		skipped bool
+		conn    *mcp.Connection
+		err     error
+	}
+	slots := make([]slot, len(cfgs))
+	var wg sync.WaitGroup
+	for i, cfg := range cfgs {
+		slots[i].name = cfg.Name
+		if cfg.Command == "" {
+			slots[i].skipped = true
+			continue
+		}
+		wg.Add(1)
+		go func(i int, cfg mcp.ServerConfig) {
+			defer wg.Done()
+			conn, err := dial(ctx, cfg, budget)
+			slots[i].conn, slots[i].err = conn, err
+		}(i, cfg)
+	}
+	wg.Wait()
+
+	out := make([]*mcp.Connection, 0, len(cfgs))
+	for _, s := range slots {
+		if s.skipped {
+			fmt.Fprintf(os.Stderr, "skip MCP server %q: empty command\n", s.name)
+			continue
+		}
+		if s.err != nil {
+			fmt.Fprintf(os.Stderr, "MCP %q: %v\n", s.name, s.err)
+			continue
+		}
+		out = append(out, s.conn)
+	}
+	return out
 }
 
 // connectMCPOne 给单个 server 的握手套上独立预算。budget<=0 = 不限时。

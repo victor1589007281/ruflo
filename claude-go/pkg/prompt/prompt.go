@@ -100,7 +100,7 @@ func (m *Manager) BuildEffectiveSystemPrompt(tools *tool.Registry) []string {
 	// 否则模型不知道 cwd 在哪里，只能靠额外 Bash pwd 试探或猜绝对路径。
 	// 放在 prompt 之后、技能/MCP/append 之前，cwd 在会话内稳定且默认不含日期，不破坏前缀缓存。
 	if m.CoordinatorPrompt != "" {
-		result := []string{m.CoordinatorPrompt, buildEnvironmentSection(m)}
+		result := []string{m.CoordinatorPrompt, buildEnvironmentSection(m) + buildToolNamingNote(tools)}
 		if m.AppendPrompt != "" {
 			result = append(result, m.AppendPrompt)
 		}
@@ -108,7 +108,7 @@ func (m *Manager) BuildEffectiveSystemPrompt(tools *tool.Registry) []string {
 	}
 
 	if m.AgentPrompt != "" {
-		result := []string{m.AgentPrompt, buildEnvironmentSection(m)}
+		result := []string{m.AgentPrompt, buildEnvironmentSection(m) + buildToolNamingNote(tools)}
 		if m.AppendPrompt != "" {
 			result = append(result, m.AppendPrompt)
 		}
@@ -116,7 +116,7 @@ func (m *Manager) BuildEffectiveSystemPrompt(tools *tool.Registry) []string {
 	}
 
 	if m.CustomPrompt != "" {
-		result := []string{m.CustomPrompt, buildEnvironmentSection(m)}
+		result := []string{m.CustomPrompt, buildEnvironmentSection(m) + buildToolNamingNote(tools)}
 		mcpGuidance := m.buildMCPGuidance(tools)
 		if mcpGuidance != "" {
 			result = append(result, mcpGuidance)
@@ -286,6 +286,25 @@ func (m *Manager) buildDefaultSystemPrompt(tools *tool.Registry) string {
 	return sb.String()
 }
 
+// buildToolNamingNote 给自定义 systemPrompt 分支补一行权威工具名对照：用户级 config 里的
+// systemPrompt 常写 "Edit/Task"，而线上注册名是 StrReplace/Agent，明确映射可避免盲调别名。
+func buildToolNamingNote(tools *tool.Registry) string {
+	if tools == nil || tools.Count() == 0 {
+		return ""
+	}
+	var lines []string
+	if _, ok := tools.Get("StrReplace"); ok {
+		lines = append(lines, "Edit files with StrReplace (canonical tool name; prompts mentioning Edit refer to this tool).")
+	}
+	if _, ok := tools.Get("Agent"); ok {
+		lines = append(lines, "Delegate sub-work with Agent (canonical tool name; prompts mentioning Task refer to this tool).")
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "\n<tool_name_conventions>\n" + strings.Join(lines, "\n") + "\n</tool_name_conventions>\n"
+}
+
 // buildEnvironmentSection 组装 <environment> 块：OS、日期、cwd、shell、git、模型、产品名、快速模式。
 func buildEnvironmentSection(m *Manager) string {
 	var sb strings.Builder
@@ -350,7 +369,7 @@ func buildSessionToolHints(tools *tool.Registry) string {
 		"Grep":        "Use Grep for repository search instead of spawning shell grep/rg.",
 		"Bash":        "Reserve Bash for operations that have no first-class tool; prefer file tools when applicable.",
 		"TodoWrite":   "Use TodoWrite to track multi-step tasks and mark progress.",
-		"TaskCreate":  "Use TaskCreate / Task tools to break work into trackable sub-tasks.",
+		"TaskCreate":  "Use TaskCreate to break work into trackable sub-tasks.",
 		"TaskUpdate":  "Use TaskUpdate to advance structured sub-tasks.",
 		"TaskList":    "Use TaskList to inspect outstanding structured tasks.",
 		"TaskGet":     "Use TaskGet to fetch details for a specific task id.",
@@ -378,7 +397,7 @@ func buildSessionToolHints(tools *tool.Registry) string {
 	}
 	// 通用子任务提示：若存在 Agent 相关工具名变体
 	if _, ok := nameSet["Agent"]; ok {
-		sb.WriteString("- Use Agent (or Task) for delegated sub-work rather than overloading a single turn.\n")
+		sb.WriteString("- Use Agent for delegated sub-work rather than overloading a single turn.\n")
 		wrote = true
 	}
 	if !wrote {

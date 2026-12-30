@@ -180,7 +180,9 @@ func (a *streamResponseAccumulator) response() *types.APIResponse {
 				block.Thinking = b.text.String()
 			case types.ContentBlockToolUse, types.ContentBlockServerToolUse:
 				if b.args.Len() > 0 {
-					block.Input = json.RawMessage(b.args.String())
+					// 与其它协议入口一致走 normalizeJSONArgs: 畸形 partial_json (如双左花括号) 若直接塞进
+					// RawMessage，会让后续 messagesToAPI 的 json.Marshal 失败并把 content 序列化成 null。
+					block.Input = json.RawMessage(normalizeJSONArgs(b.args.String()))
 				} else if len(block.Input) == 0 {
 					block.Input = json.RawMessage(`{}`)
 				}

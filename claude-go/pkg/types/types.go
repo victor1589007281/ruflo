@@ -133,6 +133,11 @@ func (c ContentBlock) marshalKnownJSON() ([]byte, error) {
 			Signature string           `json:"signature,omitempty"`
 		}{Type: c.Type, Thinking: c.Thinking, Signature: c.Signature})
 	}
+	if c.Input != nil && !json.Valid(c.Input) {
+		// 防御：流式累加或外部构造若写入畸形 Input，也不能让整条消息 Marshal 失败
+		// （调用方若忽略 err 会把 content 变成 null，触发上游 expected an array 400）。
+		c.Input = json.RawMessage(`{}`)
+	}
 	type contentBlockAlias ContentBlock
 	return json.Marshal(contentBlockAlias(c))
 }

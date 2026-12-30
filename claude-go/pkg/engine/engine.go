@@ -3775,6 +3775,32 @@ func sanitizeToolPairing(messages []types.Message) []types.Message {
 // 关键逻辑: 合并连续同角色的消息。
 // Anthropic API 要求 user/assistant 严格交替。多个 tool_result
 // 作为独立 user 消息存在时，必须合并到同一个 user 消息中。
+// sanitizeBlocksForWire 在出站序列化前保证 tool_use.input 是合法 JSON，避免单块坏 RawMessage
+// 污染整条消息的 Marshal 结果。
+func sanitizeBlocksForWire(blocks []types.ContentBlock) []types.ContentBlock {
+	out := make([]types.ContentBlock, len(blocks))
+	copy(out, blocks)
+	for i := range out {
+		if out[i].Input != nil && !json.Valid(out[i].Input) {
+			out[i].Input = json.RawMessage(`{}`)
+		}
+	}
+	return out
+}
+
+// marshalAPIBlocks 保证返回值永远是合法 JSON 数组，绝不因 error 被吞而回退成 nil/null。
+func marshalAPIBlocks(blocks []types.ContentBlock) json.RawMessage {
+	clean := sanitizeBlocksForWire(blocks)
+	if len(clean) == 0 {
+		return json.RawMessage(`[]`)
+	}
+	b, err := json.Marshal(clean)
+	if err != nil || len(b) == 0 || string(b) == "null" {
+		return json.RawMessage(`[]`)
+	}
+	return b
+}
+
 func messagesToAPI(messages []types.Message, hookRunner *hooks.Runner) []types.APIMessage {
 	// OnMessageFilter Hook: 消息过滤前观测点
 	// OnMessageFilter Hook: 消息过滤前观测点
@@ -3819,18 +3845,23 @@ func messagesToAPI(messages []types.Message, hookRunner *hooks.Runner) []types.A
 			msg = internal_hook.CompressMessageContent(msg)
 		}
 
+		if len(msg.Content) == 0 {
+			// 空 content 消息不上线（Anthropic 拒绝空/null content）。
+			continue
+		}
+
 		// 合并连续同角色消息的 content 块
 		if len(result) > 0 && result[len(result)-1].Role == role {
 			var existingBlocks []types.ContentBlock
-			_ = json.Unmarshal(result[len(result)-1].Content, &existingBlocks)
+			if err := json.Unmarshal(result[len(result)-1].Content, &existingBlocks); err != nil || existingBlocks == nil {
+				existingBlocks = make([]types.ContentBlock, 0, len(msg.Content))
+			}
 			existingBlocks = append(existingBlocks, msg.Content...)
-			merged, _ := json.Marshal(existingBlocks)
-			result[len(result)-1].Content = merged
+			result[len(result)-1].Content = marshalAPIBlocks(existingBlocks)
 		} else {
-			content, _ := json.Marshal(msg.Content)
 			result = append(result, types.APIMessage{
 				Role:    role,
-				Content: content,
+				Content: marshalAPIBlocks(msg.Content),
 			})
 		}
 	}

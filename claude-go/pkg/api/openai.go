@@ -414,9 +414,9 @@ func normalizeJSONArgs(args string) string {
 	if args == "" {
 		return "{}"
 	}
-	var v interface{}
-	if json.Unmarshal([]byte(args), &v) != nil {
-		// 畸形参数 → 包成 {"raw": ...} 避免引擎后续 Unmarshal 失败
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(args), &obj); err != nil || obj == nil {
+		// 畸形参数或非 JSON 对象 → 包成 {"raw": ...}，保证 tool_use.input 始终是合法 JSON 对象
 		b, _ := json.Marshal(map[string]interface{}{"raw": args})
 		return string(b)
 	}
