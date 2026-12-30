@@ -941,11 +941,7 @@ func toolTurnIDFromContext(ctx context.Context) string {
 		return ""
 	}
 	token, _ := ctx.Value(toolRunTokenKey{}).(string)
-	turn, ok := ctx.Value(toolTurnNoKey{}).(int)
-	if token != "" && ok {
-		return fmt.Sprintf("%s#t%d", token, turn)
-	}
-	return ""
+	return token
 }
 
 // newToolContext 是原生工具回合与 EDG 快速链的唯一 ToolContext 来源。新增

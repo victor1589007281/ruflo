@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -323,7 +324,8 @@ func (c *AnthropicEvalClient) Evaluate(ctx context.Context, req PrepareEvalReque
 	defer resp.Body.Close()
 	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return EvalHTTPResult{HTTPStatus: resp.StatusCode, RawBody: string(rb), LatencyMs: lat}, nil
+		ra := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
+		return EvalHTTPResult{HTTPStatus: resp.StatusCode, RawBody: string(rb), LatencyMs: lat, RetryAfterSec: ra}, nil
 	}
 	text := extractAnthropicText(rb)
 	return EvalHTTPResult{HTTPStatus: resp.StatusCode, RawBody: text, LatencyMs: lat}, nil
@@ -402,4 +404,42 @@ func EvalWithCorrection(ctx context.Context, client EvalHTTPClient, req PrepareE
 		return EvalVerdict{}, res2, fmt.Errorf("invalid evaluator response: %w", perr2)
 	}
 	return v2, res2, nil
+}
+
+// parseRetryAfterHeader parses HTTP Retry-After seconds or HTTP-date into seconds.
+func parseRetryAfterHeader(v string) int {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return n
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := int(time.Until(t).Seconds()); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// parseRetryAfterText extracts retry-after seconds from an API error body/message.
+func parseRetryAfterText(s string) int {
+	lower := strings.ToLower(s)
+	for _, key := range []string{`"retry_after"`, `"retryafter"`, "retry-after:", "retry_after:"} {
+		if i := strings.Index(lower, key); i >= 0 {
+			rest := lower[i+len(key):]
+			rest = strings.TrimLeft(rest, " :\"")
+			j := 0
+			for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
+				j++
+			}
+			if j > 0 {
+				if n, err := strconv.Atoi(rest[:j]); err == nil && n > 0 {
+					return n
+				}
+			}
+		}
+	}
+	return 0
 }

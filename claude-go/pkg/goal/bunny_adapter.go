@@ -215,11 +215,53 @@ func (a *BunnyAdapter) MigratePlane(ctx context.Context, sessionID string, fromP
 		return "", nil
 	}
 	if toPlane == PlaneBunny {
-		if targetWorkerID != "" {
+		alive := func(wid string) bool {
+			if wid == "" || a.workers == nil {
+				return false
+			}
+			ws, err := a.workers.ListWorkers(sessionID)
+			if err != nil {
+				return false
+			}
+			for _, w := range ws {
+				if w.WorkerID == wid && w.State != "stopped" {
+					return true
+				}
+			}
+			return false
+		}
+		if targetWorkerID != "" && alive(targetWorkerID) {
 			a.BindWorker(sessionID, targetWorkerID)
 			return targetWorkerID, nil
 		}
-		return a.boundWorker(sessionID), nil
+		if bound := a.boundWorker(sessionID); alive(bound) {
+			return bound, nil
+		}
+		// RC→Bunny default path: ensure a live worker exists (create if needed).
+		if ens, ok := a.workers.(interface {
+			EnsureWorker(string, string) (string, error)
+		}); ok {
+			wid, err := ens.EnsureWorker(sessionID, "")
+			if err != nil {
+				return "", err
+			}
+			if wid == "" {
+				return "", fmt.Errorf("goal: bunny ensure worker returned empty id")
+			}
+			a.BindWorker(sessionID, wid)
+			return wid, nil
+		}
+		if a.workers != nil {
+			if ws, err := a.workers.ListWorkers(sessionID); err == nil {
+				for _, w := range ws {
+					if w.State != "stopped" {
+						a.BindWorker(sessionID, w.WorkerID)
+						return w.WorkerID, nil
+					}
+				}
+			}
+		}
+		return "", fmt.Errorf("goal: no bunny worker available")
 	}
 	return "", fmt.Errorf("goal: unsupported handoff target %s", toPlane)
 }

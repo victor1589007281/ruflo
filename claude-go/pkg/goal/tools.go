@@ -102,7 +102,7 @@ func (t *setGoalTool) Call(ctx context.Context, input json.RawMessage, tctx *too
 	if err := json.Unmarshal(input, &in); err != nil {
 		return &tool.ToolResult{Content: "Invalid input: " + err.Error(), IsError: true}, nil
 	}
-	cond := strings.TrimSpace(in.Condition)
+	cond := CleanCondition(in.Condition)
 	if cond == "" {
 		return &tool.ToolResult{Content: "The condition is empty. Give a visible stopping condition.", IsError: true}, nil
 	}

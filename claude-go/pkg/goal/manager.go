@@ -241,7 +241,7 @@ func (m *Manager) SetGoal(ctx context.Context, sid string, in SetGoalInput) (Goa
 	if err := m.checkGates(context.Background(), sid); err != nil {
 		return GoalState{}, err
 	}
-	cond := strings.TrimSpace(in.Condition)
+	cond := CleanCondition(in.Condition)
 	if cond == "" || len([]rune(cond)) > cfg.MaxConditionChars {
 		return GoalState{}, fmt.Errorf("%w: condition must be 1..%d characters", ErrInvalidCondition, cfg.MaxConditionChars)
 	}
@@ -351,6 +351,9 @@ func (m *Manager) Pause(ctx context.Context, sid, reason string, kind PauseKind)
 
 // Resume resumes a paused goal (REST /goal/resume).
 func (m *Manager) Resume(ctx context.Context, sid, reason string) (GoalState, error) {
+	if !m.Config().ControllerEnabled() {
+		return GoalState{}, ErrControllerOff
+	}
 	a, ok, err := m.getActor(sid, false)
 	if err != nil {
 		return GoalState{}, err
@@ -712,7 +715,7 @@ func (m *Manager) SetGoalFromTool(ctx context.Context, sessionID, turnID, condit
 	if !cfg.ControllerEnabled() || cfg.ModelProposedGoals == "disabled" {
 		return "", errors.New("SetGoal is disabled for this session")
 	}
-	cond := strings.TrimSpace(condition)
+	cond := CleanCondition(condition)
 	if cond == "" || len([]rune(cond)) > 500 {
 		return "", errors.New("SetGoal condition must be 1..500 characters")
 	}

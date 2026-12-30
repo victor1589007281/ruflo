@@ -364,6 +364,44 @@ func (r *Router) countMode(m string) {
 }
 
 // resolveTarget 路由判定。返回目标 worker 与投递模式。
+// EnsureWorker returns an existing active worker or spawns one without dispatching a message.
+func (r *Router) EnsureWorker(sessionID, modelAlias string) (string, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return "", fmt.Errorf("sessionID 不能为空")
+	}
+	s := r.ensureSession(sessionID)
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closed {
+		return "", fmt.Errorf("会话 %s 已关闭", sessionID)
+	}
+	for _, id := range s.order {
+		if w := s.workers[id]; w != nil && !w.Stopped() {
+			return id, nil
+		}
+	}
+	cfg := r.config()
+	maxW := cfg.MaxWorkersPerSession
+	if mc := r.admit.Config().MaxWorkersPerSession; mc > 0 && mc < maxW {
+		maxW = mc
+	}
+	active := 0
+	for _, w := range s.workers {
+		if !w.Stopped() {
+			active++
+		}
+	}
+	if maxW > 0 && active >= maxW {
+		return "", fmt.Errorf("会话 %s 已达 worker 上限 %d", sessionID, maxW)
+	}
+	w, err := r.spawnWorker(s, IncomingMessage{ModelAlias: modelAlias})
+	if err != nil {
+		return "", err
+	}
+	r.persistSession(s)
+	return w.ID, nil
+}
+
 func (r *Router) resolveTarget(ctx context.Context, s *sessionState, msg IncomingMessage) (*Worker, string, error) {
 	cfg := r.config()
 

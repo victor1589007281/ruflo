@@ -15,6 +15,7 @@ package goal
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -597,6 +598,7 @@ type CoreEvent struct {
 	TimerKind       string           `json:"timerKind,omitempty"`
 	IsPlainUser     bool             `json:"isPlainUser,omitempty"`
 	ToPlane         string           `json:"toPlane,omitempty"`
+	HandoffPhase    string           `json:"handoffPhase,omitempty"`
 	Condition       string           `json:"condition,omitempty"`
 	GoalID          string           `json:"goalId,omitempty"`
 	TargetWorkerID  string           `json:"targetWorkerId,omitempty"`
@@ -716,3 +718,14 @@ func (c Config) ControllerEnabled() bool {
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+// CleanCondition trims whitespace and strips zero-width/invisible runes used to bypass non-empty checks.
+func CleanCondition(s string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		switch r {
+		case '\u200b', '\u200c', '\u200d', '\u2060', '\ufeff':
+			return -1
+		}
+		return r
+	}, s))
+}

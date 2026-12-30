@@ -699,6 +699,15 @@ func (sm *SessionManager) SubmitWorkerMessage(r *http.Request, sessionID string,
 	}, nil
 }
 
+// EnsureWorker ensures a live Bunny worker exists for a session (used by goal handoff RC→Bunny).
+func (sm *SessionManager) EnsureWorker(sessionID, modelAlias string) (string, error) {
+	router, err := sm.workerRouterOrErr()
+	if err != nil {
+		return "", err
+	}
+	return router.EnsureWorker(sessionID, modelAlias)
+}
+
 // ListWorkers GET /api/sessions/{id}/workers。
 func (sm *SessionManager) ListWorkers(sessionID string) ([]sessionapi.WorkerInfo, error) {
 	router, err := sm.workerRouterOrErr()

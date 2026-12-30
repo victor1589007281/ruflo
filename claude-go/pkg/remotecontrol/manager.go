@@ -170,6 +170,24 @@ func (m *Manager) LocalTurnEngine(sessionID string) (TurnEngine, bool) {
 	return e.te, true
 }
 
+// StopForHandoff stops/unloads the loaded RC entry for a goal plane handoff while
+// keeping OwnerTrack=claude-go so the session can be re-loaded if the goal later
+// hands back to RC.
+func (m *Manager) StopForHandoff(ctx context.Context, sessionID string) error {
+	if m == nil {
+		return nil
+	}
+	e, ok := m.getLoadedEntry(sessionID)
+	if !ok || e.te == nil {
+		return nil
+	}
+	if _, _, err := e.te.Handoff(ctx, TrackClaudeGo, true); err != nil {
+		return err
+	}
+	m.unloadEntry(sessionID, e, false)
+	return nil
+}
+
 // EnsureLocalTurnEngine returns the session's TurnEngine, loading the RC
 // registry entry on demand (used by goal adapter for existing sessions).
 func (m *Manager) EnsureLocalTurnEngine(sessionID string) (TurnEngine, error) {

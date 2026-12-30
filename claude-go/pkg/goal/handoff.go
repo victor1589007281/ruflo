@@ -74,28 +74,30 @@ func (m *Manager) runHandoffMigrate(a *actor, toPlane Plane, epoch int64) {
 		return
 	}
 	plan := *st.PendingHandoff
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
+	migCtx, migCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	newWorkerID := plan.TargetWorkerID
 	var mErr error
 	if pm, ok := m.adapter.(PlaneMigrator); ok {
-		from := plan.FromPlane
 		var wid string
-		wid, mErr = pm.MigratePlane(ctx, a.sid, from, toPlane, plan.TargetWorkerID)
+		wid, mErr = pm.MigratePlane(migCtx, a.sid, plan.FromPlane, toPlane, plan.TargetWorkerID)
 		if mErr == nil {
 			newWorkerID = wid
 		}
 	} else if m.adapter != nil && m.adapter.Plane() != toPlane {
 		mErr = fmt.Errorf("goal: adapter %s cannot migrate to plane %s", m.adapter.Plane(), toPlane)
 	}
+	migCancel()
+	// Commit/rollback/compensation always use a fresh context: the migration
+	// timeout must never leave PendingHandoff stuck in KV.
+	callCtx, callCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer callCancel()
 	if mErr != nil {
-		_, _ = a.call(ctx, Event{Type: EventHandoffRollback, Now: m.now(), Reason: mErr.Error()})
+		_, _ = a.call(callCtx, Event{Type: EventHandoffRollback, Now: m.now(), Reason: mErr.Error()})
 		return
 	}
-	after, err := a.call(ctx, Event{Type: EventHandoffCommit, Now: m.now(), ToPlane: toPlane, WorkerID: newWorkerID, Epoch: epoch})
+	after, err := a.call(callCtx, Event{Type: EventHandoffCommit, Now: m.now(), ToPlane: toPlane, WorkerID: newWorkerID, Epoch: epoch})
 	if err != nil {
-		_, _ = a.call(ctx, Event{Type: EventHandoffRollback, Now: m.now(), Reason: err.Error()})
+		_, _ = a.call(callCtx, Event{Type: EventHandoffRollback, Now: m.now(), Reason: err.Error()})
 		return
 	}
 	if after.PendingHandoff == nil || after.Plane != toPlane {
@@ -103,13 +105,23 @@ func (m *Manager) runHandoffMigrate(a *actor, toPlane Plane, epoch int64) {
 		// underlying session has already moved, so compensate back to the source plane.
 		m.logf("goal: handoff aborted during migration sid=%s -> compensating back to %s", a.sid, plan.FromPlane)
 		if pm, ok := m.adapter.(PlaneMigrator); ok {
-			if _, cerr := pm.MigratePlane(ctx, a.sid, toPlane, plan.FromPlane, plan.FromWorkerID); cerr != nil {
+			var cerr error
+			for attempt := 0; attempt < 2; attempt++ {
+				cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+				_, cerr = pm.MigratePlane(cctx, a.sid, toPlane, plan.FromPlane, plan.FromWorkerID)
+				ccancel()
+				if cerr == nil {
+					break
+				}
+			}
+			if cerr != nil {
 				m.logf("goal: handoff compensation failed sid=%s: %v", a.sid, cerr)
+				_, _ = a.call(callCtx, Event{Type: EventHandoffRollback, Now: m.now(), Reason: "handoff compensation failed: " + cerr.Error()})
 			}
 		}
 		return
 	}
-	if _, err := a.call(ctx, Event{Type: EventHandoffComplete, Now: m.now()}); err != nil {
+	if _, err := a.call(callCtx, Event{Type: EventHandoffComplete, Now: m.now()}); err != nil {
 		m.logf("goal: handoff complete failed sid=%s: %v", a.sid, err)
 	}
 }

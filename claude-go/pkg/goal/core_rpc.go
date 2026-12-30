@@ -164,10 +164,20 @@ func goalEventFromCore(st GoalState, ce CoreEvent, now time.Time, cfg Config) Ev
 		ev.DrainTimeout = 90 * time.Second
 	case "handoff_phase":
 		ev.Type = EventHandoffPhase
-		ev.HandoffPhase = ce.Reason
+		ev.HandoffPhase = firstNonEmpty(ce.HandoffPhase, ce.Reason)
 	case "handoff_commit":
 		ev.Type = EventHandoffCommit
 		ev.ToPlane = Plane(ce.ToPlane)
+		ev.WorkerID = ce.TargetWorkerID
+		ev.Epoch = ce.Epoch
+	case "bind_worker":
+		ev.Type = EventBindWorker
+		ev.WorkerID = firstNonEmpty(ce.TargetWorkerID, ce.Reason)
+	case "bind_turn":
+		ev.Type = EventBindTurn
+		ev.TurnID = ce.TurnID
+		ev.TurnKey = ce.TurnKey
+		ev.Epoch = ce.Epoch
 	case "handoff_complete":
 		ev.Type = EventHandoffComplete
 	case "handoff_rollback":

@@ -19,8 +19,8 @@ func TestNewToolContextTurnIDStablePerTurnUniqueAcrossRuns(t *testing.T) {
 	if t1.TurnID != t1b.TurnID {
 		t.Fatalf("same turn must share TurnID: %q vs %q", t1.TurnID, t1b.TurnID)
 	}
-	if t1.TurnID == t2.TurnID {
-		t.Fatalf("different turns must differ: %q", t1.TurnID)
+	if t1.TurnID != t2.TurnID {
+		t.Fatalf("same user turn across tool batches must share TurnID: %q vs %q", t1.TurnID, t2.TurnID)
 	}
 	runB := withToolRunToken(context.Background(), "run-B")
 	t1RunB := e.newToolContext(withToolTurnNo(runB, 1), nil, "m", RunOverrides{}, types.PermissionModeDefault)
@@ -29,7 +29,7 @@ func TestNewToolContextTurnIDStablePerTurnUniqueAcrossRuns(t *testing.T) {
 	}
 	// EDG fast chain goes through the same factory with rt.turnCount.
 	edg := e.newToolContext(withToolTurnNo(base, 3), nil, "m", RunOverrides{}, types.PermissionModeDefault)
-	if edg.TurnID != "run-A#t3" {
-		t.Fatalf("unexpected turn id format: %q", edg.TurnID)
+	if edg.TurnID != "run-A" {
+		t.Fatalf("EDG must share run-level turn id: %q", edg.TurnID)
 	}
 }

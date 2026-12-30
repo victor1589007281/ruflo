@@ -112,10 +112,21 @@ func (m *MultiAdapter) MigratePlane(ctx context.Context, sessionID string, fromP
 	// (e.g. Bunny -> RC must call HandoffWorkersToRC on the Bunny side), then
 	// fall back to the target adapter (RC -> Bunny binds/creates a worker).
 	source := m.adapterFor(fromPlane)
+	target := m.adapterFor(toPlane)
+	if fromPlane == PlaneRC && toPlane == PlaneBunny {
+		if pm, ok := source.(PlaneMigrator); ok {
+			if _, err := pm.MigratePlane(ctx, sessionID, fromPlane, toPlane, targetWorkerID); err != nil {
+				return "", err
+			}
+		}
+		if pm, ok := target.(PlaneMigrator); ok {
+			return pm.MigratePlane(ctx, sessionID, fromPlane, toPlane, targetWorkerID)
+		}
+		return targetWorkerID, nil
+	}
 	if pm, ok := source.(PlaneMigrator); ok {
 		return pm.MigratePlane(ctx, sessionID, fromPlane, toPlane, targetWorkerID)
 	}
-	target := m.adapterFor(toPlane)
 	if target == nil {
 		return "", fmt.Errorf("goal: no adapter for target plane %s", toPlane)
 	}

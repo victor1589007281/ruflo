@@ -350,6 +350,9 @@ func stepSetGoalTool(st GoalState, ev Event, cfg Config, now time.Time) (GoalSta
 	if cfg.ModelProposedGoals == "disabled" {
 		return st, nil
 	}
+	if st.GoalID != "" && st.Status == StatusActive && st.Condition == CleanCondition(ev.Condition) {
+		return st, nil
+	}
 	ask := ev.AskUser || cfg.ModelProposedGoals == "alwaysAsk"
 	if ask {
 		prop := &GoalProposal{
@@ -521,6 +524,8 @@ func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalSta
 		return st, effects
 	case OutcomeUserAbort:
 		st.Phase = PhaseIdleReady
+		st.PendingModelPause = false
+		st.PendingPauseReason = ""
 		n, pe := stepPause(st, PauseUserAbort, "user aborted the goal turn", now, cfg)
 		if cfg.ResumeOnUserMsgAfterAbort {
 			n.ResumeOnNextUserMsg = true
@@ -532,6 +537,8 @@ func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalSta
 		return st, nil
 	case OutcomeError, OutcomeAdmissionFailed:
 		st.TotalTokensUsed += uint64(maxInt64(ev.Tokens, 0))
+		st.PendingModelPause = false
+		st.PendingPauseReason = ""
 		return handleTurnFailure(st, ev.Failure, cfg, now)
 	}
 	return st, effects
@@ -690,7 +697,7 @@ func stepEvalResult(st GoalState, ev Event, cfg Config, now time.Time) (GoalStat
 	// No-progress detection (fingerprint + reason similarity).
 	hash := ProgressHash(v)
 	if prevHash == "" {
-		st.NoProgressStreak = 1
+		st.NoProgressStreak = 0
 	} else if hash == prevHash {
 		st.NoProgressStreak++
 	} else if prevReason != "" && JaccardSimilarity(prevReason, v.Reason) >= 0.9 {

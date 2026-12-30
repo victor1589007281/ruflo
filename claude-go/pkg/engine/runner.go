@@ -568,6 +568,10 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 	// 没有任何信号 (与 queryLoop 那处同一条理由)。
 	opts.Inject.Enter()
 	defer opts.Inject.Leave()
+	isolatedRunToken := trace.From(ctx).RunID
+	if isolatedRunToken == "" {
+		isolatedRunToken = fmt.Sprintf("isolated-%d", time.Now().UnixNano())
+	}
 	for turn := 0; turn < opts.MaxTurns; turn++ {
 		if ctx.Err() != nil {
 			return lastAssistantText, ctx.Err()
@@ -1174,7 +1178,7 @@ func (e *QueryEngine) RunIsolated(ctx context.Context, userPrompt string, opts I
 			runTurnID = trace.From(ctx).RunID
 		}
 		if runTurnID == "" {
-			runTurnID = fmt.Sprintf("turn-%d", turn)
+			runTurnID = isolatedRunToken
 		}
 		tctx := &tool.ToolContext{
 			Cwd:                e.Config.Cwd,

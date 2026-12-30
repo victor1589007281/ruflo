@@ -63,7 +63,7 @@ func (a *APIClientEval) Evaluate(ctx context.Context, req PrepareEvalRequest, ti
 		case strings.Contains(lower, "529") || strings.Contains(lower, "overloaded"):
 			status = 529
 		}
-		return EvalHTTPResult{HTTPStatus: status, RawBody: msg, LatencyMs: lat}, nil
+		return EvalHTTPResult{HTTPStatus: status, RawBody: msg, LatencyMs: lat, RetryAfterSec: parseRetryAfterText(msg)}, nil
 	}
 	var sb strings.Builder
 	if resp != nil {

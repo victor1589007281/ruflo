@@ -21,6 +21,7 @@ var (
 	_ RuntimeAdapter      = (*RCAdapter)(nil)
 	_ SessionTurnCanceler = (*RCAdapter)(nil)
 	_ UserNotifier        = (*RCAdapter)(nil)
+	_ PlaneMigrator       = (*RCAdapter)(nil)
 )
 
 // RCAdapter implements RuntimeAdapter on top of the claude-go RC TurnController.
@@ -327,4 +328,21 @@ func (a *RCAdapter) EmitNotice(ctx context.Context, sessionID, text string) erro
 		return err
 	}
 	return nil
+}
+
+// MigratePlane stops/unloads the RC controller when handing off to Bunny so the
+// session is no longer held by the RC exclusive guard.
+func (a *RCAdapter) MigratePlane(ctx context.Context, sessionID string, fromPlane, toPlane Plane, targetWorkerID string) (string, error) {
+	if fromPlane == PlaneRC && toPlane == PlaneBunny {
+		if a.rc != nil {
+			if err := a.rc.StopForHandoff(ctx, sessionID); err != nil {
+				return "", err
+			}
+		}
+		return targetWorkerID, nil
+	}
+	if toPlane == PlaneRC {
+		return targetWorkerID, nil
+	}
+	return "", fmt.Errorf("goal: rc adapter cannot migrate %s -> %s", fromPlane, toPlane)
 }
