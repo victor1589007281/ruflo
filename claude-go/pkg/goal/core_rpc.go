@@ -93,6 +93,10 @@ func goalEventFromCore(st GoalState, ce CoreEvent, now time.Time, cfg Config) Ev
 		ev.Type = EventUpdateBudget
 		ev.SliceBudget = ce.SliceBudget
 		ev.TotalBudget = ce.TotalBudget
+		ev.ResetMaxTurns = ce.ResetMaxTurns
+		ev.ResetMaxTokens = ce.ResetMaxTokens
+		ev.ResetMaxWallTime = ce.ResetMaxWallTime
+		ev.ResetDeadline = ce.ResetDeadline
 	case "resume":
 		ev.Type = EventResume
 	case "clear":

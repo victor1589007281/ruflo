@@ -8028,6 +8028,15 @@ func goalRuntimeConfig() goal.Config {
 			cfg.EvalTimeoutRetries = n
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("GOAL_EVAL_EFFORT")); v != "" {
+		cfg.EvalEffort = v
+	}
+	if v := strings.TrimSpace(os.Getenv("GOAL_EVAL_CONTEXT_WINDOW")); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {
+			cfg.EvalContextWindow = n
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("GOAL_EVAL_TIMEOUT_SEC")); v != "" {
 		var n int
 		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 {

@@ -91,21 +91,39 @@ func Step(st GoalState, ev Event, cfg Config) (GoalState, []Effect) {
 		if ev.SliceBudget != nil {
 			st.SliceBudget = ev.SliceBudget
 		}
-		if ev.TotalBudget != nil {
+		if ev.TotalBudget != nil || ev.ResetMaxTurns || ev.ResetMaxTokens || ev.ResetMaxWallTime || ev.ResetDeadline {
 			if st.TotalBudget == nil {
 				st.TotalBudget = &GoalBudget{}
 			}
-			if ev.TotalBudget.MaxTurns > 0 {
-				st.TotalBudget.MaxTurns = ev.TotalBudget.MaxTurns
+			if ev.TotalBudget != nil {
+				if ev.TotalBudget.MaxTurns > 0 {
+					st.TotalBudget.MaxTurns = ev.TotalBudget.MaxTurns
+				}
+				if ev.TotalBudget.MaxTokens > 0 {
+					st.TotalBudget.MaxTokens = ev.TotalBudget.MaxTokens
+				}
+				if ev.TotalBudget.MaxWallTimeSec > 0 {
+					st.TotalBudget.MaxWallTimeSec = ev.TotalBudget.MaxWallTimeSec
+				}
+				if ev.TotalBudget.DeadlineAt != nil {
+					st.TotalBudget.DeadlineAt = ev.TotalBudget.DeadlineAt
+				}
 			}
-			if ev.TotalBudget.MaxTokens > 0 {
-				st.TotalBudget.MaxTokens = ev.TotalBudget.MaxTokens
+			if ev.ResetMaxTurns {
+				st.TotalBudget.MaxTurns = 0
 			}
-			if ev.TotalBudget.MaxWallTimeSec > 0 {
-				st.TotalBudget.MaxWallTimeSec = ev.TotalBudget.MaxWallTimeSec
+			if ev.ResetMaxTokens {
+				st.TotalBudget.MaxTokens = 0
 			}
-			if ev.TotalBudget.DeadlineAt != nil {
-				st.TotalBudget.DeadlineAt = ev.TotalBudget.DeadlineAt
+			if ev.ResetMaxWallTime {
+				st.TotalBudget.MaxWallTimeSec = 0
+			}
+			if ev.ResetDeadline {
+				st.TotalBudget.DeadlineAt = nil
+			}
+			if st.TotalBudget.MaxTurns == 0 && st.TotalBudget.MaxTokens == 0 &&
+				st.TotalBudget.MaxWallTimeSec == 0 && st.TotalBudget.DeadlineAt == nil {
+				st.TotalBudget = nil
 			}
 		}
 		st.UpdatedAt = now
@@ -497,6 +515,7 @@ func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalSta
 			st.QuotaWaits = 0
 			st.TimeoutRetries = 0
 			st.RestartRecoveries = 0
+			st.MediaRetries = 0
 		}
 		st.TotalTokensUsed += uint64(maxInt64(ev.Tokens, 0))
 		if st.PendingModelPause {
@@ -553,6 +572,18 @@ func handleTurnFailure(st GoalState, f *UpstreamFailure, cfg Config, now time.Ti
 		// never send a literal "/compact" message to the model.
 		n, pe := stepPause(st, kind, f.Message, now, cfg)
 		return n, append(pe, statusEffects(n, now)...)
+	}
+	if f.Kind == FailureInvalidRequest && f.HTTPStatus == 400 && isMediaOrCacheError(f.Message) && st.MediaRetries < 1 {
+		st.MediaRetries++
+		st.RetryCount++
+		st.RetryKind = "turn"
+		at := now.Add(5 * time.Second)
+		st.RetryAt = &at
+		st.Phase = PhaseRetryBackoff
+		return st, []Effect{
+			{Type: EffectScheduleTimer, TimerKind: "retry", At: at, Epoch: st.Epoch},
+			{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)},
+		}
 	}
 	if f.Kind == FailureUsageLimit {
 		if deadline, ok := QuotaResetDeadline(f.ResetAt, now); ok {

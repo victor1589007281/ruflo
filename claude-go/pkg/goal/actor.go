@@ -414,8 +414,15 @@ func (a *actor) launchEvaluator(st GoalState, epoch int64) {
 			}
 		}
 		transcriptPath := "claude-go://session/" + a.sid + "#transcript"
+		cfgNow := a.mgr.Config()
 		req := PrepareEvalRequestFromState(st, msgs, snap.Model, a.sid, snap.Cwd, snap.PermMode, transcriptPath, lastAssistant)
-		timeout := time.Duration(a.mgr.Config().EvalTimeoutSec) * time.Second
+		if req.Effort == "" {
+			req.Effort = cfgNow.EvalEffort
+		}
+		if req.ContextWindow <= 0 {
+			req.ContextWindow = cfgNow.EvalContextWindow
+		}
+		timeout := time.Duration(cfgNow.EvalTimeoutSec) * time.Second
 		v, res, err := EvalWithCorrection(ctx, client, req, timeout)
 		ev := Event{Type: EventEvalResult, Epoch: epoch, Now: a.mgr.now()}
 		switch {

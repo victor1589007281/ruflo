@@ -3,6 +3,7 @@ package goal
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -213,6 +214,9 @@ func TruncateTranscript(msgs []Message, maxChars, keepTail int) []Message {
 // messages and state.
 func PrepareEvalRequestFromState(st GoalState, msgs []Message, model, sessionID, cwd, permMode, transcriptPath, lastAssistant string) PrepareEvalRequest {
 	tail := TruncateTranscript(msgs, 180_000, 40)
+	// Stable prompt id per goal evaluation turn (changes each evaluation, stable on retries).
+	sum := sha1.Sum([]byte(fmt.Sprintf("%s|%s|%d|%d", sessionID, st.GoalID, st.TurnsWorked, st.LastCompletedSeq)))
+	promptID := fmt.Sprintf("%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
 	return PrepareEvalRequest{
 		Condition:            st.Condition,
 		TurnsWorked:          st.TurnsWorked,
@@ -220,6 +224,7 @@ func PrepareEvalRequestFromState(st GoalState, msgs []Message, model, sessionID,
 		LastAssistantMessage: lastAssistant,
 		TranscriptMessages:   tail,
 		Model:                model,
+		PromptID:             promptID,
 		SessionID:            sessionID,
 		Cwd:                  cwd,
 		PermissionMode:       permMode,

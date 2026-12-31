@@ -199,6 +199,7 @@ type GoalState struct {
 	CompactAttempted       bool          `json:"compactAttempted,omitempty"`
 	ConsecutiveBlocks      int           `json:"consecutiveBlocks,omitempty"`
 	TimeoutRetries         int           `json:"timeoutRetries,omitempty"`
+	MediaRetries           int           `json:"mediaRetries,omitempty"`
 	ConflictAttempts       int           `json:"conflictAttempts,omitempty"`
 	RestartRecoveries      int           `json:"restartRecoveries,omitempty"`
 	CreatedAt              time.Time     `json:"createdAt"`
@@ -376,6 +377,12 @@ type Event struct {
 
 	// UserMessage
 	IsPlainUser bool
+
+	// Budget resets (PATCH max_iter/deadline 0 clear)
+	ResetMaxTurns    bool
+	ResetMaxTokens   bool
+	ResetMaxWallTime bool
+	ResetDeadline    bool
 
 	// Handoff
 	ToPlane      Plane
@@ -586,33 +593,37 @@ type EvalHTTPResult struct {
 }
 
 type CoreEvent struct {
-	Type            string           `json:"type"`
-	Reason          string           `json:"reason,omitempty"`
-	TurnKey         string           `json:"turnKey,omitempty"`
-	TurnID          string           `json:"turnId,omitempty"`
-	Seq             uint64           `json:"seq,omitempty"`
-	Epoch           int64            `json:"epoch,omitempty"`
-	Outcome         string           `json:"outcome,omitempty"`
-	Failure         *UpstreamFailure `json:"failure,omitempty"`
-	EvalRes         *EvalHTTPResult  `json:"evalRes,omitempty"`
-	TimerKind       string           `json:"timerKind,omitempty"`
-	IsPlainUser     bool             `json:"isPlainUser,omitempty"`
-	ToPlane         string           `json:"toPlane,omitempty"`
-	HandoffPhase    string           `json:"handoffPhase,omitempty"`
-	Condition       string           `json:"condition,omitempty"`
-	GoalID          string           `json:"goalId,omitempty"`
-	TargetWorkerID  string           `json:"targetWorkerId,omitempty"`
-	SliceBudget     *Budget          `json:"sliceBudget,omitempty"`
-	TotalBudget     *GoalBudget      `json:"totalBudget,omitempty"`
-	PauseKind       string           `json:"pauseKind,omitempty"`
-	ProposalID      string           `json:"proposalId,omitempty"`
-	Decision        string           `json:"decision,omitempty"`
-	AskUser         bool             `json:"askUser,omitempty"`
-	LastReason      string           `json:"lastReason,omitempty"`
-	LastFailing     string           `json:"lastFailing,omitempty"`
-	BackgroundTasks int              `json:"backgroundTasks,omitempty"`
-	ModelCalls      int              `json:"modelCalls,omitempty"`
-	Tokens          int64            `json:"tokens,omitempty"`
+	Type             string           `json:"type"`
+	Reason           string           `json:"reason,omitempty"`
+	TurnKey          string           `json:"turnKey,omitempty"`
+	TurnID           string           `json:"turnId,omitempty"`
+	Seq              uint64           `json:"seq,omitempty"`
+	Epoch            int64            `json:"epoch,omitempty"`
+	Outcome          string           `json:"outcome,omitempty"`
+	Failure          *UpstreamFailure `json:"failure,omitempty"`
+	EvalRes          *EvalHTTPResult  `json:"evalRes,omitempty"`
+	TimerKind        string           `json:"timerKind,omitempty"`
+	IsPlainUser      bool             `json:"isPlainUser,omitempty"`
+	ToPlane          string           `json:"toPlane,omitempty"`
+	HandoffPhase     string           `json:"handoffPhase,omitempty"`
+	Condition        string           `json:"condition,omitempty"`
+	GoalID           string           `json:"goalId,omitempty"`
+	TargetWorkerID   string           `json:"targetWorkerId,omitempty"`
+	SliceBudget      *Budget          `json:"sliceBudget,omitempty"`
+	TotalBudget      *GoalBudget      `json:"totalBudget,omitempty"`
+	PauseKind        string           `json:"pauseKind,omitempty"`
+	ProposalID       string           `json:"proposalId,omitempty"`
+	Decision         string           `json:"decision,omitempty"`
+	AskUser          bool             `json:"askUser,omitempty"`
+	LastReason       string           `json:"lastReason,omitempty"`
+	LastFailing      string           `json:"lastFailing,omitempty"`
+	BackgroundTasks  int              `json:"backgroundTasks,omitempty"`
+	ResetMaxTurns    bool             `json:"resetMaxTurns,omitempty"`
+	ResetMaxTokens   bool             `json:"resetMaxTokens,omitempty"`
+	ResetMaxWallTime bool             `json:"resetMaxWallTime,omitempty"`
+	ResetDeadline    bool             `json:"resetDeadline,omitempty"`
+	ModelCalls       int              `json:"modelCalls,omitempty"`
+	Tokens           int64            `json:"tokens,omitempty"`
 }
 
 type DecideRequest struct {
@@ -636,6 +647,8 @@ type Config struct {
 	StrictCap8                bool   `json:"strictCap8,omitempty"`
 	KeepOnFatalError          bool   `json:"keepOnFatalError,omitempty"`
 	FatalDeleteGoal           bool   `json:"fatalDeleteGoal,omitempty"`
+	EvalEffort                string `json:"evalEffort,omitempty"`
+	EvalContextWindow         int    `json:"evalContextWindow,omitempty"`
 	EvalMaxCheckErrors        int    `json:"evalMaxCheckErrors,omitempty"`
 	EvalTimeoutRetries        int    `json:"evalTimeoutRetries,omitempty"`
 	HooksRestricted           bool   `json:"hooksRestricted,omitempty"`
@@ -681,6 +694,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.InsufficientLimit < 0 || (c.InsufficientLimit == 0 && zeroCfg) {
 		c.InsufficientLimit = d.InsufficientLimit
+	}
+	if c.EvalEffort == "" {
+		c.EvalEffort = "high"
+	}
+	if c.EvalContextWindow <= 0 {
+		c.EvalContextWindow = 200000
 	}
 	if !c.KeepOnFatalError && !c.FatalDeleteGoal {
 		c.KeepOnFatalError = true

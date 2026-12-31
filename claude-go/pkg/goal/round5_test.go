@@ -138,3 +138,61 @@ func TestBunnyMigrateToBunnyEnsuresWorkerWhenMissing(t *testing.T) {
 		t.Fatalf("deleted target worker must be re-ensured: wid=%q ensured=%d err=%v", wid2, fw.ensured, err)
 	}
 }
+
+func TestUpdateBudgetResetClearsLimits(t *testing.T) {
+	ctx := context.Background()
+	m := NewManager(ManagerDeps{Store: NewMemStore(), Adapter: newFakeAdapter(), Eval: &fakeEval{}, Config: Config{Controller: "all"}})
+	defer m.Shutdown()
+	st, err := m.SetGoal(ctx, "br1", SetGoalInput{Condition: "c", TotalBudget: &GoalBudget{MaxTurns: 2, MaxTokens: 100}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.TotalBudget == nil || st.TotalBudget.MaxTurns != 2 {
+		t.Fatalf("budget not set: %+v", st.TotalBudget)
+	}
+	got, err := m.UpdateBudget(ctx, "br1", nil, nil, BudgetResets{ResetMaxTurns: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TotalBudget == nil || got.TotalBudget.MaxTurns != 0 || got.TotalBudget.MaxTokens != 100 {
+		t.Fatalf("reset max turns wrong: %+v", got.TotalBudget)
+	}
+	got2, err := m.UpdateBudget(ctx, "br1", nil, nil, BudgetResets{ResetMaxTokens: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.TotalBudget != nil {
+		t.Fatalf("all-zero budget should clear pointer: %+v", got2.TotalBudget)
+	}
+}
+
+func TestMedia400RetriesOnceThenPauses(t *testing.T) {
+	now := t0
+	f := &UpstreamFailure{Kind: FailureInvalidRequest, HTTPStatus: 400, Message: "invalid image media attachment"}
+	st := baseState(now)
+	st.Phase = PhaseTurnRunning
+	st.ActiveTurnKey = "goal:g1:1:e1"
+	st, eff := handleTurnFailure(st, f, DefaultConfig(), now)
+	if st.Phase != PhaseRetryBackoff || st.MediaRetries != 1 || len(eff) == 0 {
+		t.Fatalf("first media 400 must retry once: %+v", st)
+	}
+	st.Phase = PhaseTurnRunning
+	st, _ = handleTurnFailure(st, f, DefaultConfig(), now.Add(time.Second))
+	if st.Status != StatusPaused || st.PauseKind != PauseTurnError {
+		t.Fatalf("second media 400 must pause: %+v", st)
+	}
+}
+
+func TestPromptIDDeterministicPerEvaluationTurn(t *testing.T) {
+	st := baseState(t0)
+	req1 := PrepareEvalRequestFromState(st, nil, "m", "s1", "/tmp", "default", "/tmp/t", "")
+	req2 := PrepareEvalRequestFromState(st, nil, "m", "s1", "/tmp", "default", "/tmp/t", "")
+	if req1.PromptID == "" || req1.PromptID != req2.PromptID {
+		t.Fatalf("prompt id not deterministic: %q vs %q", req1.PromptID, req2.PromptID)
+	}
+	st.TurnsWorked++
+	req3 := PrepareEvalRequestFromState(st, nil, "m", "s1", "/tmp", "default", "/tmp/t", "")
+	if req3.PromptID == req1.PromptID {
+		t.Fatalf("prompt id must change across evaluation turns")
+	}
+}

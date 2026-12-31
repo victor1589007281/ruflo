@@ -561,8 +561,16 @@ func (m *Manager) ApplyControllerOff(ctx context.Context) int {
 	return n
 }
 
+// BudgetResets marks limits to clear explicitly (0 means "clear the limit").
+type BudgetResets struct {
+	ResetMaxTurns    bool
+	ResetMaxTokens   bool
+	ResetMaxWallTime bool
+	ResetDeadline    bool
+}
+
 // UpdateBudget adjusts a goal's budgets without resetting progress.
-func (m *Manager) UpdateBudget(ctx context.Context, sid string, slice *Budget, total *GoalBudget) (GoalState, error) {
+func (m *Manager) UpdateBudget(ctx context.Context, sid string, slice *Budget, total *GoalBudget, resets ...BudgetResets) (GoalState, error) {
 	a, ok, err := m.getActor(sid, false)
 	if err != nil {
 		return GoalState{}, err
@@ -577,7 +585,14 @@ func (m *Manager) UpdateBudget(ctx context.Context, sid string, slice *Budget, t
 			return GoalState{}, err
 		}
 	}
-	return a.call(ctx, Event{Type: EventUpdateBudget, Now: m.now(), SliceBudget: slice, TotalBudget: total})
+	ev := Event{Type: EventUpdateBudget, Now: m.now(), SliceBudget: slice, TotalBudget: total}
+	if len(resets) > 0 {
+		ev.ResetMaxTurns = resets[0].ResetMaxTurns
+		ev.ResetMaxTokens = resets[0].ResetMaxTokens
+		ev.ResetMaxWallTime = resets[0].ResetMaxWallTime
+		ev.ResetDeadline = resets[0].ResetDeadline
+	}
+	return a.call(ctx, ev)
 }
 
 // RestoreAll reconciles all active goals from KV after a process restart (§7.3).

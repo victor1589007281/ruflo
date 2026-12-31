@@ -174,8 +174,8 @@ func (m *Manager) handleGoalRoot(w http.ResponseWriter, r *http.Request, session
 		writeGoalJSON(w, http.StatusOK, map[string]any{"goal": st})
 	case http.MethodPatch:
 		var in struct {
-			MaxIter     int         `json:"max_iter"`
-			DeadlineSec int64       `json:"deadline_sec"`
+			MaxIter     *int        `json:"max_iter"`
+			DeadlineSec *int64      `json:"deadline_sec"`
 			SliceBudget *Budget     `json:"sliceBudget"`
 			TotalBudget *GoalBudget `json:"totalBudget"`
 		}
@@ -184,23 +184,37 @@ func (m *Manager) handleGoalRoot(w http.ResponseWriter, r *http.Request, session
 			return
 		}
 		total := in.TotalBudget
-		if in.MaxIter > 0 || in.DeadlineSec > 0 {
-			if total == nil {
-				total = &GoalBudget{}
+		var resets BudgetResets
+		if in.MaxIter != nil {
+			if *in.MaxIter < 0 || *in.MaxIter > 5000 {
+				writeGoalErr(w, http.StatusBadRequest, "invalid_max_iter", "max_iter 需在 0..5000", nil)
+				return
 			}
-			if in.MaxIter > 0 {
-				if in.MaxIter > 5000 {
-					writeGoalErr(w, http.StatusBadRequest, "invalid_max_iter", "max_iter 过大", nil)
-					return
+			if *in.MaxIter == 0 {
+				resets.ResetMaxTurns = true
+			} else {
+				if total == nil {
+					total = &GoalBudget{}
 				}
-				total.MaxTurns = in.MaxIter
+				total.MaxTurns = *in.MaxIter
 			}
-			if in.DeadlineSec > 0 {
-				at := time.Now().Add(time.Duration(in.DeadlineSec) * time.Second)
+		}
+		if in.DeadlineSec != nil {
+			if *in.DeadlineSec < 0 || *in.DeadlineSec > 30*24*3600 {
+				writeGoalErr(w, http.StatusBadRequest, "invalid_deadline", "deadline_sec 非法", nil)
+				return
+			}
+			if *in.DeadlineSec == 0 {
+				resets.ResetDeadline = true
+			} else {
+				if total == nil {
+					total = &GoalBudget{}
+				}
+				at := time.Now().Add(time.Duration(*in.DeadlineSec) * time.Second)
 				total.DeadlineAt = &at
 			}
 		}
-		st, err := m.UpdateBudget(r.Context(), sessionID, in.SliceBudget, total)
+		st, err := m.UpdateBudget(r.Context(), sessionID, in.SliceBudget, total, resets)
 		if err != nil {
 			m.writeGoalError(w, err, st)
 			return

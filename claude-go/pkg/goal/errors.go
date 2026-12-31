@@ -204,3 +204,11 @@ var (
 )
 
 var errWorkersActive = ErrWorkersActive
+
+var mediaCacheErrRe = regexp.MustCompile(`(?i)(image|media|audio|video|attachment|cache_control|cache breakpoint|invalid image|unsupported media|corrupt)`)
+
+// isMediaOrCacheError reports 400 media/cache subclasses (B9) that may succeed
+// after one input downgrade retry.
+func isMediaOrCacheError(msg string) bool {
+	return mediaCacheErrRe.MatchString(msg)
+}
