@@ -154,7 +154,10 @@ func (a *actor) handle(ev *Event) actorResult {
 				a.setTimer("dispatch", a.mgr.now().Add(5*time.Second), st.Epoch)
 				return actorResult{state: st, has: st.GoalID != ""}
 			}
-			if snap.BackgroundTasks > 0 {
+			if strings.EqualFold(strings.TrimSpace(snap.PermMode), "plan") {
+				ev.Type = EventPolicyBlocked
+				ev.Reason = "Plan mode is active; /goal paused until leaving plan mode"
+			} else if snap.BackgroundTasks > 0 {
 				ev.Type = EventBackgroundCheck
 				ev.BackgroundTasks = snap.BackgroundTasks
 			}
@@ -173,7 +176,12 @@ func (a *actor) handle(ev *Event) actorResult {
 	if ev.Type == EventTurnSettled && ev.BackgroundTasks == 0 &&
 		(ev.Outcome == OutcomeCompleted || ev.Outcome == OutcomeBudgetExhausted) {
 		if snap, err := a.inspect(ev); err == nil {
-			ev.BackgroundTasks = snap.BackgroundTasks
+			if strings.EqualFold(strings.TrimSpace(snap.PermMode), "plan") {
+				ev.Type = EventPolicyBlocked
+				ev.Reason = "Plan mode is active; /goal paused until leaving plan mode"
+			} else {
+				ev.BackgroundTasks = snap.BackgroundTasks
+			}
 		}
 	}
 

@@ -174,3 +174,39 @@ func TestRestoreBgDeferringInspectsImmediately(t *testing.T) {
 		t.Fatalf("bg restore did not reconcile immediately: %+v", rec)
 	}
 }
+
+func TestActorPlanModePausesWithPolicyBlocked(t *testing.T) {
+	ctx := context.Background()
+	ad := &planPermAdapter{fakeAdapter: newFakeAdapter()}
+	m := NewManager(ManagerDeps{Store: NewMemStore(), Adapter: ad, Eval: &fakeEval{}, Config: Config{Controller: "all"}})
+	defer m.Shutdown()
+	if _, err := m.SetGoal(ctx, "s-plan", SetGoalInput{Condition: "c", Plane: PlaneRC}); err != nil {
+		t.Fatal(err)
+	}
+	req := waitTurn(t, ad.fakeAdapter)
+	ad.plan = true
+	m.OnTurnSettled(ctx, TurnSettledEvent{SessionID: "s-plan", TurnKey: req.TurnKey, Outcome: OutcomeCompleted, ModelCalls: 1})
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		cur, _, _ := m.GetGoal(ctx, "s-plan")
+		if cur.Status == StatusPaused && cur.PauseKind == PausePolicyBlocked {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cur, _, _ := m.GetGoal(ctx, "s-plan")
+	t.Fatalf("expected paused(policy_blocked), got %+v", cur)
+}
+
+type planPermAdapter struct {
+	*fakeAdapter
+	plan bool
+}
+
+func (a *planPermAdapter) Inspect(ctx context.Context, sid string) (SessionSnapshot, error) {
+	pm := "default"
+	if a.plan {
+		pm = "plan"
+	}
+	return SessionSnapshot{Plane: PlaneRC, PermMode: pm}, nil
+}
