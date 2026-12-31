@@ -304,6 +304,9 @@ func toolDefinitions() []toolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"content": map[string]any{"type": "string", "description": "记忆正文"},
+					"auto_supersede": map[string]any{
+						"type": "boolean", "description": "可选：对高置信近重复/冲突候选自动建立 supersedes 替代链（默认 false）",
+					},
 					"kind": map[string]any{
 						"type": "string", "description": "记录类型，如 fact/preference/experience/procedure/skill/entity，默认 fact",
 					},
@@ -623,6 +626,7 @@ func (s *server) callWrite(args json.RawMessage) toolResult {
 		Scope          any    `json:"scope"`
 		Trust          string `json:"trust"`
 		ConfirmedScope any    `json:"confirmed_scope"`
+		AutoSupersede  bool   `json:"auto_supersede"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return errorResult("memory_write: invalid arguments: " + err.Error())
@@ -691,6 +695,7 @@ func (s *server) callWrite(args json.RawMessage) toolResult {
 		// 作用域推不出时不静默落库：让 memd 返回 422 候选，由调用方补
 		// scope 或显式 confirmed_scope（§15.4）。
 		AllowUnknownScope: false,
+		AutoSupersede:     a.AutoSupersede,
 	}
 	raw, err := s.client.Write(context.Background(), req)
 	if err != nil {

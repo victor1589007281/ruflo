@@ -51,6 +51,8 @@ type WriteRequest struct {
 	// record.scope 推断或返回 422 候选。服务端 DTO 是数组，不能发布尔值。
 	ConfirmedScope    []Scope `json:"confirmed_scope,omitempty"`
 	AllowUnknownScope bool    `json:"allow_unknown_scope,omitempty"`
+	// AutoSupersede 为 true 时，memd 对高置信近重复/冲突候选自动建立 supersedes 链接。
+	AutoSupersede bool `json:"auto_supersede,omitempty"`
 }
 
 // SearchRequest 是 POST /v1/mem/search 的请求体，字段对齐 §10.3。

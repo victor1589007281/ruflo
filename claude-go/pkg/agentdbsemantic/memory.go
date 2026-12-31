@@ -28,9 +28,15 @@ type Memory struct {
 
 // MemoryHit 记忆检索命中。
 type MemoryHit struct {
-	ID      string  `json:"id"`
-	Content string  `json:"content"`
-	Score   float32 `json:"score"`
+	ID           string         `json:"id"`
+	Content      string         `json:"content"`
+	Score        float32        `json:"score"`
+	Relevance    float32        `json:"relevance,omitempty"`
+	KeywordScore float32        `json:"keyword_score,omitempty"`
+	SessionID    string         `json:"session_id,omitempty"`
+	CreatedAt    string         `json:"created_at,omitempty"`
+	Metadata     map[string]any `json:"metadata,omitempty"`
+	Tags         []string       `json:"tags,omitempty"`
 }
 
 // StoreMemory 写入一条记忆 (POST /v1/memory/store)。返回服务端记忆 ID。
@@ -76,11 +82,39 @@ func (c *Client) SearchMemoryVec(ctx context.Context, query []float32, topK int,
 }
 
 type memorySearchReq struct {
-	Query     []float32 `json:"query,omitempty"`
-	QueryText string    `json:"query_text,omitempty"`
-	TopK      int       `json:"top_k"`
-	Decay     float64   `json:"decay,omitempty"`
-	Tags      []string  `json:"tags,omitempty"`
+	Query         []float32 `json:"query,omitempty"`
+	QueryText     string    `json:"query_text,omitempty"`
+	TopK          int       `json:"top_k"`
+	Decay         float64   `json:"decay,omitempty"`
+	Tags          []string  `json:"tags,omitempty"`
+	Branch        string    `json:"branch,omitempty"`
+	KeywordWeight *float64  `json:"keyword_weight,omitempty"`
+	Fusion        string    `json:"fusion,omitempty"`
+}
+
+// SearchOptions 扩展检索参数：Branch 非空时走分支视图检索（服务端返回与主库一致的
+// 统一 {"results":[...]} 轻量结构）；Fusion 支持 "" / "linear" / "rrf"；
+// KeywordWeight 非 nil 时透传（显式 0 表示纯向量排序，nil 表示服务端默认）。
+type SearchOptions struct {
+	TopK          int
+	Decay         float64
+	Tags          []string
+	Branch        string
+	KeywordWeight *float64
+	Fusion        string
+}
+
+// SearchMemoryWithOptions 按文本检索记忆（可选数据分支、融合方式与 BM25 权重）。
+func (c *Client) SearchMemoryWithOptions(ctx context.Context, query string, opts SearchOptions) ([]MemoryHit, error) {
+	return c.search(ctx, memorySearchReq{
+		QueryText:     query,
+		TopK:          opts.TopK,
+		Decay:         opts.Decay,
+		Tags:          opts.Tags,
+		Branch:        opts.Branch,
+		KeywordWeight: opts.KeywordWeight,
+		Fusion:        opts.Fusion,
+	})
 }
 
 // search 提交检索请求 (文本或向量) 并解出命中列表, 是 SearchMemory / SearchMemoryVec 的公共实现。

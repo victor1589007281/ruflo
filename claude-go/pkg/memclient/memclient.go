@@ -193,15 +193,24 @@ type WriteRequest struct {
 	Record            WriteRecord `json:"record"`
 	ConfirmedScope    []ScopeRef  `json:"confirmed_scope,omitempty"`
 	AllowUnknownScope bool        `json:"allow_unknown_scope,omitempty"`
+	AutoSupersede     bool        `json:"auto_supersede,omitempty"`
 }
 
 // WriteResponse 对应写成功（2xx）的响应体。
+type WriteConflictCandidate struct {
+	ID         string  `json:"id"`
+	Score      float64 `json:"score"`
+	Preview    string  `json:"preview,omitempty"`
+	AutoLinked bool    `json:"auto_linked,omitempty"`
+}
+
 type WriteResponse struct {
-	ID              string     `json:"id"`
-	Decision        string     `json:"decision"`
-	Trust           string     `json:"trust"`
-	EmbeddingStatus string     `json:"embedding_status"`
-	Scope           []ScopeRef `json:"scope"`
+	ID                 string                   `json:"id"`
+	Decision           string                   `json:"decision"`
+	Trust              string                   `json:"trust"`
+	EmbeddingStatus    string                   `json:"embedding_status"`
+	Scope              []ScopeRef               `json:"scope"`
+	ConflictCandidates []WriteConflictCandidate `json:"conflict_candidates,omitempty"`
 }
 
 // PromoteRequest 对应 POST /v1/mem/promote 的请求体。
