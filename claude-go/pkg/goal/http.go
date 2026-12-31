@@ -60,9 +60,14 @@ func (m *Manager) HTTPHandler(w http.ResponseWriter, r *http.Request, sessionID 
 		}
 		var body struct {
 			Reason string `json:"reason"`
+			Kind   string `json:"kind"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		st, err := m.Pause(r.Context(), sessionID, body.Reason, PauseManual)
+		kind := PauseManual
+		if body.Kind == string(PausePolicyBlocked) || body.Kind == string(PauseTranscriptLost) {
+			kind = PauseKind(body.Kind)
+		}
+		st, err := m.Pause(r.Context(), sessionID, body.Reason, kind)
 		if err != nil {
 			m.writeGoalError(w, err, st)
 			return

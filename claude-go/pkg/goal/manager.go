@@ -482,6 +482,8 @@ func (m *Manager) OnTurnSettled(ctx context.Context, ev TurnSettledEvent) {
 		ModelCalls:      ev.ModelCalls,
 		Tokens:          ev.Tokens,
 		BackgroundTasks: ev.BackgroundTasks,
+		ToolCalls:       ev.ToolCalls,
+		ToolDigest:      ev.ToolDigest,
 	}
 	a.send(gev)
 }
@@ -686,11 +688,10 @@ func (m *Manager) RestoreSessionNow(sid string) error {
 		case PhaseEvaluating:
 			a.send(Event{Type: EventTimer, TimerKind: "eval_now", Epoch: st.Epoch, Now: m.now()})
 		case PhaseBgDeferring:
-			at := m.now()
-			if st.BgCheckInAt != nil {
-				at = *st.BgCheckInAt
-			}
-			a.startTimerIfDue("bg_checkin", at, st.Epoch, st)
+			// Reconcile immediately on restart: the background task may have
+			// finished (or died) while we were down; don't wait out the old
+			// check-in window before inspecting.
+			a.send(Event{Type: EventTimer, TimerKind: "bg_checkin", Epoch: st.Epoch, Now: m.now()})
 		default:
 			a.send(Event{Type: EventDispatch, Now: m.now()})
 		}

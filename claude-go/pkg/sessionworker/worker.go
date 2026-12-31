@@ -2,6 +2,8 @@ package sessionworker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -347,6 +349,14 @@ func (w *Worker) runTurn(ctx context.Context, admit admitFunc, entry *LedgerEntr
 	modelCalls := 0
 	var tokens int64
 	var cancelSource string
+	var toolCalls int
+	toolHasher := sha256.New()
+	toolDigest := func() string {
+		if toolCalls == 0 {
+			return ""
+		}
+		return hex.EncodeToString(toolHasher.Sum(nil))
+	}
 
 	finish := func() {
 		if settled {
@@ -359,7 +369,7 @@ func (w *Worker) runTurn(ctx context.Context, admit admitFunc, entry *LedgerEntr
 			SessionID: w.SessionID, WorkerID: w.ID, MessageID: entry.MessageID,
 			TurnKey: entry.TurnKey, Source: entry.Source, Outcome: outcome,
 			Status: status, Error: errText, CancelSource: cancelSource,
-			ModelCalls: modelCalls, Tokens: tokens, At: time.Now(),
+			ModelCalls: modelCalls, Tokens: tokens, ToolCalls: toolCalls, ToolDigest: toolDigest(), At: time.Now(),
 		})
 	}
 	defer func() {
@@ -452,8 +462,11 @@ func (w *Worker) runTurn(ctx context.Context, admit admitFunc, entry *LedgerEntr
 		case sessionapi.EventToolStart:
 			se.Kind = EvToolStart
 			w.noteTouched(ev.Input)
+			toolCalls++
+			_, _ = fmt.Fprintf(toolHasher, "use|%s|%s\n", ev.Tool, ev.Input)
 		case sessionapi.EventToolDone:
 			se.Kind = EvToolDone
+			_, _ = fmt.Fprintf(toolHasher, "res|%s\n", ev.Result)
 		case sessionapi.EventError:
 			se.Kind = EvError
 		default:

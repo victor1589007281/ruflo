@@ -1651,6 +1651,8 @@ func (t *TurnController) finalizeTurn(item OutboxItem, started bool, res TurnRun
 			ModelCalls:     modelCalls,
 			InputTokens:    int64(res.InputTokens),
 			OutputTokens:   int64(res.OutputTokens),
+			ToolCalls:      res.ToolCalls,
+			ToolDigest:     res.ToolDigest,
 		}
 		t.deps.OnTurnSettled(summary)
 	}

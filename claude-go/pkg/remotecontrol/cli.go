@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"os/exec"
@@ -442,6 +444,8 @@ type cliActiveTurn struct {
 	sawResult   bool
 	interrupted bool
 	maxTurns    int
+	toolCalls   int
+	toolDigest  hash.Hash
 }
 
 // finish 必须在 curMu 持锁状态下调用（通过 sawResult 保证只 close 一次 doneCh）。
@@ -978,6 +982,16 @@ func (s *cliSession) handleLine(line []byte) {
 				s.emitFrame(MsgToolStart, map[string]any{
 					"turnId": turnID, "toolUseId": id, "name": name, "input": input,
 				})
+				s.curMu.Lock()
+				if s.cur != nil && s.cur.toolDigest != nil {
+					s.cur.toolCalls++
+					if b, err := json.Marshal(input); err == nil {
+						_, _ = fmt.Fprintf(s.cur.toolDigest, "use|%s|%s|%s\n", id, name, string(b))
+					} else {
+						_, _ = fmt.Fprintf(s.cur.toolDigest, "use|%s|%s\n", id, name)
+					}
+				}
+				s.curMu.Unlock()
 			case "text":
 				txt, _ := blk["text"].(string)
 				if txt != "" {
@@ -1013,6 +1027,11 @@ func (s *cliSession) handleLine(line []byte) {
 			s.emitFrame(MsgToolDone, map[string]any{
 				"turnId": turnID, "toolUseId": tuid, "isError": isErr, "content": contentStr,
 			})
+			s.curMu.Lock()
+			if s.cur != nil && s.cur.toolDigest != nil {
+				_, _ = fmt.Fprintf(s.cur.toolDigest, "res|%s|%v|%s\n", tuid, isErr, contentStr)
+			}
+			s.curMu.Unlock()
 		}
 	case "result":
 		s.handleResult(o)
@@ -1227,6 +1246,10 @@ func (s *cliSession) handleResult(o map[string]any) {
 	}
 	res.Reply = reply
 	res.NumTurns = numTurns
+	if t.toolDigest != nil && t.toolCalls > 0 {
+		res.ToolCalls = t.toolCalls
+		res.ToolDigest = hex.EncodeToString(t.toolDigest.Sum(nil))
+	}
 	if res.Status == "completed" && res.NumTurns < 1 {
 		res.NumTurns = 1
 	}
@@ -1319,10 +1342,11 @@ func (s *cliSession) RunTurn(ctx context.Context, item OutboxItem) (TurnRunResul
 	ctx = budgetCtx
 
 	t := &cliActiveTurn{
-		item:     item,
-		ctx:      ctx,
-		doneCh:   make(chan struct{}),
-		maxTurns: desiredMaxTurns,
+		item:       item,
+		ctx:        ctx,
+		doneCh:     make(chan struct{}),
+		maxTurns:   desiredMaxTurns,
+		toolDigest: sha256.New(),
 	}
 	s.curMu.Lock()
 	if s.cur != nil {

@@ -122,6 +122,8 @@ func goalEventFromCore(st GoalState, ce CoreEvent, now time.Time, cfg Config) Ev
 		ev.ModelCalls = ce.ModelCalls
 		ev.Tokens = ce.Tokens
 		ev.BackgroundTasks = ce.BackgroundTasks
+		ev.ToolCalls = ce.ToolCalls
+		ev.ToolDigest = ce.ToolDigest
 	case "turn_rejected":
 		ev.Type = EventTurnRejected
 		ev.TurnKey = ce.TurnKey

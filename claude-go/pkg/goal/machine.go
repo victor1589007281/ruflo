@@ -490,6 +490,13 @@ func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalSta
 	st.ActiveTurnID = ""
 	st.TurnStartedAt = nil
 	st.ActiveTurnKey = ""
+	if ev.ToolDigest != "" || ev.ToolCalls > 0 {
+		st.LastTurnToolCalls = ev.ToolCalls
+		st.LastTurnToolDigest = ev.ToolDigest
+	} else {
+		st.LastTurnToolCalls = 0
+		st.LastTurnToolDigest = ""
+	}
 
 	// Handoff drain: freeze goal evaluation; once the in-flight turn settles
 	// (or was cancelled as handoff_cancel) advance straight to migration.
@@ -516,6 +523,7 @@ func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalSta
 			st.TimeoutRetries = 0
 			st.RestartRecoveries = 0
 			st.MediaRetries = 0
+			st.CompactAttempted = false
 		}
 		st.TotalTokensUsed += uint64(maxInt64(ev.Tokens, 0))
 		if st.PendingModelPause {
@@ -566,6 +574,24 @@ func stepTurnSettled(st GoalState, ev Event, cfg Config, now time.Time) (GoalSta
 func handleTurnFailure(st GoalState, f *UpstreamFailure, cfg Config, now time.Time) (GoalState, []Effect) {
 	if f == nil {
 		f = &UpstreamFailure{Kind: FailureUnknown, IsTransient: false}
+	}
+	if f.Kind == FailureKind("goal_check_capped") {
+		n, pe := stepPause(st, PauseGoalCheckCapped, firstNonEmpty(f.Message, "stop hook block cap reached"), now, cfg)
+		return n, append(pe, statusEffects(n, now)...)
+	}
+	if f.Kind == FailureContextLimit && !st.CompactAttempted {
+		// B10: try one forced compact + re-dispatch before pausing context_limit.
+		st.CompactAttempted = true
+		st.RetryCount++
+		st.RetryKind = "turn"
+		at := now.Add(5 * time.Second)
+		st.RetryAt = &at
+		st.Phase = PhaseRetryBackoff
+		return st, []Effect{
+			{Type: EffectCompact},
+			{Type: EffectScheduleTimer, TimerKind: "retry", At: at, Epoch: st.Epoch},
+			{Type: EffectEmitStatus, StatusRecord: statusPtr(st, now)},
+		}
 	}
 	if kind, fatal := f.FatalPauseKind(); fatal && cfg.KeepOnFatalError {
 		// PTL surfaced after the engine's own reactive compact failed/declined;
@@ -725,9 +751,13 @@ func stepEvalResult(st GoalState, ev Event, cfg Config, now time.Time) (GoalStat
 		st.InsufficientStreak = 0
 	}
 
-	// No-progress detection (fingerprint + reason similarity).
+	// No-progress detection (fingerprint + reason similarity + tool output digest).
 	hash := ProgressHash(v)
-	if prevHash == "" {
+	toolProgress := st.LastTurnToolDigest != "" && st.LastTurnToolCalls > 0 &&
+		st.LastTurnToolDigest != st.LastProgressDigest
+	if toolProgress {
+		st.NoProgressStreak = 0
+	} else if prevHash == "" {
 		st.NoProgressStreak = 0
 	} else if hash == prevHash {
 		st.NoProgressStreak++
@@ -737,6 +767,9 @@ func stepEvalResult(st GoalState, ev Event, cfg Config, now time.Time) (GoalStat
 		st.NoProgressStreak = 0
 	}
 	st.LastProgressHash = hash
+	if st.LastTurnToolDigest != "" {
+		st.LastProgressDigest = st.LastTurnToolDigest
+	}
 	if cfg.StrictCap8 && st.ConsecutiveBlocks >= 9 {
 		n, pe := stepPause(st, PauseGoalCheckCapped, "strict cap: blocked 9 consecutive times", now, cfg)
 		return n, append(pe, statusEffects(n, now)...)

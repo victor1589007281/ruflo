@@ -401,10 +401,16 @@ func (a *actor) launchEvaluator(st GoalState, epoch int64) {
 		var msgs []Message
 		if a.mgr.adapter != nil {
 			tctx, tcancel := context.WithTimeout(ctx, 5*time.Second)
-			if m, err := a.mgr.adapter.Transcript(tctx, a.sid, TranscriptOpts{MaxChars: 180000}); err == nil {
-				msgs = m
-			}
+			m, terr := a.mgr.adapter.Transcript(tctx, a.sid, TranscriptOpts{MaxChars: 180000})
 			tcancel()
+			if terr != nil {
+				// E6: transcript gone/unreadable — never keep blind-driving on a
+				// context we can no longer evaluate; pause for the user instead.
+				a.send(Event{Type: EventPause, PauseKind: PauseTranscriptLost,
+					Reason: "transcript unavailable: " + terr.Error(), Now: a.mgr.now()})
+				return
+			}
+			msgs = m
 		}
 		lastAssistant := ""
 		for i := len(msgs) - 1; i >= 0; i-- {

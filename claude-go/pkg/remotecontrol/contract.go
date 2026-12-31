@@ -495,6 +495,8 @@ type TurnRunResult struct {
 	ErrText      string `json:"error,omitempty"`
 	InputTokens  int    `json:"inputTokens,omitempty"`
 	OutputTokens int    `json:"outputTokens,omitempty"`
+	ToolCalls    int    `json:"toolCalls,omitempty"`
+	ToolDigest   string `json:"toolDigest,omitempty"`
 	// CancelReason 是向后兼容新增的非 completed 终态原因码（omitempty，旧消费者忽略即可）：
 	//   timeout | user_interrupt | parent_cancel | runner_disposed | cancelled
 	// 用于区分「超时 / 用户主动停止 / 父上下文取消」，不新增 Status 枚举值。
@@ -843,6 +845,8 @@ type TurnSettledSummary struct {
 	ModelCalls     int
 	InputTokens    int64
 	OutputTokens   int64
+	ToolCalls      int
+	ToolDigest     string
 }
 
 // OfficialStreamHandler 处理官方信封流（WP7 注册到 hooks.go）。

@@ -401,6 +401,8 @@ type WorkerTurnSettled struct {
 	CancelSource string
 	ModelCalls   int
 	Tokens       int64
+	ToolCalls    int
+	ToolDigest   string
 	At           time.Time
 }
 

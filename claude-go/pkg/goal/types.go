@@ -184,6 +184,9 @@ type GoalState struct {
 	InsufficientStreak     int           `json:"insufficientStreak"`
 	NoProgressStreak       int           `json:"noProgressStreak"`
 	LastProgressHash       string        `json:"lastProgressHash,omitempty"`
+	LastTurnToolCalls      int           `json:"lastTurnToolCalls,omitempty"`
+	LastTurnToolDigest     string        `json:"lastTurnToolDigest,omitempty"`
+	LastProgressDigest     string        `json:"lastProgressDigest,omitempty"`
 	BgIdleChecks           int           `json:"bgIdleChecks"`
 	BgCheckInAt            *time.Time    `json:"bgCheckInAt,omitempty"`
 	TotalTokensUsed        uint64        `json:"totalTokensUsed"`
@@ -361,6 +364,8 @@ type Event struct {
 	ModelCalls      int
 	Tokens          int64
 	BackgroundTasks int
+	ToolCalls       int
+	ToolDigest      string
 
 	// EvalResult
 	Verdict           *EvalVerdict
@@ -487,6 +492,8 @@ type TurnSettledEvent struct {
 	Tokens          int64
 	Source          string
 	BackgroundTasks int
+	ToolCalls       int
+	ToolDigest      string
 }
 
 // RuntimeAdapter is implemented by the RC and Bunny execution planes. Every
@@ -624,6 +631,8 @@ type CoreEvent struct {
 	ResetDeadline    bool             `json:"resetDeadline,omitempty"`
 	ModelCalls       int              `json:"modelCalls,omitempty"`
 	Tokens           int64            `json:"tokens,omitempty"`
+	ToolCalls        int              `json:"toolCalls,omitempty"`
+	ToolDigest       string           `json:"toolDigest,omitempty"`
 }
 
 type DecideRequest struct {

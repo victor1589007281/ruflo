@@ -2642,6 +2642,7 @@ JSON 配置文件示例:
 							Epoch: epoch, Seq: seq,
 							Outcome: outcome, ModelCalls: sum.ModelCalls,
 							Tokens: int64(sum.InputTokens + sum.OutputTokens), Source: source,
+							ToolCalls: sum.ToolCalls, ToolDigest: sum.ToolDigest,
 						}
 						if sum.Status == "failed" && outcome == goal.OutcomeError {
 							ev.Failure = goal.ClassifyTurnFailure(0, nil, sum.Error, nil)
@@ -2665,6 +2666,7 @@ JSON 配置文件示例:
 						TurnKey: turnKey, Epoch: epoch, Seq: seq,
 						Outcome:    goal.TurnOutcome(ev.Outcome),
 						ModelCalls: ev.ModelCalls, Tokens: ev.Tokens, Source: source,
+						ToolCalls: ev.ToolCalls, ToolDigest: ev.ToolDigest,
 					}
 					if ev.Status == "failed" {
 						gev.Failure = goal.ClassifyTurnFailure(0, nil, ev.Error, nil)

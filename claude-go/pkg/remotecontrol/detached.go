@@ -941,6 +941,7 @@ func detachedParseResultFrame(m map[string]any) (TurnRunResult, detachedResultDe
 	cancelReason, _ := m["cancelReason"].(string)
 	cancelSource, _ := m["cancelSource"].(string)
 	timedOut, _ := m["timedOut"].(bool)
+	toolDigest, _ := m["toolDigest"].(string)
 	res := TurnRunResult{
 		Reply:        reply,
 		NumTurns:     cliNumTurns(m["numTurns"]),
@@ -949,6 +950,8 @@ func detachedParseResultFrame(m map[string]any) (TurnRunResult, detachedResultDe
 		CancelReason: cancelReason,
 		CancelSource: cancelSource,
 		TimedOut:     timedOut,
+		ToolCalls:    cliNumTurns(m["toolCalls"]),
+		ToolDigest:   toolDigest,
 	}
 	switch res.Status {
 	case "completed", "failed", "cancelled":
