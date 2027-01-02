@@ -2270,6 +2270,8 @@ JSON 配置文件示例:
 								RcSlotWaitTimeout:            envDur("BOT_RC_SLOT_WAIT_TIMEOUT", 30*time.Minute),
 								// 默认 0 = 不限制同事 RC 回合时长；需要兜底时配置如 BOT_RC_TURN_TIMEOUT=2h
 								RcTurnTimeout: envDur("BOT_RC_TURN_TIMEOUT", 0),
+								// Super Bot 附件能力门控与 webapp 共用同一份网关模型配置解析器（vision/pdf/video 标注）。
+								ModelResolver: botRef.AgentModelResolver(),
 							})
 							if err != nil {
 								_ = st.Close()

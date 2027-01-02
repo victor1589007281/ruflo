@@ -796,6 +796,13 @@ func (sm *SessionManager) newProfileRegistry(profile builtin.ToolProfile, opts r
 	profile = builtin.NormalizeToolProfile(profile)
 	reg := tool.NewRegistry()
 	builtin.RegisterProfileToolsWithStore(reg, sm.taskStore, sm.searcher, profile)
+	// 白名单显式放行 Read 时（如 Super Bot 需要读取用户附件文件路径），即便 chat 档
+	// 默认不含 Read 也补注册：只认显式声明，不改变其他会话的工具面。
+	if opts.allowedTools[builtin.FileReadToolName] {
+		if _, ok := reg.Get(builtin.FileReadToolName); !ok {
+			reg.Register(builtin.NewFileReadTool())
+		}
+	}
 
 	// 记忆按需取回两件套 (memory_search / memory_read)。与 CLI 侧同一处收口:
 	// 记忆库是**进程级**共享的 (sm.memoryStore), 每次 profile 装配都重注入同一句柄,
@@ -2486,6 +2493,12 @@ func (sm *SessionManager) runSessionMessage(ctx context.Context, session *Sessio
 // 与"引擎内部表示"焊死, 之后引擎改枚举值就变成线上事故。
 func (sm *SessionManager) ProcessMessageStream(ctx context.Context, chatID, userText string, emit func(sessionapi.Event)) (string, error) {
 	return sm.runSessionMessageStream(ctx, sm.GetOrCreate(chatID), userText, emit)
+}
+
+// ProcessMessageStreamBlocks 同 ProcessMessageStream，但在正文前附加多模态内容块
+// （图片/视频/文档等，Super Bot 附件走这条路径）。extraBlocks 为空时与原路径一致。
+func (sm *SessionManager) ProcessMessageStreamBlocks(ctx context.Context, chatID, userText string, extraBlocks []types.ContentBlock, emit func(sessionapi.Event)) (string, error) {
+	return sm.runSessionMessageStreamWithBlocks(ctx, sm.GetOrCreate(chatID), userText, extraBlocks, emit)
 }
 
 // runSessionMessageStream 在指定会话上跑一条消息并把中间事件实时 emit 出去 (流式版 runSessionMessage)。

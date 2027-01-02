@@ -322,24 +322,25 @@ type ChatReceipt struct {
 
 // ChatMessage 落库时除 Items 外的字段持久化；读取时按 ItemIDs 实时水合 Items。
 type ChatMessage struct {
-	ID         string         `json:"id"`
-	UserID     string         `json:"userId"`
-	Role       string         `json:"role"` // user | assistant | system
-	Kind       string         `json:"kind"` // text | decision | review_batch | receipt | result_card | p0_alert | system
-	Text       string         `json:"text,omitempty"`
-	Title      string         `json:"title,omitempty"`
-	Body       string         `json:"body,omitempty"`
-	ItemIDs    []string       `json:"itemIds,omitempty"`
-	Items      []BotItem      `json:"items,omitempty"`
-	Options    []Option       `json:"options,omitempty"`
-	SourceName string         `json:"sourceName,omitempty"`
-	SubjectKey string         `json:"subjectKey,omitempty"`
-	Risk       string         `json:"risk,omitempty"` // reversible | irreversible
-	Results    []ActionResult `json:"results,omitempty"`
-	Receipts   []ChatReceipt  `json:"receipts,omitempty"`
-	ResultCard *ResultCard    `json:"resultCard,omitempty"`
-	Seq        int64          `json:"seq"`
-	CreatedAt  string         `json:"createdAt"`
+	ID          string           `json:"id"`
+	UserID      string           `json:"userId"`
+	Role        string           `json:"role"` // user | assistant | system
+	Kind        string           `json:"kind"` // text | decision | review_batch | receipt | result_card | p0_alert | system
+	Text        string           `json:"text,omitempty"`
+	Title       string           `json:"title,omitempty"`
+	Body        string           `json:"body,omitempty"`
+	ItemIDs     []string         `json:"itemIds,omitempty"`
+	Items       []BotItem        `json:"items,omitempty"`
+	Options     []Option         `json:"options,omitempty"`
+	SourceName  string           `json:"sourceName,omitempty"`
+	SubjectKey  string           `json:"subjectKey,omitempty"`
+	Risk        string           `json:"risk,omitempty"` // reversible | irreversible
+	Results     []ActionResult   `json:"results,omitempty"`
+	Receipts    []ChatReceipt    `json:"receipts,omitempty"`
+	ResultCard  *ResultCard      `json:"resultCard,omitempty"`
+	Attachments []ChatAttachment `json:"attachments,omitempty"`
+	Seq         int64            `json:"seq"`
+	CreatedAt   string           `json:"createdAt"`
 }
 
 type Event struct {
@@ -439,10 +440,11 @@ type ActionResponse struct {
 }
 
 type ChatRequest struct {
-	Text        string   `json:"text"`
-	ContextKeys []string `json:"contextKeys,omitempty"` // @ 关联的 subject keys
-	MessageID   string   `json:"messageId,omitempty"`   // 客户端幂等 id（可选）
-	Async       bool     `json:"async,omitempty"`       // true 时立即 202 异步受理 Super Bot 轮
+	Text        string           `json:"text"`
+	ContextKeys []string         `json:"contextKeys,omitempty"` // @ 关联的 subject keys
+	MessageID   string           `json:"messageId,omitempty"`   // 客户端幂等 id（可选）
+	Async       bool             `json:"async,omitempty"`       // true 时立即 202 异步受理 Super Bot 轮
+	Attachments []ChatAttachment `json:"attachments,omitempty"` // Super Bot 本轮携带的附件引用（图片/视频/PDF/文件）
 }
 
 type ChatResponse struct {

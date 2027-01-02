@@ -19,11 +19,32 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	trimmedText := strings.TrimSpace(req.Text)
-	if trimmedText == "" {
+	attachments := normalizeChatAttachments(req.Attachments)
+	if trimmedText == "" && len(attachments) == 0 {
 		writeJSONStatus(w, http.StatusBadRequest, botcontract.ErrorResponse{Error: "text 不能为空", Code: "invalid_input"})
 		return
 	}
+	if len(attachments) > 0 && trimmedText == "" {
+		// 只带附件没有正文：给模型一句明确的默认指令，仍走 Super Bot LLM 轮（不走 0-token fast-path）。
+		req.Text = "请查看我发送的附件并处理。"
+		trimmedText = strings.TrimSpace(req.Text)
+	}
+	if len(attachments) > 0 && trimmedText != "" {
+		// 带附件时跳过 0-token 快捷指令语义（如「批准」「派只蜜蜂…」），附件必须交给模型看。
+		// 除非文本本身是明确的命令且模型能力支持；保守起见统一走 LLM 轮。
+	}
 	s.registerActiveUser(uid)
+
+	if len(attachments) > 0 {
+		req.Attachments = attachments
+		s.metrics.IncFastPath(false)
+		if req.Async {
+			s.handleAsyncChat(ctx, w, uid, req)
+			return
+		}
+		s.handleSyncSuperBotChat(ctx, w, uid, req)
+		return
+	}
 
 	cmd, hit := botdesk.ParseFastPath(req.Text, req.ContextKeys)
 	if hit && cmd.Kind != "" && cmd.Kind != "chat_fallback" {
@@ -297,8 +318,26 @@ func (s *Server) runFastPathCommand(ctx context.Context, userID string, req botc
 	return reply, nil, nil
 }
 
+func normalizeChatAttachments(in []botcontract.ChatAttachment) []botcontract.ChatAttachment {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]botcontract.ChatAttachment, 0, len(in))
+	for _, a := range in {
+		if strings.TrimSpace(a.Path) == "" && strings.TrimSpace(a.Name) == "" {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 func (s *Server) appendUserChat(ctx context.Context, userID, text, messageID string) *botcontract.ChatMessage {
-	m := &botcontract.ChatMessage{Role: "user", Kind: "text", Text: text}
+	return s.appendUserChatWithAttachments(ctx, userID, text, messageID, nil)
+}
+
+func (s *Server) appendUserChatWithAttachments(ctx context.Context, userID, text, messageID string, attachments []botcontract.ChatAttachment) *botcontract.ChatMessage {
+	m := &botcontract.ChatMessage{Role: "user", Kind: "text", Text: text, Attachments: attachments}
 	if messageID != "" {
 		m.ID = messageID
 	}

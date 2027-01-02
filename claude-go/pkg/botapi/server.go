@@ -27,6 +27,13 @@ type RuntimePort interface {
 	RunSuperBotTurn(ctx context.Context, userID, userText string, contextKeys []string) (string, []botcontract.BotItem, []botcontract.ChatReceipt, error)
 }
 
+// SuperBotAttachmentsPort 是运行时可选的 Super Bot 多模态附件能力接口。
+// 实现方 (botruntime.Runtime) 支持按模型能力校验附件并注入多模态内容块；
+// 未实现的 fake/旧运行时在收到附件时明确 501，绝不静默丢附件。
+type SuperBotAttachmentsPort interface {
+	RunSuperBotTurnWithAttachments(ctx context.Context, userID, userText string, contextKeys []string, attachments []botcontract.ChatAttachment) (string, []botcontract.BotItem, []botcontract.ChatReceipt, error)
+}
+
 // OrchPort 是 botapi 对 botorch.Registry 的窄依赖。
 type OrchPort interface {
 	ObserveAll(ctx context.Context, userID string) []botcontract.SubjectObservation

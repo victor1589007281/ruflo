@@ -7,6 +7,7 @@ import (
 
 func TestSuperBotAllowedToolsIncludesWebappMCPTools(t *testing.T) {
 	legacy := []string{
+		"Read",
 		"bot_dispatch", "bot_list_subjects", "bot_list_items", "bot_nudge_subject",
 		"bot_request_decision", "bot_report_result", "bot_snooze_item", "bot_focus",
 		"webapp_session_create", "bot_classify_sessions",
