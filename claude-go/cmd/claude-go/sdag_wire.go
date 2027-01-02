@@ -266,7 +266,6 @@ func resolveWebappServiceToken() string {
 
 func initSDAGManager(
 	bot *feishu.Bot,
-	botGetter func() *feishu.Bot,
 	rcManager *remotecontrol.Manager,
 	goalMgr *goal.Manager,
 	configStateDir, configCwd string,
@@ -383,7 +382,6 @@ func initSDAGManager(
 		_ = audit.Close()
 		return nil, err
 	}
-	_ = botGetter
 	if err := mgr.Start(context.Background()); err != nil {
 		log.Printf("[SDAG] WARN manager Start returned: %v", err)
 	}
