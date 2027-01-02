@@ -1,0 +1,469 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://webapp.local/schemas/session-dag-v1.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "coordinator",
+    "nodes",
+    "edges"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "description": {
+      "type": "string"
+    },
+    "workspace": {
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "executionTrack": {
+          "enum": [
+            "bunny",
+            "rc"
+          ]
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1
+        },
+        "permMode": {
+          "enum": [
+            "default",
+            "auto",
+            "plan",
+            "bypass",
+            "dontAsk",
+            "acceptEdits"
+          ]
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1000
+        },
+        "maxRunTokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "description": "仅放用户显式指定的非模型默认参数；此处故意不提供 model 字段，模型必须在 coordinator.model 或每个 node.model / 启动参数 modelOverrides 显式给出"
+    },
+    "coordinator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model"
+      ],
+      "properties": {
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "description": "协调者会话模型，用户必填，无默认"
+        },
+        "executionTrack": {
+          "enum": [
+            "bunny",
+            "rc"
+          ]
+        },
+        "reuseSessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "keepSessionModel": {
+          "type": "boolean"
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1
+        },
+        "permMode": {
+          "enum": [
+            "default",
+            "auto",
+            "plan",
+            "bypass",
+            "dontAsk",
+            "acceptEdits"
+          ]
+        },
+        "charter": {
+          "type": "string",
+          "description": "用户目标与边界补充说明，注入协调者系统指令"
+        },
+        "maxInboxBatch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxTotalTokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxWallClockMs": {
+          "type": "integer",
+          "minimum": 60000
+        },
+        "maxConcurrentNodes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "maxCoordinatorWakes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "kind"
+        ],
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "work",
+                    "review"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "prompt"
+              ],
+              "anyOf": [
+                {
+                  "required": [
+                    "model"
+                  ]
+                },
+                {
+                  "properties": {
+                    "reuseSessionId": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "keepSessionModel": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "reuseSessionId",
+                    "keepSessionModel"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "kind": {
+                  "const": "gate"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "gate"
+              ]
+            }
+          }
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]{0,63}$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "work",
+              "review",
+              "gate",
+              "approval"
+            ]
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "executionTrack": {
+            "enum": [
+              "bunny",
+              "rc"
+            ]
+          },
+          "reuseSessionId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "keepSessionModel": {
+            "type": "boolean"
+          },
+          "cwd": {
+            "type": "string",
+            "minLength": 1
+          },
+          "permMode": {
+            "enum": [
+              "default",
+              "auto",
+              "plan",
+              "bypass",
+              "dontAsk",
+              "acceptEdits"
+            ]
+          },
+          "driver": {
+            "enum": [
+              "turns",
+              "goal"
+            ]
+          },
+          "autoDispatch": {
+            "type": "boolean",
+            "description": "为 true 时上游就绪后由 Kernel 直接派发而不必先叫醒协调者；缺省 false 由协调者 dag_dispatch 决策"
+          },
+          "goalCondition": {
+            "type": "string",
+            "description": "driver=goal 时传给 Goal v1 的可检验目标条件"
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "description": "支持 {{inputs.<from>.*}}、{{params.*}}、{{feedback.*}} 模板变量"
+          },
+          "outputSchema": {
+            "type": "object",
+            "description": "可选：要求节点末段输出符合该 JSON Schema 的结构化结果（verdict/artifacts 等）"
+          },
+          "acceptance": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "gates": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "command"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "command": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "cwd": {
+                      "type": "string"
+                    },
+                    "timeoutMs": {
+                      "type": "integer",
+                      "minimum": 1000
+                    },
+                    "mustPass": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              },
+              "requireVerdict": {
+                "type": "boolean",
+                "description": "为 true 时必须解析出结构化 verdict PASS/FAIL，否则视为未验收"
+              },
+              "successWhen": {
+                "type": "string",
+                "enum": [
+                  "all_gates_pass_and_verdict_pass",
+                  "gates_only",
+                  "verdict_only"
+                ],
+                "description": "显式指定收口判据；缺省按已配置项合取"
+              }
+            }
+          },
+          "gate": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "command"
+            ],
+            "properties": {
+              "command": {
+                "type": "string",
+                "minLength": 1
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 1000
+              }
+            }
+          },
+          "joinPolicy": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "enum": [
+                  "all",
+                  "any"
+                ]
+              }
+            }
+          },
+          "onFailure": {
+            "enum": [
+              "fail_fast",
+              "ask_coordinator",
+              "ask_human"
+            ],
+            "description": "节点重试耗尽或验收持续失败时的策略"
+          },
+          "retry": {
+            "type": "object",
+            "properties": {
+              "maxAttempts": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10
+              },
+              "backoffMs": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 1000
+          },
+          "maxRunTokens": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "condition": {
+            "type": "string",
+            "description": "受限表达式，如 outputs.upstream.status == 'ok'；不允许任意 JS eval"
+          },
+          "inputMapping": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "键为写入下游上下文的字段名，值为上游引用表达式，如 from: 'nodes.dev.outputs.summary'"
+          }
+        }
+      }
+    },
+    "feedbackEdges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "from",
+          "to",
+          "maxIterations",
+          "onExhausted"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "from": {
+            "type": "string",
+            "description": "通常是 review 节点 id"
+          },
+          "to": {
+            "type": "string",
+            "description": "返修目标节点 id，通常是 developer 节点 id"
+          },
+          "when": {
+            "type": "string",
+            "description": "受限触发表达式，典型为 nodes.<review>.verdict == 'FAIL'"
+          },
+          "maxIterations": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          },
+          "onExhausted": {
+            "enum": [
+              "fail",
+              "ask_human"
+            ]
+          }
+        }
+      }
+    }
+  }
+}
