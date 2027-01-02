@@ -460,8 +460,9 @@ type ManagerDeps struct {
 	GateRunner GateRunner
 
 	// StepFn is injected by main.go (sdag.Step) so WP-4 compiles standalone without WP-2 files.
-	StepFn       StepFunc
-	RenderWakeFn RenderWakeFunc
+	StepFn         StepFunc
+	ValidateSpecFn ValidateSpecFunc
+	RenderWakeFn   RenderWakeFunc
 
 	ModelExists func(alias string) bool
 	ToolsBaseURL string // e.g. http://127.0.0.1:18089/sdag-tools/
@@ -489,6 +490,15 @@ type Service interface {
 	InvokeTool(ctx context.Context, toolName string, args map[string]any) (any, error)
 }
 
+// ValidateSpec package function (WP-2, validate.go) must have signature:
+//   func ValidateSpec(raw []byte, opts ValidateOptions) (*SessionDagSpec, []FieldError)
+// Step package function (WP-2, step.go) must have signature:
+//   func Step(state *DagRunState, ev Event) StepResult
+// RenderWake package function (WP-2, render.go) must have signature:
+//   func RenderWake(state *DagRunState, toolsBaseURL string) string
+// RenderNodePrompt package function (WP-2, render.go) used by Step:
+//   func RenderNodePrompt(spec *SessionDagSpec, node *NodeState, all map[string]*NodeState, extra string) string
+//
 // WP-4 Manager public surface (must also satisfy Service):
 //   func NewManager(deps ManagerDeps) (*Manager, error)
 //   func (m *Manager) Start(ctx context.Context) error   // RestoreAll + background sweepers; safe to call once
