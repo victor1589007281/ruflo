@@ -331,6 +331,14 @@ func initSDAGManager(
 			}
 			return sp.PermissionMode, sp.ModelAlias, sp.Cwd
 		},
+		PlaneForSession: func(sessionID string) string {
+			if sm != nil && sm.SessionHost() != nil {
+				if sp, err := sm.SessionHost().Get(sessionID); err == nil && strings.EqualFold(strings.TrimSpace(sp.ExecutionTrack), "bunny") {
+					return "bunny"
+				}
+			}
+			return "rc"
+		},
 		Logf: log.Printf,
 	}
 
