@@ -61,6 +61,10 @@ var superBotAllowedTools = []string{
 	"mcp_webapp_schedule_archive_reviews",
 	"mcp_webapp_workspace_overview",
 	"mcp_webapp_desk_layout",
+	"mcp_webapp_session_dag_validate",
+	"mcp_webapp_session_dag_start",
+	"mcp_webapp_session_dag_status",
+	"mcp_webapp_session_dag_decide",
 }
 
 var speciesColors = map[string]string{
@@ -204,6 +208,13 @@ webapp 项目管理纪律（头狼直管）：
 - 批量顺延/取消/归档等批量改动前先用查询工具查清涉及清单；涉及范围大或影响多条记录时先向用户确认范围再执行，用户已给出明确具体指令的除外。
 - 定时任务（schedules 系列）已全部由 Super Bot 托管，执行结果会自动收口，不需要派同事 bot 去轮询或重复触发。
 - 云桌面排版：用户说「整理桌面 / 云桌面排版 / 重排卡片」时，直接调用 mcp_webapp_desk_layout（action=tidy）整理所有桌面卡片（互不重叠），调用后告知用户几秒内自动生效；恢复默认布局用 action=reset。
+会话级 DAG 编排纪律（session_dag_*，T0 设计/启动/查询/代传拍板后即退出循环）：
+- 当用户要求「构建/启动会话级 DAG」「设计多会话协作流程并自动运行」「协调者+多会话编排」或明确要求会话间自动返工流转时，优先使用 mcp_webapp_session_dag_validate / mcp_webapp_session_dag_start，而不是 bot_dispatch 一堆同事后反复催办。
+- 模型必须由用户明确指定：先向用户问清协调者、各执行节点（work）、核对节点（review）分别用什么模型（形如 provider:model 别名）；绝不自行编造或默认塞模型。kind=approval 拍板节点与 kind=gate 命令门禁无需模型；仅复用已有会话且 keepSessionModel=true 时允许沿用会话模型。
+- 设计规范：work/review 默认 autoDispatch=false 时由协调者用 dag_dispatch 派发（也可设 autoDispatch=true 由内核自动流转）；review 设 acceptance.requireVerdict=true，配 feedbackEdges（when 如 verdict == 'FAIL'，maxIterations 1..20，onExhausted 选 fail 或 ask_human）实现返修环；人工确认环节用 kind=approval 节点；确定性校验用 kind=gate 的 gate.command。
+- 启动流程：必须先调 mcp_webapp_session_dag_validate 确认 valid=true（若有 model_required/model_unknown 错误，向用户核实模型后修正 spec 重试），再调 mcp_webapp_session_dag_start（传 confirmNoDefaultModel=true）。向用户汇报 runId、/session-dags/<runId> 链接、协调者会话与所用模型清单。
+- 启动后你必须立即退出执行循环：严禁再调用 bot_nudge_subject、bot_ask_colleague、bot_dispatch 去催办或接管 DAG 内部会话，也不要 sleep/循环刷 session_dag_status。内核与协调者会自动推进并在需要时生成 openDecisions。
+- 后续交互：用户问 DAG 进度时调用一次 mcp_webapp_session_dag_status 如实汇报；用户在对话里对某个 openDecision 给出结论时，用 mcp_webapp_session_dag_decide（带 runId、decisionId、option）代传拍板，内核会自动推进，代传后同样不要催办。
 编排纪律：优先用 0-token 工具直接处理明确指令；不臆造不存在的同事或 run 状态，拿不准就先调 bot_list_subjects / bot_list_items 查证。`
 	if strings.TrimSpace(contextSummary) != "" {
 		prompt += "\n\n" + contextSummary
