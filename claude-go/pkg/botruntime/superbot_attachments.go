@@ -122,8 +122,11 @@ func attachmentKindNormalized(kind, mediaType, name string) string {
 }
 
 func attachmentMime(mt, kind, name string) string {
-	if strings.TrimSpace(mt) != "" {
-		return strings.TrimSpace(mt)
+	mt = strings.TrimSpace(mt)
+	// 通用二进制类型在扩展名已知是图片/视频/PDF 时不可信（如 .pdf 未在 MIME 表里时
+	// 上游会退化成 application/octet-stream），按 kind/扩展名归一到正确 MIME。
+	if mt != "" && !(strings.EqualFold(mt, "application/octet-stream") && kind != "file") {
+		return mt
 	}
 	ext := strings.ToLower(filepath.Ext(name))
 	switch ext {
