@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/anthropic/claude-go/pkg/types"
 )
 
 // RunObserver 接收一次运行期间被接受的插话, 供调用方 (会话节点 runner) 把
@@ -60,6 +62,12 @@ type RunStateReader interface {
 // 未实现的执行器继续走 Run，行为不变。
 type TurnKeyedExecutor interface {
 	RunWithTurnKey(ctx context.Context, runID, turnKey, id, text string, obs RunObserver) (string, error)
+}
+
+// RunBlocksExecutor 是 SessionExecutor 的可选能力：在 text 之外携带多模态内容块
+// （图片/视频/文档）执行一轮。未实现时调用方必须明确报错，绝不静默降级丢掉附件。
+type RunBlocksExecutor interface {
+	RunWithBlocks(ctx context.Context, runID, id, text string, blocks []types.ContentBlock, obs RunObserver) (string, error)
 }
 
 // LocalExecutor 包装进程内 Host。单飞仅在本进程 (单副本) 内成立。
@@ -143,6 +151,22 @@ func (e *LocalExecutor) Reserve(ctx context.Context, id string) (string, error) 
 // 再把成功改成 ctx.Err(), 否则上游会把已经到达的回复误判成 ambiguous。
 // Host 支持 RunArchiveHost 时, 同一次真实执行同步写入只读档案, 供 HTTP 轮询回退查询。
 func (e *LocalExecutor) Run(ctx context.Context, runID, id, text string, obs RunObserver) (string, error) {
+	return e.runWithBlocks(ctx, runID, id, text, nil, obs)
+}
+
+// RunWithBlocks 执行一轮带多模态内容块的会话运行（Super Bot 图片/视频/PDF 附件）。
+// 只有 Host 实现 BlocksStreamHost 时才把 blocks 真正送进引擎；否则拒绝而不是静默丢附件。
+func (e *LocalExecutor) RunWithBlocks(ctx context.Context, runID, id, text string, blocks []types.ContentBlock, obs RunObserver) (string, error) {
+	if len(blocks) == 0 {
+		return e.runWithBlocks(ctx, runID, id, text, nil, obs)
+	}
+	if _, ok := e.host.(BlocksStreamHost); !ok {
+		return "", fmt.Errorf("sessionapi: 当前 Host 不支持多模态内容块 (附件无法注入模型输入)")
+	}
+	return e.runWithBlocks(ctx, runID, id, text, blocks, obs)
+}
+
+func (e *LocalExecutor) runWithBlocks(ctx context.Context, runID, id, text string, blocks []types.ContentBlock, obs RunObserver) (string, error) {
 	ctx = normalizeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -189,7 +213,17 @@ func (e *LocalExecutor) Run(ctx context.Context, runID, id, text string, obs Run
 
 	var reply string
 	var err error
-	if sh, ok := e.host.(StreamHost); ok {
+	if len(blocks) > 0 {
+		if bsh, ok := e.host.(BlocksStreamHost); ok {
+			reply, err = bsh.RunStreamBlocks(runCtx, id, text, blocks, func(ev Event) {
+				if archive != nil {
+					archive.AppendEvent(id, runID, ev)
+				}
+			})
+		} else {
+			err = fmt.Errorf("sessionapi: 当前 Host 不支持多模态内容块")
+		}
+	} else if sh, ok := e.host.(StreamHost); ok {
 		reply, err = sh.RunStream(runCtx, id, text, func(ev Event) {
 			if archive != nil {
 				archive.AppendEvent(id, runID, ev)

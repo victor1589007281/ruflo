@@ -14,6 +14,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/budget"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
 	"github.com/anthropic/claude-go/pkg/termreason"
+	"github.com/anthropic/claude-go/pkg/types"
 )
 
 type collectorCtxKey struct{}
@@ -934,7 +935,13 @@ func formatDecisionResolution(it *botcontract.BotItem) string {
 // RunSuperBotTurn 执行一轮 Super Bot·头狼 会话。
 // 只占用 L2 admission（或 session gate），不占用 worker L1 业务槽，避免 worker 满载时把中枢对话卡死。
 func (r *Runtime) RunSuperBotTurn(ctx context.Context, userID, userText string, contextKeys []string) (string, []botcontract.BotItem, []botcontract.ChatReceipt, error) {
-	if strings.TrimSpace(userID) == "" || strings.TrimSpace(userText) == "" {
+	return r.RunSuperBotTurnWithAttachments(ctx, userID, userText, contextKeys, nil)
+}
+
+// RunSuperBotTurnWithAttachments 同 RunSuperBotTurn，但支持本轮携带附件（图片/视频/PDF/文件）。
+// 附件在解析模型后按模型输入能力校验并转换为多模态内容块，不支持的类型明确报错。
+func (r *Runtime) RunSuperBotTurnWithAttachments(ctx context.Context, userID, userText string, contextKeys []string, attachments []botcontract.ChatAttachment) (string, []botcontract.BotItem, []botcontract.ChatReceipt, error) {
+	if strings.TrimSpace(userID) == "" || (strings.TrimSpace(userText) == "" && len(attachments) == 0) {
 		return "", nil, nil, fmt.Errorf("%w: userID/userText 不能为空", botcontract.ErrInvalidInput)
 	}
 	if ctx == nil {
@@ -950,6 +957,12 @@ func (r *Runtime) RunSuperBotTurn(ctx context.Context, userID, userText string, 
 	modelAlias, err := r.effectiveSuperBotModelAlias(ctx)
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("botruntime: 解析 Super Bot 模型配置失败: %w", err)
+	}
+	// 附件能力门控与内容块组装（在锁内/建 run 前完成：能力不支持或文件非法直接失败，不产生空 run）。
+	caps := r.resolveAttachmentCaps(ctx, modelAlias)
+	effectiveText, extraBlocks, attErr := buildSuperBotAttachmentInput(userText, attachments, caps, r.cfg.MaxSuperBotAttachments)
+	if attErr != nil {
+		return "", nil, nil, attErr
 	}
 	summary := r.buildSuperBotContextSummary(ctx, userID, contextKeys)
 	spec := r.buildSuperBotSpecForModel(summary, modelAlias)
@@ -1024,7 +1037,7 @@ func (r *Runtime) RunSuperBotTurn(ctx context.Context, userID, userText string, 
 	}()
 	runCtx := context.WithValue(baseCtx, collectorCtxKey{}, col)
 
-	reply, runErr := safeExecRun(runCtx, r.exec, hostRunID, sessionID, userText)
+	reply, runErr := safeExecRunWithBlocks(runCtx, r.exec, hostRunID, sessionID, effectiveText, extraBlocks)
 
 	// 用独立短超时背景 ctx 收口数据库状态与收集 items，确保用户 HTTP ctx 超时后已产出的卡片/回执仍能带回。
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1416,6 +1429,23 @@ func safeExecRunWithObserver(ctx context.Context, exec sessionapi.SessionExecuto
 		}
 	}()
 	return exec.Run(ctx, hostRunID, sessionID, prompt, obs)
+}
+
+// safeExecRunWithBlocks 执行带多模态内容块的一轮运行。blocks 为空时行为与 safeExecRun 完全一致。
+func safeExecRunWithBlocks(ctx context.Context, exec sessionapi.SessionExecutor, hostRunID, sessionID, prompt string, blocks []types.ContentBlock) (reply string, err error) {
+	if len(blocks) == 0 {
+		return safeExecRun(ctx, exec, hostRunID, sessionID, prompt)
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("exec.RunWithBlocks panic: %v", rec)
+		}
+	}()
+	be, ok := exec.(sessionapi.RunBlocksExecutor)
+	if !ok {
+		return "", fmt.Errorf("botruntime: 当前执行器不支持多模态附件输入")
+	}
+	return be.RunWithBlocks(ctx, hostRunID, sessionID, prompt, blocks, nil)
 }
 
 func (r *Runtime) finishRun(ctx context.Context, userID, runID, fromState, toState, reply, errText string) {

@@ -125,12 +125,28 @@ type asyncSuperTurnJob struct {
 	userID      string
 	text        string
 	contextKeys []string
+	attachments []botcontract.ChatAttachment
 	turnID      string
 	userSeq     int64
 	startedAt   int64
 	timeout     time.Duration
 	bgCtx       context.Context
 }
+
+// runSuperBotTurn 统一带附件的 Super Bot 轮调用：运行时支持 Suopport 附件接口则带附件；
+// 带附件但运行时不支持时返回明确错误（绝不静默丢附件）。
+func (s *Server) runSuperBotTurn(ctx context.Context, userID, userText string, contextKeys []string, attachments []botcontract.ChatAttachment) (string, []botcontract.BotItem, []botcontract.ChatReceipt, error) {
+	if len(attachments) == 0 {
+		return s.rt.RunSuperBotTurn(ctx, userID, userText, contextKeys)
+	}
+	port, ok := s.rt.(SuperBotAttachmentsPort)
+	if !ok {
+		return "", nil, nil, errSuperBotAttachmentsUnsupported
+	}
+	return port.RunSuperBotTurnWithAttachments(ctx, userID, userText, contextKeys, attachments)
+}
+
+var errSuperBotAttachmentsUnsupported = errors.New("当前运行时版本不支持 Super Bot 附件输入，请稍后重试或升级 claude-go")
 
 // handleAsyncChat 非 fast-path 异步分支：先落 user 消息拿 userSeq，立即 202，后台用脱离取消的 ctx 跑 Super Bot。
 func (s *Server) handleAsyncChat(ctx context.Context, w http.ResponseWriter, uid string, req botcontract.ChatRequest) {
@@ -153,7 +169,7 @@ func (s *Server) handleAsyncChat(ctx context.Context, w http.ResponseWriter, uid
 	s.asyncBusy[uid] = true
 	s.asyncBusyMu.Unlock()
 
-	um := s.appendUserChat(ctx, uid, req.Text, req.MessageID)
+	um := s.appendUserChatWithAttachments(ctx, uid, req.Text, req.MessageID, req.Attachments)
 	userSeq := int64(0)
 	if um != nil {
 		userSeq = um.Seq
@@ -168,6 +184,7 @@ func (s *Server) handleAsyncChat(ctx context.Context, w http.ResponseWriter, uid
 		userID:      uid,
 		text:        req.Text,
 		contextKeys: append([]string(nil), req.ContextKeys...),
+		attachments: append([]botcontract.ChatAttachment(nil), req.Attachments...),
 		turnID:      turnID,
 		userSeq:     userSeq,
 		startedAt:   startedUnix,
@@ -237,7 +254,7 @@ func (s *Server) runAsyncSuperTurn(job asyncSuperTurnJob) {
 		}()
 
 		turnCtx, cancel := context.WithTimeout(bgBase, job.timeout)
-		replyText, items, receipts, runErr := s.rt.RunSuperBotTurn(turnCtx, job.userID, job.text, job.contextKeys)
+		replyText, items, receipts, runErr := s.runSuperBotTurn(turnCtx, job.userID, job.text, job.contextKeys, job.attachments)
 		ctxErr := turnCtx.Err()
 		cancel()
 
@@ -307,7 +324,7 @@ func (s *Server) runAsyncSuperTurn(job asyncSuperTurnJob) {
 }
 
 func (s *Server) handleSyncSuperBotChat(ctx context.Context, w http.ResponseWriter, uid string, req botcontract.ChatRequest) {
-	um := s.appendUserChat(ctx, uid, req.Text, req.MessageID)
+	um := s.appendUserChatWithAttachments(ctx, uid, req.Text, req.MessageID, req.Attachments)
 	if s.rt == nil {
 		replyText := "对话执行引擎尚未就绪；你仍可使用「批准」「派只蜜蜂…」「延后30分」等快捷指令直接操作桌面。"
 		rm := s.appendAssistantChat(ctx, uid, &botcontract.ChatMessage{Role: "assistant", Kind: "text", Text: replyText})
@@ -318,7 +335,7 @@ func (s *Server) handleSyncSuperBotChat(ctx context.Context, w http.ResponseWrit
 
 	// 脱离 HTTP 断连取消 + BOT_SUPER_TURN_TIMEOUT（默认 15m，替代旧 90s）。
 	turnCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), superTurnTimeout())
-	replyText, items, receipts, runErr := s.rt.RunSuperBotTurn(turnCtx, uid, req.Text, req.ContextKeys)
+	replyText, items, receipts, runErr := s.runSuperBotTurn(turnCtx, uid, req.Text, req.ContextKeys, req.Attachments)
 	ctxErr := turnCtx.Err()
 	cancel()
 

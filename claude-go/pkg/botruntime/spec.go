@@ -26,6 +26,7 @@ var defaultWorkerAllowedTools = []string{
 }
 
 var superBotAllowedTools = []string{
+	"Read", // 读取用户随消息发送的附件文件路径（二进制/大文件引用）
 	"bot_dispatch",
 	"bot_list_subjects",
 	"bot_list_items",
@@ -215,7 +216,8 @@ webapp 项目管理纪律（头狼直管）：
 - 启动流程：必须先调 mcp_webapp_session_dag_validate 确认 valid=true（若有 model_required/model_unknown 错误，向用户核实模型后修正 spec 重试），再调 mcp_webapp_session_dag_start（传 confirmNoDefaultModel=true）。向用户汇报 runId、/session-dags/<runId> 链接、协调者会话与所用模型清单。
 - 启动后你必须立即退出执行循环：严禁再调用 bot_nudge_subject、bot_ask_colleague、bot_dispatch 去催办或接管 DAG 内部会话，也不要 sleep/循环刷 session_dag_status。内核与协调者会自动推进并在需要时生成 openDecisions。
 - 后续交互：用户问 DAG 进度时调用一次 mcp_webapp_session_dag_status 如实汇报；用户在对话里对某个 openDecision 给出结论时，用 mcp_webapp_session_dag_decide（带 runId、decisionId、option）代传拍板，内核会自动推进，代传后同样不要催办。
-编排纪律：优先用 0-token 工具直接处理明确指令；不臆造不存在的同事或 run 状态，拿不准就先调 bot_list_subjects / bot_list_items 查证。`
+编排纪律：优先用 0-token 工具直接处理明确指令；不臆造不存在的同事或 run 状态，拿不准就先调 bot_list_subjects / bot_list_items 查证。
+附件处理纪律：用户可能随消息发送图片、视频、PDF 或其他文件（以多模态内容块或文本附件给出）。图片/视频/PDF 已由系统直接注入你的输入，请直接理解内容并回答；若消息正文附有「[附件文件路径（可用 Read 工具读取）]」清单，需要查看文件细节时用 Read 工具读取该绝对路径。模型不支持某类附件时系统会明确报错，不要假装看到了附件。`
 	if strings.TrimSpace(contextSummary) != "" {
 		prompt += "\n\n" + contextSummary
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/sessionapi"
 	"github.com/anthropic/claude-go/pkg/statestore"
 	"github.com/anthropic/claude-go/pkg/tool/builtin"
+	"github.com/anthropic/claude-go/pkg/types"
 )
 
 // session_host.go — 把 SessionManager 适配成 sessionapi.Host。
@@ -395,6 +396,15 @@ func (h *sessionHost) RunStream(ctx context.Context, id, text string, emit func(
 		ctx = context.Background()
 	}
 	return h.sm.ProcessMessageStream(ctx, id, text, emit)
+}
+
+// RunStreamBlocks 实现 sessionapi.BlocksStreamHost: 在正文前附加多模态内容块
+// （图片/视频/文档）后执行一轮并实时 emit 中间事件。
+func (h *sessionHost) RunStreamBlocks(ctx context.Context, id, text string, blocks []types.ContentBlock, emit func(sessionapi.Event)) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return h.sm.ProcessMessageStreamBlocks(ctx, id, text, blocks, emit)
 }
 
 // Inject 实现 sessionapi.InjectHost (G3): 往**正在跑的** run 注入一条 user 消息。

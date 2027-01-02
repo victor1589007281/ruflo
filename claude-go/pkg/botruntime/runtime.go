@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/anthropic/claude-go/pkg/admission"
+	"github.com/anthropic/claude-go/pkg/agent/modelconfig"
 	"github.com/anthropic/claude-go/pkg/botcontract"
 	"github.com/anthropic/claude-go/pkg/botstore"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
@@ -42,6 +43,11 @@ type Config struct {
 	ColleagueExecutionTrack string
 	// BunnyMaxConcurrentPerSession 限制同一 bunny 同事会话内本地并发挂起回合上限（默认 6）。
 	BunnyMaxConcurrentPerSession int
+	// ModelResolver 是网关模型配置解析器（与飞书 Bot 同一份实时解析器），
+	// 用于 Super Bot 附件输入能力门控（vision/pdf/video 标注）。nil 时按不支持处理。
+	ModelResolver *modelconfig.ConfigResolver
+	// MaxSuperBotAttachments 单轮 Super Bot 附件上限（<=0 默认 8）。
+	MaxSuperBotAttachments int
 }
 
 // sessionMeta 记录 sessionID 最近一次由本运行时绑定的归属信息（只读快照值）。
@@ -153,6 +159,9 @@ func New(st *botstore.Store, exec sessionapi.SessionExecutor, cfg Config) (*Runt
 	}
 	if cfg.BunnyMaxConcurrentPerSession <= 0 {
 		cfg.BunnyMaxConcurrentPerSession = 6
+	}
+	if cfg.MaxSuperBotAttachments <= 0 {
+		cfg.MaxSuperBotAttachments = 8
 	}
 
 	adm := admission.NewController(admission.Config{

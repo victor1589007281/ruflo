@@ -241,6 +241,13 @@ type StreamHost interface {
 	RunStream(ctx context.Context, id, text string, emit func(Event)) (string, error)
 }
 
+// BlocksStreamHost 是 StreamHost 的可选扩展：支持在正文前附加多模态内容块
+// （image/video/document 等，供 Super Bot 本轮携带图片/视频/文件）。
+// 未实现时调用方回落到普通 RunStream / Run。
+type BlocksStreamHost interface {
+	RunStreamBlocks(ctx context.Context, id, text string, blocks []types.ContentBlock, emit func(Event)) (string, error)
+}
+
 // InjectHost 可选能力: 往**正在跑的** run 里注入一条 user 消息 (运行中插话)。
 // 返回 false 表示"现在没人接" (会话空闲) —— 调用方据此改走普通 messages。
 type InjectHost interface {
