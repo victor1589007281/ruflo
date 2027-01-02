@@ -21,6 +21,8 @@ func TestSuperBotAllowedToolsIncludesWebappMCPTools(t *testing.T) {
 		"mcp_webapp_schedule_create", "mcp_webapp_schedule_update", "mcp_webapp_schedule_run_now",
 		"mcp_webapp_schedule_runs", "mcp_webapp_schedule_archive_reviews", "mcp_webapp_workspace_overview",
 		"mcp_webapp_desk_layout",
+		"mcp_webapp_session_dag_validate", "mcp_webapp_session_dag_start",
+		"mcp_webapp_session_dag_status", "mcp_webapp_session_dag_decide",
 	}
 
 	got := make(map[string]int, len(superBotAllowedTools))
@@ -62,7 +64,7 @@ func TestSuperBotAllowedToolsIncludesWebappMCPTools(t *testing.T) {
 			t.Errorf("spec.AllowedTools missing %q", n)
 		}
 	}
-	for _, fragment := range []string{"mcp_webapp_", "webapp_session_create", "定时任务", "周计划"} {
+	for _, fragment := range []string{"mcp_webapp_", "webapp_session_create", "定时任务", "周计划", "session_dag_start", "confirmNoDefaultModel", "严禁再调用 bot_nudge_subject"} {
 		if !strings.Contains(spec.SystemPrompt, fragment) {
 			t.Errorf("Super Bot prompt missing fragment %q", fragment)
 		}

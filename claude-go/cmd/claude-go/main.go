@@ -84,6 +84,7 @@ import (
 	"github.com/anthropic/claude-go/pkg/ptc"
 	"github.com/anthropic/claude-go/pkg/remotecontrol"
 	"github.com/anthropic/claude-go/pkg/sandbox"
+	"github.com/anthropic/claude-go/pkg/sdag"
 	"github.com/anthropic/claude-go/pkg/search"
 	"github.com/anthropic/claude-go/pkg/session"
 	"github.com/anthropic/claude-go/pkg/sessionapi"
@@ -2394,6 +2395,10 @@ JSON 配置文件示例:
 							config.Wiki.APIPort, stateDir)
 					})
 			}
+			var sdagManager *sdag.Manager
+			if config.Wiki.APIPort > 0 {
+				registerSDAGExtensions(&config.Wiki.APIExtensions, func() *sdag.Manager { return sdagManager })
+			}
 			var goalManager *goal.Manager
 			// Remote Control (WP5/WP7/WP9): 显式 opt-in —— 仅当 JSON 含 remoteControl 段且未禁用时启用。
 			// 未配置 remoteControl 段的部署 (如历史 control 面) 行为完全不变。
@@ -2618,6 +2623,13 @@ JSON 配置文件示例:
 				})
 				if rcManager != nil {
 					rcManager.SetTurnHooks(func(sum remotecontrol.TurnSettledSummary) {
+						if sdagManager != nil {
+							sdagManager.OnTurnSettled(context.Background(), sdag.TurnSettledEvent{
+								SessionID: sum.SessionID, WorkerID: sum.WorkerID, TurnID: sum.TurnID,
+								TurnKey: sum.TurnKey, Source: sum.Source, Outcome: sum.Outcome, Status: sum.Status,
+								Error: sum.Error, Tokens: sum.InputTokens + sum.OutputTokens, ModelCalls: sum.ModelCalls,
+							})
+						}
 						epoch, seq := parseGoalTurnKey(sum.TurnKey)
 						turnKey := sum.TurnKey
 						source := sum.Source
@@ -2649,10 +2661,20 @@ JSON 配置文件示例:
 						}
 						goalManager.OnTurnSettled(context.Background(), ev)
 					}, func(sid string) {
+						if sdagManager != nil {
+							sdagManager.OnUserMessage(context.Background(), sid)
+						}
 						goalManager.OnUserMessage(context.Background(), sid, true)
 					})
 				}
 				sessionworker.SetTurnSettledHook(func(ev sessionworker.WorkerTurnSettled) {
+					if sdagManager != nil {
+						sdagManager.OnTurnSettled(context.Background(), sdag.TurnSettledEvent{
+							SessionID: ev.SessionID, WorkerID: ev.WorkerID, TurnID: ev.MessageID,
+							TurnKey: ev.TurnKey, Source: ev.Source, Outcome: ev.Outcome, Status: ev.Status,
+							Error: ev.Error, Tokens: ev.Tokens, ModelCalls: ev.ModelCalls,
+						})
+					}
 					epoch, seq := parseGoalTurnKey(ev.TurnKey)
 					turnKey := ev.TurnKey
 					source := ev.Source
@@ -2706,6 +2728,29 @@ JSON 配置文件示例:
 					}
 					return st.BindingWorkerID, true
 				})
+				if mgr, serr := initSDAGManager(bot, rcManager, goalManager, config.StateDir, config.Cwd, config.Wiki.APIPort, func(alias string) bool {
+					alias = strings.TrimSpace(alias)
+					if alias == "" {
+						return false
+					}
+					if botRef != nil {
+						for _, a := range botRef.AvailableModelAliases() {
+							if a == alias {
+								return true
+							}
+						}
+					}
+					for _, p := range config.Providers {
+						if _, ok := p.Models[alias]; ok {
+							return true
+						}
+					}
+					return false
+				}); serr != nil {
+					log.Printf("[SDAG] init failed (non-fatal): %v", serr)
+				} else {
+					sdagManager = mgr
+				}
 				sessionapi.SetGoalRouter(goalManager.HTTPHandler)
 				sessionapi.SetGoalV1Enabled(func() bool { return goalManager != nil && goalManager.Config().ControllerEnabled() })
 				feishu.SetSessionRCToolsHook(func(sm *feishu.SessionManager, chatID string, reg *tool.Registry) {
